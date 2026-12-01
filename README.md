@@ -191,7 +191,7 @@ directory rather than as a compiled bundle.
 
 `apps-npm-release.yml` runs from a push to the default branch only; any other
 event with an empty `snapshot_tag` fails. Its jobs are `version`, `build`,
-`collect-tags` (3.x only), `publish` and `finalize` (formerly a single `release` job, so anything keyed
+`collect-tags` (3.x only), `publish-preflight`, `publish` and `finalize` (formerly a single `release` job, so anything keyed
 on the old job name needs updating). A repository with only private packages
 skips `publish` and is tagged by `finalize` without any approval.
 
@@ -234,7 +234,17 @@ skips `publish` and is tagged by `finalize` without any approval.
   reviewers, "prevent self-review" on, administrator bypass off, and
   deployment branches limited to the default branch. The workflow does not
   create or configure the environment; verify it with
-  `scripts/check-publish-environment.sh <owner>/<repo>`. The script cannot
+  `scripts/check-publish-environment.sh <owner>/<repo>`.
+  The `publish-preflight` job runs the same script before `publish` and fails
+  the release, publishing nothing, when the environment is missing, has no
+  required reviewers, allows self-review, lets administrators bypass, or has
+  no deployment branch policy. Because `publish` never starts, GitHub never
+  auto-creates an unprotected environment. On a private repository GitHub
+  answers 404 (or 403) both when the environment is missing and when the token
+  lacks `actions: read`, so the failure message names both causes: create and
+  protect the environment, or grant `actions: read` on the job that calls the
+  release workflow. The check never passes on either. The calling job must
+  therefore grant `actions: read`; only `publish-preflight` uses it. The script cannot
   check two conditions, which need a human: that the required reviewers hold
   no npm publish rights, and that only organisation admins can edit the
   environment's protection rules. The release trigger grants `actions: read`

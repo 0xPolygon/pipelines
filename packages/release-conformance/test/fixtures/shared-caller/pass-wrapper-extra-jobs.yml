@@ -10,6 +10,7 @@ jobs:
       pull-requests: write
       id-token: write
       attestations: write
+      actions: read
     uses: 0xPolygon/pipelines/.github/workflows/apps-npm-release.yml@main
     with:
       snapshot_tag: ${{ inputs.snapshot_tag || '' }}

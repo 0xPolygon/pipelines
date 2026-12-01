@@ -11,7 +11,7 @@
 set -uo pipefail
 
 # --- Expected shape. Change these in one place when jobs are added. ---
-EXPECTED_JOBS="version build collect-tags publish finalize snapshot"
+EXPECTED_JOBS="version build collect-tags publish-preflight publish finalize snapshot"
 # Jobs that may hold `id-token: write`, sorted, space separated.
 EXPECTED_ID_TOKEN_JOBS="publish snapshot"
 # Jobs that must run release-guard, and jobs that must not.
@@ -164,7 +164,8 @@ const expectedIf = {
   version: "inputs.snapshot_tag == ''",
   build: "inputs.snapshot_tag == '' && needs.version.outputs.has_changesets == 'false'",
   publish:
-    "${{ !cancelled() && inputs.snapshot_tag == '' && needs.build.result == 'success' && needs.build.outputs.has_tarballs == 'true' && ((needs.version.outputs.cli_major == '3' && needs.collect-tags.result == 'success') || (needs.version.outputs.cli_major == '2' && needs.collect-tags.result == 'skipped')) }}",
+    "${{ !cancelled() && inputs.snapshot_tag == '' && needs.build.result == 'success' && needs.build.outputs.has_tarballs == 'true' && needs.publish-preflight.result == 'success' && ((needs.version.outputs.cli_major == '3' && needs.collect-tags.result == 'success') || (needs.version.outputs.cli_major == '2' && needs.collect-tags.result == 'skipped')) }}",
+  'publish-preflight': "inputs.snapshot_tag == '' && needs.build.outputs.has_tarballs == 'true'",
   'collect-tags':
     "inputs.snapshot_tag == '' && needs.version.outputs.has_changesets == 'false' && needs.version.outputs.cli_major == '3'",
   finalize:
@@ -174,7 +175,7 @@ const expectedIf = {
 for (const [name, want] of Object.entries(expectedIf)) {
   check(`${name} if: is exactly the expected condition`, norm(jobs[name]?.if) === want, norm(jobs[name]?.if));
 }
-const expectedNeeds = { version: [], build: ['version'], 'collect-tags': ['version', 'build'], publish: ['version', 'build', 'collect-tags'], finalize: ['version', 'build', 'collect-tags', 'publish'], snapshot: [] };
+const expectedNeeds = { version: [], build: ['version'], 'collect-tags': ['version', 'build'], 'publish-preflight': ['version', 'build'], publish: ['version', 'build', 'collect-tags', 'publish-preflight'], finalize: ['version', 'build', 'collect-tags', 'publish'], snapshot: [] };
 for (const [name, want] of Object.entries(expectedNeeds)) {
   const have = [].concat(jobs[name]?.needs ?? []);
   check(`${name} needs: [${want.join(', ')}]`, json(have) === json(want), json(have));
@@ -194,7 +195,8 @@ const evalPublishIf = (expr, ctx) => {
     "needs.version.outputs.cli_major == '3'": ctx.major === '3',
     "needs.version.outputs.cli_major == '2'": ctx.major === '2',
     "needs.collect-tags.result == 'success'": ctx.collect === 'success',
-    "needs.collect-tags.result == 'skipped'": ctx.collect === 'skipped'
+    "needs.collect-tags.result == 'skipped'": ctx.collect === 'skipped',
+    "needs.publish-preflight.result == 'success'": (ctx.preflight ?? 'success') === 'success'
   };
   let js = p;
   for (const [a, v] of Object.entries(atoms)) js = js.split(a).join(String(v));
@@ -210,6 +212,7 @@ try {
   }
   check('publish if: true only for (3, success) and (2, skipped)', json(rows.sort()) === json(['2/skipped', '3/success']), rows.join(', '));
   check("publish if: on 3.x a skipped collect-tags does not satisfy it", !evalPublishIf(pubIf, { snapshot: '', build: 'success', tarballs: 'true', major: '3', collect: 'skipped' }));
+  check('publish if: a publish-preflight that did not succeed never satisfies it', ['2', '3'].every((major) => ['failure', 'cancelled', 'skipped'].every((preflight) => !evalPublishIf(pubIf, { snapshot: '', build: 'success', tarballs: 'true', major, collect: major === '3' ? 'success' : 'skipped', preflight }))));
   check('publish if: a build that did not succeed never satisfies it', ['2', '3'].every((major) => ['failure', 'cancelled', 'skipped'].every((build) => !evalPublishIf(pubIf, { snapshot: '', build, tarballs: 'true', major, collect: major === '3' ? 'success' : 'skipped' }))));
 } catch (e) {
   check('publish if: truth table evaluates', false, String(e.message));
@@ -269,6 +272,26 @@ const pb = pubSteps.findIndex((st) => stepUses(st)?.endsWith('/npm-publish-tarba
 check('publish downloads before it publishes', dl >= 0 && pb > dl);
 const sn = pubSteps[0]?.with ?? {};
 check('publish setup-node: exact node-version, check-latest false, no cache, package-manager-cache absent or false', /^\d+\.\d+\.\d+$/.test(String(sn['node-version'])) && sn['check-latest'] === false && !('cache' in sn) && (!('package-manager-cache' in sn) || sn['package-manager-cache'] === false));
+
+// publish-preflight: fail-closed environment check before publish. Holds only
+// actions: read, no secret, no install, no id-token, no caller code; it is the
+// only job with the actions scope.
+const pre = jobs['publish-preflight'] ?? {};
+const preSteps = pre.steps ?? [];
+check('publish-preflight permissions are exactly actions: read', json(pre.permissions) === json({ actions: 'read' }), json(pre.permissions));
+const actionsJobs = Object.entries(jobs).filter(([, j]) => isMap(j.permissions) && 'actions' in j.permissions).map(([n]) => n).join(' ');
+check('only publish-preflight declares the actions permission', actionsJobs === 'publish-preflight', actionsJobs);
+// publish's condition adds the collect-tags and preflight-success terms under
+// !cancelled(); the preflight runs whenever there are tarballs to publish.
+check('publish-preflight runs whenever publish could run', norm(pre.if) === "inputs.snapshot_tag == '' && needs.build.outputs.has_tarballs == 'true'", norm(pre.if));
+check("publish if: requires publish-preflight's success", norm(jobs.publish?.if).includes("needs.publish-preflight.result == 'success'"), norm(jobs.publish?.if));
+check('publish needs publish-preflight', [].concat(jobs.publish?.needs ?? []).includes('publish-preflight'));
+check('publish-preflight has no environment, no secrets, no id-token', !('environment' in pre) && !/secrets\./.test(json(pre)) && !(isMap(pre.permissions) && 'id-token' in pre.permissions));
+check('publish-preflight installs nothing and sets up no pnpm or node', !preSteps.some((st) => ['pnpm/action-setup', 'actions/setup-node'].includes(stepUses(st)) || /install|npm |pnpm |npx /.test(String(st.run ?? ''))), json(preSteps.map(stepUses)));
+const preCheckouts = preSteps.filter((st) => stepUses(st) === 'actions/checkout');
+check('publish-preflight checks out only the workflow\'s own repository into .pipelines, sparsely and without credentials', preCheckouts.length === 1 && /job\.workflow_repository/.test(String(preCheckouts[0].with?.repository)) && preCheckouts[0].with?.path === '.pipelines' && /^scripts\/check-publish-environment\.sh$/.test(norm(preCheckouts[0].with?.['sparse-checkout'])) && preCheckouts[0].with?.['persist-credentials'] === false, json(preCheckouts));
+const preRun = preSteps.filter((st) => 'run' in st);
+check('publish-preflight runs exactly the environment check script on this repository', preRun.length === 1 && /^bash \.pipelines\/scripts\/check-publish-environment\.sh "\$TARGET_REPOSITORY"$/.test(norm(preRun[0].run)) && json(preRun[0].env) === json({ GH_TOKEN: '${{ github.token }}', TARGET_REPOSITORY: '${{ github.repository }}' }), json(preRun));
 
 // No dependency cache anywhere (including setup-node's package-manager-cache).
 const cacheHits = [];

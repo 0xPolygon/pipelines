@@ -29,8 +29,13 @@ jobs:
     permissions:
       id-token: write
       attestations: write
+  publish-preflight:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
   publish:
-    needs: [version, build, attest]
+    needs: [version, build, attest, publish-preflight]
     runs-on: ubuntu-latest
     environment: npm-publish
     permissions:
