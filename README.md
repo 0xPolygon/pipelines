@@ -318,8 +318,8 @@ skips `publish` and is tagged by `finalize` without any approval.
   permission. The `snapshot` job does not run the hook; it uses plain
   `changeset version --snapshot`. Pass a YAML boolean `true`, not a string; a
   string expression is not supported.
-- **Trigger permissions.** Copy `apps-npm-release-trigger.yml`; its top-level
-  `permissions` must cover every scope the called jobs request.
+- **Trigger permissions.** Copy `apps-npm-release-trigger.yml`;
+  the calling job's `permissions` must cover every scope the called jobs request.
 
 ### Moving to `@changesets/cli` 3.x
 
@@ -482,11 +482,12 @@ on:
   pull_request:
   merge_group:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   conformance:
+    permissions:
+      contents: read
     uses: 0xPolygon/pipelines/.github/workflows/apps-release-conformance.yml@main
 ```
 
@@ -699,14 +700,18 @@ Supporting scripts for the ECS pipeline live under `Support/`
 
 1. Add `.github/workflows/apps-<name>.yml` with `on: workflow_call:` as the only trigger.
 2. Declare required secrets in the `workflow_call: secrets:` block.
-3. Add `permissions:` at the workflow level with least-privilege scopes.
+3. Add `permissions: {}` at the workflow level and least-privilege scopes on each job.
 4. Keep all job logic in this file — trigger files must be thin wrappers.
 5. Add a trigger file template (`apps-<name>-trigger.yml`) and update the tables above.
 
-**Trigger file permissions:** A trigger file's `permissions:` must be a superset of
-every scope the called workflow's jobs declare. Mismatches cause a `startup_failure`
-before any step runs. The canonical trigger files already have the correct
-permissions.
+**Trigger file permissions:** A trigger file sets `permissions: {}` at the top level and declares scopes on
+each job. The calling job's `permissions:` must be a superset of every scope
+the called workflow declares, at its workflow level or on any of its jobs.
+GitHub enforces this at startup: a mismatch produces an immediate
+`startup_failure` before any step runs. A job with `steps:` declares only what
+its own steps need, and a job with no block of its own gets no scopes. The
+`apps-*-trigger.yml` files in this repository already have the correct
+permissions for each workflow.
 
 ## Adding a new composite action (shell-only)
 

@@ -57,13 +57,13 @@ Apps Team workflows follow a two-file pattern in consuming repositories:
 ### `apps-<name>.yml` (this repo — logic)
 
 Contains the actual job steps. Always `on: workflow_call`. Declares
-`permissions:` at the workflow level, and declares all required `secrets:`
+`permissions: {}` at the workflow level and scopes on each job, and declares all required `secrets:`
 in the `workflow_call` block so callers pass them explicitly.
 
 ### `<name>-trigger.yml` (consuming repo — event)
 
-Contains only the event trigger, top-level `permissions:`, and a single
-job that calls the shared workflow. For **private repos**:
+Contains only the event trigger, `permissions: {}`, and a job that calls the
+shared workflow and declares the scopes it needs. For **private repos**:
 
 ```yaml
 jobs:
@@ -88,21 +88,21 @@ This was the whole point of moving the Apps Team workflows here.
 
 ## Trigger file permissions
 
-A trigger file's top-level `permissions:` must be a superset of every scope the
-called workflow's jobs declare. GitHub enforces this at startup — mismatches
-produce an immediate `startup_failure` before any step runs.
-
-When writing a trigger file, read the called workflow's job-level `permissions:`
-block and mirror those scopes in the trigger. The canonical examples in this
-repository's own `.github/workflows/apps-*-trigger.yml` files already have the
-correct permissions for each workflow.
+A trigger file sets `permissions: {}` at the top level and declares scopes on
+each job. The calling job's `permissions:` must be a superset of every scope
+the called workflow declares, at its workflow level or on any of its jobs.
+GitHub enforces this at startup: a mismatch produces an immediate
+`startup_failure` before any step runs. A job with `steps:` declares only what
+its own steps need, and a job with no block of its own gets no scopes. The
+`apps-*-trigger.yml` files in this repository already have the correct
+permissions for each workflow.
 
 ## Adding a new reusable workflow
 
 1. Add `.github/workflows/apps-<name>.yml` with `on: workflow_call:` as
    the only trigger.
 2. Declare all required secrets in the `workflow_call: secrets:` block.
-3. Add `permissions:` at the workflow level with least-privilege scopes.
+3. Add `permissions: {}` at the workflow level and least-privilege scopes on each job.
 4. Keep all job logic in this file — trigger files must be thin wrappers.
 5. Add a trigger file template (`apps-<name>-trigger.yml`) showing the
    canonical event wiring.
