@@ -11223,10 +11223,15 @@ const mergeCommitCheck = async ({ sha, ...rest }) => {
         if (!pin_resolver_isRecord(item))
             return false;
         const { base, merge_commit_sha: mergeSha, merged_at: mergedAt } = item;
+        // The lookup can list pull requests of forks; only one into the shared repository's own main counts.
+        const baseRepo = pin_resolver_isRecord(base) ? base['repo'] : undefined;
+        const baseRepoName = pin_resolver_isRecord(baseRepo) ? baseRepo['full_name'] : undefined;
         return (typeof mergedAt === 'string' &&
             mergedAt !== '' &&
             pin_resolver_isRecord(base) &&
             base['ref'] === BRANCH &&
+            typeof baseRepoName === 'string' &&
+            baseRepoName.toLowerCase() === CALLEE_REPOSITORY.toLowerCase() &&
             typeof mergeSha === 'string' &&
             mergeSha.toLowerCase() === sha);
     });
@@ -11242,8 +11247,9 @@ const reaches = (result) => result.ok ? result.status === 'ahead' || result.stat
 /**
  * Resolves each distinct SHA once, with two compares and one pull-request lookup: is it reachable from
  * the shared repository's main, does it descend from the required floor, and is it the merge commit of a merged pull request.
- * The optional `token` is sent only to api.github.com's compare endpoint,
- * and only when given; the entry point passes the calling job's own token.
+ * SHAs are resolved one after another (each SHA's three calls run together) so a run never opens dozens of requests at once.
+ * The optional `token` is sent only to the compare and commit-pulls endpoints
+ * of 0xPolygon/pipelines on api.github.com, and only when given; the entry point passes the calling job's own token.
  */
 const resolvePins = async ({ shas, fetchFn = fetch, token, timeoutMs = REQUEST_TIMEOUT_MS, floor = RELEASE_PIN_FLOOR_SHA, maxShas = MAX_DISTINCT_SHAS }) => {
     const distinct = [...new Set(shas)];
@@ -11251,32 +11257,35 @@ const resolvePins = async ({ shas, fetchFn = fetch, token, timeoutMs = REQUEST_T
         const reason = `more than ${maxShas} distinct commit SHAs are pinned, so none were checked; pin fewer or use \`@main\``;
         return new Map(distinct.map((sha) => [sha, { kind: 'unverifiable', reason }]));
     }
-    const entries = await Promise.all(distinct.map(async (sha) => {
-        // Checked here, before any URL is built, so no caller can steer the token to another path.
-        if (!FULL_SHA.test(sha) || !FULL_SHA.test(floor)) {
-            return [
-                sha,
-                { kind: 'unverifiable', reason: 'not a full 40-character lowercase commit SHA' }
-            ];
-        }
-        const [onMain, aboveFloor, merged] = await Promise.all([
-            compare({ base: sha, head: BRANCH, fetchFn, token, timeoutMs }),
-            compare({ base: floor, head: sha, fetchFn, token, timeoutMs }),
-            mergeCommitCheck({ sha, fetchFn, token, timeoutMs })
-        ]);
-        if (reaches(onMain) === false)
-            return [sha, { kind: 'not-on-main' }];
-        // An unverifiable main compare must not read as a definite floor verdict.
-        if (onMain.ok && reaches(aboveFloor) === false)
-            return [sha, { kind: 'older-than-floor' }];
-        if (merged.ok && !merged.merge)
-            return [sha, { kind: 'not-merge-commit' }];
-        for (const result of [onMain, aboveFloor, merged]) {
-            if (!result.ok)
-                return [sha, { kind: 'unverifiable', reason: result.reason }];
-        }
-        return [sha, { kind: 'verified' }];
-    }));
+    const entries = [];
+    for (const sha of distinct) {
+        entries.push(await (async () => {
+            // Checked here, before any URL is built, so no caller can steer the token to another path.
+            if (!FULL_SHA.test(sha) || !FULL_SHA.test(floor)) {
+                return [
+                    sha,
+                    { kind: 'unverifiable', reason: 'not a full 40-character lowercase commit SHA' }
+                ];
+            }
+            const [onMain, aboveFloor, merged] = await Promise.all([
+                compare({ base: sha, head: BRANCH, fetchFn, token, timeoutMs }),
+                compare({ base: floor, head: sha, fetchFn, token, timeoutMs }),
+                mergeCommitCheck({ sha, fetchFn, token, timeoutMs })
+            ]);
+            if (reaches(onMain) === false)
+                return [sha, { kind: 'not-on-main' }];
+            // An unverifiable main compare must not read as a definite floor verdict.
+            if (onMain.ok && reaches(aboveFloor) === false)
+                return [sha, { kind: 'older-than-floor' }];
+            if (merged.ok && !merged.merge)
+                return [sha, { kind: 'not-merge-commit' }];
+            for (const result of [onMain, aboveFloor, merged]) {
+                if (!result.ok)
+                    return [sha, { kind: 'unverifiable', reason: result.reason }];
+            }
+            return [sha, { kind: 'verified' }];
+        })());
+    }
     return new Map(entries);
 };
 

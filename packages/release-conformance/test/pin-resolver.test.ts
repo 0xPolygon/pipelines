@@ -53,7 +53,7 @@ const pullsUrl = (sha: string) =>
   `${BASE.replace('/compare', '')}/commits/${sha}/pulls?per_page=100`;
 const pr = (over: Record<string, unknown>) => ({
   merged_at: '2026-01-01T00:00:00Z',
-  base: { ref: 'main' },
+  base: { ref: 'main', repo: { full_name: '0xPolygon/pipelines' } },
   merge_commit_sha: 'x',
   ...over
 });
@@ -226,7 +226,7 @@ suite('resolvePins', () => {
     assert.ok([...pins.values()].every((v) => v.kind === 'verified'));
   });
 
-  test('every request goes to the shared repository on on api.github.com with redirects refused', async () => {
+  test('every request goes to the shared repository on api.github.com with redirects refused', async () => {
     const { fetchFn, calls } = fake({
       [mainUrl(SHA_A)]: ok('ahead'),
       [floorUrl(SHA_A)]: ok('ahead')
@@ -315,6 +315,15 @@ suite('resolvePins', () => {
     assert.deepEqual(await verdictFor(merged()), { kind: 'verified' });
   });
 
+  test('the base repository name is compared case-insensitively', async () => {
+    assert.deepEqual(
+      await verdictFor(
+        merged({ base: { ref: 'main', repo: { full_name: '0XPOLYGON/Pipelines' } } })
+      ),
+      { kind: 'verified' }
+    );
+  });
+
   test('the merge commit SHA is compared case-insensitively', async () => {
     assert.deepEqual(await verdictFor(merged({ merge_commit_sha: SHA_A.toUpperCase() })), {
       kind: 'verified'
@@ -329,7 +338,12 @@ suite('resolvePins', () => {
     { name: 'a direct push (no pull request)', reply: { status: 200, body: [] } },
     { name: 'an unmerged pull request', reply: merged({ merged_at: null }) },
     { name: 'a pull request into another base', reply: merged({ base: { ref: 'dev' } }) },
-    { name: 'a pull request with no base', reply: merged({ base: undefined }) }
+    { name: 'a pull request with no base', reply: merged({ base: undefined }) },
+    {
+      name: 'a fork pull request into the fork main with a matching merge commit',
+      reply: merged({ base: { ref: 'main', repo: { full_name: 'someone/pipelines' } } })
+    },
+    { name: 'a pull request with no base repo', reply: merged({ base: { ref: 'main' } }) }
   ];
   for (const { name, reply } of rejected) {
     test(`${name} is rejected as not a merge commit`, async () => {

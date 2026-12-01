@@ -110,7 +110,13 @@ const aheadFetch = (): { fetchFn: FetchLike; urls: string[] } => {
     const body =
       sha === undefined
         ? { status: 'ahead' }
-        : [{ merged_at: '2026-01-01T00:00:00Z', base: { ref: 'main' }, merge_commit_sha: sha }];
+        : [
+            {
+              merged_at: '2026-01-01T00:00:00Z',
+              base: { ref: 'main', repo: { full_name: '0xPolygon/pipelines' } },
+              merge_commit_sha: sha
+            }
+          ];
     return Promise.resolve({ status: 200, json: () => Promise.resolve(body) });
   };
   return { fetchFn, urls };
@@ -190,7 +196,7 @@ const canonicalDir = (() => {
 })();
 
 /** Runs the real entry point with the network replaced by the preloaded stub. */
-const runCli = ({ root, mode }: { root: string; mode: 'ahead' | 'throw' }) => {
+const runCli = ({ root, mode }: { root: string; mode: 'ahead' | 'throw' | 'hang' }) => {
   const dir = tmp();
   const json = join(dir, 'out.json');
   const summary = join(dir, 'summary.md');
@@ -234,6 +240,11 @@ suite('entry point pin wiring', () => {
     const { r, requests } = runCli({ root: repoCalling({ ref: SHA }), mode: 'ahead' });
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.equal(requests.trim().split('\n').length, 3);
+  });
+
+  test('a run whose main() never settles exits 2, not 0', () => {
+    const { r } = runCli({ root: repoCalling({ ref: SHA }), mode: 'hang' });
+    assert.equal(r.status, 2, r.stdout + r.stderr);
   });
 
   test('the token appears in no output channel on the success path', () => {
