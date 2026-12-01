@@ -180,25 +180,21 @@ describe('check-release-tags', () => {
     assert.match(logs.join('\n'), /release lookup.*HTTP 502/);
   });
 
-  describe('tags at HEAD in the local clone', () => {
-    const pnpmCalls = [];
+  describe('tags created by the run (2.x: the published packages list)', () => {
     const HEAD = 'a'.repeat(40);
     const OTHER = 'b'.repeat(40);
+    const pnpmCalls = [];
 
-    /** A command stub: HEAD and its tags, plus the pnpm workspace package list. */
-    const gitRun =
-      ({ tags = [], packages = [] } = {}) =>
+    /** The only command the 2.x arm may run: the pnpm workspace listing. */
+    const pnpmRun =
+      ({ packages = [] } = {}) =>
       (command, args) => {
-        if (command === 'git' && args[0] === 'rev-parse') return { status: 0, stdout: `${HEAD}\n` };
-        if (command === 'git' && args[0] === 'tag') return { status: 0, stdout: tags.join('\n') };
-        if (command === 'pnpm') {
-          pnpmCalls.push(args);
-          return {
-            status: 0,
-            stdout: JSON.stringify(packages.map((p) => ({ ...p, path: join(dir, p.directory) })))
-          };
-        }
-        throw new Error(`unexpected command ${command}`);
+        if (command !== 'pnpm') throw new Error(`unexpected command ${command}`);
+        pnpmCalls.push(args);
+        return {
+          status: 0,
+          stdout: JSON.stringify(packages.map((p) => ({ ...p, path: join(dir, p.directory) })))
+        };
       };
 
     /** Fetch stub for refs (`commits`: tag → commit) and Releases. */
@@ -218,9 +214,21 @@ describe('check-release-tags', () => {
         };
       };
 
-    const runLocal = ({ fetchImpl, run, withManifest = true }) => {
+    const published = (...entries) => JSON.stringify(entries);
+
+    const runPublished = ({
+      list,
+      fetchImpl = refFetch(),
+      run = pnpmRun(),
+      withManifest = false,
+      major = '2',
+      sha = HEAD
+    }) => {
       const logs = [];
       const env = { GITHUB_REPOSITORY: 'o/r', GITHUB_TOKEN: 't', GITHUB_WORKSPACE: dir };
+      if (major !== undefined) env.CLI_MAJOR = major;
+      if (list !== undefined) env.PUBLISHED_PACKAGES = list;
+      if (sha !== undefined) env.GITHUB_SHA = sha;
       if (withManifest) env.TARBALL_DIRECTORY = dir;
       return main({ env, fetchImpl, run, log: (m) => logs.push(m) }).then((code) => ({
         code,
@@ -229,64 +237,36 @@ describe('check-release-tags', () => {
     };
 
     const pkgA = { name: '@s/a', version: '1.0.0', directory: 'pkgs/a' };
+    const listA = published({ name: '@s/a', version: '1.0.0' });
 
-    it('spawns exactly `pnpm ls -r --depth -1 --json --config.ignore-pnpmfile=true` and git, so no repository .pnpmfile.cjs loads', async () => {
+    it('spawns only `pnpm ls -r --depth -1 --json --config.ignore-pnpmfile=true`: no git, so no local tag is read and no repository .pnpmfile.cjs loads', async () => {
       pnpmCalls.length = 0;
-      const commands = [];
-      const inner = gitRun({ tags: ['@s/a@1.0.0'], packages: [pkgA] });
-      const { code } = await runLocal({
+      const { code } = await runPublished({
+        list: listA,
         fetchImpl: refFetch({ commits: { '@s/a@1.0.0': HEAD } }),
-        run: (command, args, options) => {
-          commands.push([command, ...args].join(' '));
-          return inner(command, args, options);
-        },
-        withManifest: false
+        run: pnpmRun({ packages: [pkgA] })
       });
       assert.equal(code, 0);
       assert.deepEqual(pnpmCalls, [
         ['ls', '-r', '--depth', '-1', '--json', '--config.ignore-pnpmfile=true']
       ]);
-      assert.deepEqual(
-        commands.filter((c) => !c.startsWith('pnpm ')).map((c) => c.split(' ')[0]),
-        ['git', 'git']
-      );
     });
 
-    it('does not fail on a workspace pattern shape: a prefix-* layout passes on the 2.x arm', async () => {
-      const pkgPos = { name: '@s/pos-a', version: '1.0.0', directory: 'pos-a' };
-      writeFileSync(join(dir, 'pnpm-workspace.yaml'), "packages:\n  - 'pos-*'\n  - 'a/*/b'\n");
-      const { code } = await runLocal({
-        fetchImpl: refFetch({ commits: { '@s/pos-a@1.0.0': HEAD } }),
-        run: gitRun({ tags: ['@s/pos-a@1.0.0'], packages: [pkgPos] }),
-        withManifest: false
-      });
-      assert.equal(code, 0);
+    it('passes with nothing to tag and runs no command', async () => {
+      const noCommand = () => {
+        throw new Error('an empty list must not run any command');
+      };
+      for (const major of ['2', '']) {
+        const { code, logs } = await runPublished({ list: '[]', run: noCommand, major });
+        assert.equal(code, 0);
+        assert.match(logs.join('\n'), /Nothing to tag/);
+      }
     });
 
-    it('passes with nothing to tag', async () => {
-      const { code, logs } = await runLocal({
-        fetchImpl: refFetch(),
-        run: gitRun(),
-        withManifest: false
-      });
-      assert.equal(code, 0);
-      assert.match(logs.join('\n'), /Nothing to tag/);
-    });
-
-    it('ignores a tag at HEAD that names no workspace package', async () => {
-      const { code } = await runLocal({
-        fetchImpl: refFetch(),
-        run: gitRun({ tags: ['nightly'], packages: [pkgA] }),
-        withManifest: false
-      });
-      assert.equal(code, 0);
-    });
-
-    it('fails a private-only run whose local tag is missing on the remote', async () => {
-      const { code, logs } = await runLocal({
-        fetchImpl: refFetch(),
-        run: gitRun({ tags: ['@s/a@1.0.0'], packages: [pkgA] }),
-        withManifest: false
+    it('fails a private-only run whose reported tag is missing on the remote', async () => {
+      const { code, logs } = await runPublished({
+        list: listA,
+        run: pnpmRun({ packages: [pkgA] })
       });
       assert.equal(code, 1);
       assert.match(logs.join('\n'), /Release tags missing.*@s\/a@1\.0\.0/);
@@ -295,22 +275,19 @@ describe('check-release-tags', () => {
     it('passes a private-only run whose tag is at the run commit and has a Release', async () => {
       mkdirSync(join(dir, 'pkgs', 'a'), { recursive: true });
       writeFileSync(join(dir, 'pkgs', 'a', 'CHANGELOG.md'), '# a\n');
-      const { code } = await runLocal({
-        fetchImpl: refFetch({
-          commits: { '@s/a@1.0.0': HEAD },
-          releases: ['@s/a@1.0.0']
-        }),
-        run: gitRun({ tags: ['@s/a@1.0.0'], packages: [pkgA] }),
-        withManifest: false
+      const { code } = await runPublished({
+        list: listA,
+        fetchImpl: refFetch({ commits: { '@s/a@1.0.0': HEAD }, releases: ['@s/a@1.0.0'] }),
+        run: pnpmRun({ packages: [pkgA] })
       });
       assert.equal(code, 0);
     });
 
-    it('fails a local tag that exists on the remote at another commit', async () => {
-      const { code, logs } = await runLocal({
+    it('fails a reported tag that exists on the remote at another commit', async () => {
+      const { code, logs } = await runPublished({
+        list: listA,
         fetchImpl: refFetch({ commits: { '@s/a@1.0.0': OTHER } }),
-        run: gitRun({ tags: ['@s/a@1.0.0'], packages: [pkgA] }),
-        withManifest: false
+        run: pnpmRun({ packages: [pkgA] })
       });
       assert.equal(code, 1);
       assert.match(logs.join('\n'), /@s\/a@1\.0\.0 \(points at another commit\)/);
@@ -326,73 +303,153 @@ describe('check-release-tags', () => {
         }
         return { status: 200, json: async () => ({ object: { type: 'tag', sha: tagObject } }) };
       };
-      const { code } = await runLocal({
+      const { code } = await runPublished({
+        list: listA,
         fetchImpl,
-        run: gitRun({ tags: ['@s/a@1.0.0'], packages: [pkgA] }),
-        withManifest: false
+        run: pnpmRun({ packages: [pkgA] })
       });
       assert.equal(code, 0);
     });
 
-    it('fails a published manifest entry with no tag even when no local tag exists', async () => {
+    it('fails a published manifest entry with no tag when the reported list is empty', async () => {
       writeManifest([{ name: 'p', version: '1.0.0' }]);
-      const { code, logs } = await runLocal({ fetchImpl: refFetch(), run: gitRun() });
+      const { code, logs } = await runPublished({ list: '[]', withManifest: true });
       assert.equal(code, 1);
       assert.match(logs.join('\n'), /p@1\.0\.0/);
     });
 
     it('passes a mixed published and private run when every tag is present', async () => {
       writeManifest([{ name: 'p', version: '1.0.0' }]);
-      const { code } = await runLocal({
+      const { code } = await runPublished({
+        list: published({ name: 'p', version: '1.0.0' }, { name: '@s/a', version: '1.0.0' }),
         fetchImpl: refFetch({ commits: { 'p@1.0.0': HEAD, '@s/a@1.0.0': HEAD } }),
-        run: gitRun({
-          tags: ['p@1.0.0', '@s/a@1.0.0'],
-          packages: [pkgA, { name: 'p', version: '1.0.0', directory: 'pkgs/p' }]
-        })
+        run: pnpmRun({ packages: [pkgA, { name: 'p', version: '1.0.0', directory: 'pkgs/p' }] }),
+        withManifest: true
       });
       assert.equal(code, 0);
+    });
+
+    it('reports every missing tag of the list together', async () => {
+      const pkgB = { name: 'b', version: '2.0.0', directory: 'pkgs/b' };
+      const { code, logs } = await runPublished({
+        list: published({ name: '@s/a', version: '1.0.0' }, { name: 'b', version: '2.0.0' }),
+        run: pnpmRun({ packages: [pkgA, pkgB] })
+      });
+      assert.equal(code, 1);
+      assert.match(logs.join('\n'), /@s\/a@1\.0\.0, b@2\.0\.0/);
     });
 
     it('fails when the tag is present but its Release is missing where a changelog exists', async () => {
       mkdirSync(join(dir, 'pkgs', 'a'), { recursive: true });
       writeFileSync(join(dir, 'pkgs', 'a', 'CHANGELOG.md'), '# a\n');
-      const { code, logs } = await runLocal({
+      const { code, logs } = await runPublished({
+        list: listA,
         fetchImpl: refFetch({ commits: { '@s/a@1.0.0': HEAD } }),
-        run: gitRun({ tags: ['@s/a@1.0.0'], packages: [pkgA] }),
-        withManifest: false
+        run: pnpmRun({ packages: [pkgA] })
       });
       assert.equal(code, 1);
       assert.match(logs.join('\n'), /@s\/a@1\.0\.0 \(GitHub Release\)/);
     });
 
-    it('maps v<version> at HEAD to the root package', async () => {
+    it('maps the root package of a single-package repository to its v<version> tag', async () => {
       const root = { name: 'solo', version: '2.0.0', directory: '.' };
-      const { code } = await runLocal({
+      const list = published({ name: 'solo', version: '2.0.0' });
+      const ok = await runPublished({
+        list,
         fetchImpl: refFetch({ commits: { 'v2.0.0': HEAD } }),
-        run: gitRun({ tags: ['v2.0.0'], packages: [root] }),
-        withManifest: false
+        run: pnpmRun({ packages: [root] })
       });
-      assert.equal(code, 0);
+      assert.equal(ok.code, 0);
+      const missing = await runPublished({ list, run: pnpmRun({ packages: [root] }) });
+      assert.equal(missing.code, 1);
+      assert.match(missing.logs.join('\n'), /solo@2\.0\.0/);
     });
 
-    it('does not throw when no manifest directory is given (publish skipped)', async () => {
-      const { code } = await runLocal({
-        fetchImpl: refFetch(),
-        run: gitRun(),
-        withManifest: false
+    it('does not accept v<version> for a package that is not the root', async () => {
+      const { code } = await runPublished({
+        list: listA,
+        fetchImpl: refFetch({ commits: { 'v1.0.0': HEAD } }),
+        run: pnpmRun({ packages: [pkgA] })
       });
-      assert.equal(code, 0);
+      assert.equal(code, 1);
     });
 
-    it('throws on an HTTP 500 while looking up a local tag', async () => {
-      const { code, logs } = await runLocal({
+    it('fails on an HTTP 500 while looking up a reported tag, without calling it missing', async () => {
+      const { code, logs } = await runPublished({
+        list: listA,
         fetchImpl: refFetch({ status: 500 }),
-        run: gitRun({ tags: ['@s/a@1.0.0'], packages: [pkgA] }),
-        withManifest: false
+        run: pnpmRun({ packages: [pkgA] })
       });
       assert.equal(code, 1);
       assert.match(logs.join('\n'), /HTTP 500/);
       assert.doesNotMatch(logs.join('\n'), /Release tags missing/);
+    });
+
+    it('fails closed on a reported package that is not a workspace package at that version', async () => {
+      for (const packages of [[], [{ ...pkgA, version: '1.0.1' }]]) {
+        const { code, logs } = await runPublished({
+          list: listA,
+          fetchImpl: refFetch({ commits: { '@s/a@1.0.0': HEAD } }),
+          run: pnpmRun({ packages })
+        });
+        assert.equal(code, 1);
+        assert.match(logs.join('\n'), /not a workspace package at that version/);
+      }
+    });
+
+    it('fails closed without GITHUB_SHA when a tag was reported', async () => {
+      const { code, logs } = await runPublished({
+        list: listA,
+        fetchImpl: refFetch({ commits: { '@s/a@1.0.0': HEAD } }),
+        run: pnpmRun({ packages: [pkgA] }),
+        sha: ''
+      });
+      assert.equal(code, 1);
+      assert.match(logs.join('\n'), /GITHUB_SHA/);
+    });
+
+    it('fails closed on 2.x when the list is absent, and accepts an absent list on an empty major', async () => {
+      for (const list of [undefined, '']) {
+        const { code, logs } = await runPublished({ list });
+        assert.equal(code, 1, String(list));
+        assert.match(logs.join('\n'), /published packages list is missing/);
+      }
+      const legacy = await runPublished({ list: undefined, major: '' });
+      assert.equal(legacy.code, 0);
+    });
+
+    it('fails closed on a malformed published packages list', async () => {
+      const good = { name: '@s/a', version: '1.0.0' };
+      const bad = [
+        '{not json',
+        'null',
+        '"@s/a@1.0.0"',
+        '{"name":"@s/a","version":"1.0.0"}',
+        published({ ...good, name: 'UPPER' }),
+        published({ ...good, name: '../x' }),
+        published({ ...good, name: 'a b' }),
+        published({ ...good, name: '' }),
+        published({ ...good, version: '1.0' }),
+        published({ ...good, version: 'v1.0.0' }),
+        published({ ...good, version: '01.0.0' }),
+        published({ ...good, version: '1.0.0 ' }),
+        published({ ...good, version: 1 }),
+        published({ name: good.name }),
+        published({ ...good, extra: 'x' }),
+        published('@s/a@1.0.0'),
+        published(null),
+        published([good]),
+        published(good, good)
+      ];
+      for (const list of bad) {
+        const { code, logs } = await runPublished({
+          list,
+          fetchImpl: refFetch({ commits: { '@s/a@1.0.0': HEAD } }),
+          run: pnpmRun({ packages: [pkgA] })
+        });
+        assert.equal(code, 1, list);
+        assert.match(logs.join('\n'), /published packages list/, list);
+      }
     });
   });
 });
@@ -504,7 +561,7 @@ describe('tags file (@changesets/cli 3.x arm)', () => {
     assert.equal(code, 0);
   });
 
-  it('takes the created tags from the file, not from local tags, and runs no command', async () => {
+  it('takes the created tags from the file and runs no command', async () => {
     const file = tagsFile({ tags: [created('@s/a', '1.0.0')] });
     const { code } = await runWith({
       file,
@@ -635,7 +692,8 @@ describe('tags file (@changesets/cli 3.x arm)', () => {
           GITHUB_REPOSITORY: 'o/r',
           GITHUB_TOKEN: 't',
           GITHUB_WORKSPACE: dir,
-          CLI_MAJOR: major
+          CLI_MAJOR: major,
+          PUBLISHED_PACKAGES: '[]'
         };
         if (f !== undefined) env.TAGS_FILE = f;
         const code = await main({

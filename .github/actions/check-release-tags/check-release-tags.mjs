@@ -2,9 +2,12 @@
 // the run had to tag has a tag on the remote, and a Release where one is due.
 // "Had something to tag" is the union of the publish manifest (when a
 // directory with a manifest.json is given) and the tags the run created: on
-// @changesets/cli 2.x the tags pointing at the local clone's HEAD, on 3.x the
-// `tags` and `expected` lists of the validated tags artifact (the 3.x tagging
-// runs in an earlier job, so the finalize clone has no local tags). A created
+// @changesets/cli 2.x the `publishedPackages` list that changesets/action
+// built from the CLI's `New tag:` lines (data, validated below), on 3.x the
+// `tags` and `expected` lists of the validated tags artifact. Neither arm reads
+// tags from a local clone: the action creates the 2.x tags on the remote
+// through the API whatever git did locally, and a local `git tag` fails
+// without a committer identity while the CLI still reports the tag. A created
 // tag must point at the run's commit on the remote. A run with nothing to tag
 // passes, whether or not anything was published.
 //
@@ -28,7 +31,8 @@
 // the run's commit also needs its GitHub Release where a changelog applies, so
 // a re-run after the refs were pushed and the Release was not created cannot
 // pass. A package published in this run (the manifest) must have its tag at
-// the run's commit. The 2.x arm is unchanged.
+// the run's commit. On 2.x the manifest rule is unchanged: its tag may sit at
+// any commit.
 
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -245,24 +249,55 @@ export async function findMissingExpected({
   return missing;
 }
 
+/**
+ * Reads the `publishedPackages` output of changesets/action (2.x): a JSON array
+ * of exactly `{ name, version }` entries, each an npm package name and a semver
+ * version, with no duplicate. Anything else throws, so a malformed or tampered
+ * list fails the check instead of shrinking what it verifies. Empty input is
+ * "nothing created" unless `required`, where it throws: on 2.x the action
+ * always sets the output (`[]` when nothing was tagged), so an empty value
+ * means the step was not wired and must not read as a clean run.
+ */
+export function readPublishedPackages({ raw, required = false }) {
+  if (raw === undefined || raw === '') {
+    if (required) throw new Error('The published packages list is missing.');
+    return [];
+  }
+  let list;
+  try {
+    list = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`The published packages list is not valid JSON: ${err.message}`);
+  }
+  if (!Array.isArray(list) || list.length > MAX_ENTRIES) {
+    throw new Error('The published packages list must be a JSON array.');
+  }
+  const seen = new Set();
+  for (const entry of list) {
+    const valid =
+      entry !== null &&
+      typeof entry === 'object' &&
+      !Array.isArray(entry) &&
+      Object.keys(entry).sort().join() === 'name,version' &&
+      typeof entry.name === 'string' &&
+      typeof entry.version === 'string' &&
+      entry.name.length <= 214 &&
+      NPM_NAME.test(entry.name) &&
+      SEMVER.test(entry.version) &&
+      !seen.has(`${entry.name}@${entry.version}`);
+    if (!valid) {
+      throw new Error(
+        `The published packages list has a malformed entry: ${JSON.stringify(entry)}`
+      );
+    }
+    seen.add(`${entry.name}@${entry.version}`);
+  }
+  return list;
+}
+
 function defaultRun(command, args, { cwd } = {}) {
   const result = spawnSync(command, args, { encoding: 'utf8', cwd, maxBuffer: 64 * 1024 * 1024 });
   return { status: result.status ?? 1, stdout: result.stdout ?? '' };
-}
-
-/**
- * The tags pointing at the clone's HEAD and the HEAD commit. Empty when the
- * workspace has no git commit to inspect.
- */
-export function localTagsAtHead({ workspace, run = defaultRun }) {
-  const head = run('git', ['rev-parse', 'HEAD'], { cwd: workspace });
-  if (head.status !== 0) return { head: undefined, tags: [] };
-  const listed = run('git', ['tag', '--points-at', 'HEAD'], { cwd: workspace });
-  if (listed.status !== 0) throw new Error('Could not list the tags at HEAD.');
-  return {
-    head: head.stdout.trim(),
-    tags: listed.stdout.split('\n').filter((line) => line !== '')
-  };
 }
 
 /** Workspace packages as `{ name, version, directory }`, directory relative to the workspace. */
@@ -291,13 +326,32 @@ export function workspacePackages({ workspace, run = defaultRun }) {
 }
 
 /**
- * Maps a tag to the workspace package it names: `<name>@<version>`, or
- * `v<version>` for the root package. Undefined for any other tag.
+ * The tag each published package was given on the remote, with its workspace
+ * directory (for the changelog lookup). A package must be a workspace package
+ * at the reported version, or the list is not trusted. The tag is
+ * `<name>@<version>`, or `v<version>` for the root package of a
+ * single-package repository; for a root package the remote decides which.
  */
-export function packageForTag({ tag, packages }) {
-  return packages.find(
-    (p) => tag === `${p.name}@${p.version}` || (p.directory === '.' && tag === `v${p.version}`)
-  );
+export async function createdTags({ published, packages, apiUrl, repository, token, fetchImpl }) {
+  const tags = [];
+  for (const { name, version } of published) {
+    const pkg = packages.find((p) => p.name === name && p.version === version);
+    if (pkg === undefined) {
+      throw new Error(
+        `changesets reported ${name}@${version}, which is not a workspace package at that version.`
+      );
+    }
+    const candidates = candidateTags({ name, version, singlePackage: pkg.directory === '.' });
+    let tag = candidates[0];
+    for (const candidate of candidates) {
+      if (await tagExists({ apiUrl, repository, tag: candidate, token, fetchImpl })) {
+        tag = candidate;
+        break;
+      }
+    }
+    tags.push({ tag, entry: { name, directory: pkg.directory } });
+  }
+  return tags;
 }
 
 /** The commit a remote tag points at (annotated tags dereferenced), or undefined on 404. */
@@ -317,10 +371,10 @@ export async function remoteTagCommit({ apiUrl, repository, tag, token, fetchImp
 }
 
 /**
- * Returns descriptions of what is missing for the tags in the local clone:
- * the tag, `<tag> (points at another commit)`, or `<tag> (GitHub Release)`.
+ * Returns descriptions of what is missing for the tags this run created: the
+ * tag, `<tag> (points at another commit)`, or `<tag> (GitHub Release)`.
  */
-export async function findMissingLocal({
+export async function findMissingCreated({
   tags,
   head,
   apiUrl,
@@ -379,16 +433,16 @@ export async function main({
     let head;
     let tags;
     if (artifact === undefined) {
-      const local = localTagsAtHead({ workspace, run });
-      head = local.head;
-      const packages = local.tags.length > 0 ? workspacePackages({ workspace, run }) : [];
-      // A tag at HEAD that names no workspace package is not ours to check.
-      tags = local.tags.flatMap((tag) => {
-        const pkg = packageForTag({ tag, packages });
-        return pkg === undefined
-          ? []
-          : [{ tag, entry: { name: pkg.name, directory: pkg.directory } }];
+      // 2.x: the tags changesets/action reported, checked on the remote. The
+      // run's commit comes from the environment, as on 3.x.
+      const published = readPublishedPackages({
+        raw: env.PUBLISHED_PACKAGES,
+        required: major === '2'
       });
+      head = env.GITHUB_SHA;
+      if (published.length > 0 && !head) throw new Error('GITHUB_SHA is not set');
+      const packages = published.length > 0 ? workspacePackages({ workspace, run }) : [];
+      tags = await createdTags({ published, packages, apiUrl, repository, token, fetchImpl });
     } else {
       // The tagging job ran in another clone, so the run's commit comes from
       // the environment and no repository code (pnpm) runs here.
@@ -418,7 +472,7 @@ export async function main({
         head: artifact === undefined ? undefined : head
       })
     );
-    for (const item of await findMissingLocal({
+    for (const item of await findMissingCreated({
       tags,
       head,
       apiUrl,

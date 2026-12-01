@@ -7,9 +7,17 @@
 #
 # 3.x path: detector -> collect-tags.mjs -> validate-tags.mjs -> a stand-in for
 # the push step -> check-release-tags. 2.x path: detector -> `changeset tag` ->
-# check-release-tags (local derivation). The GitHub REST calls the end-state
-# check makes are answered from a local bare repository acting as `origin`, so
-# nothing here reaches GitHub.
+# the action's `publishedPackages` derived from its stdout -> a stand-in for
+# the action's API tag creation -> check-release-tags. The GitHub REST calls the
+# end-state check makes are answered from a local bare repository acting as
+# `origin`, so nothing here reaches GitHub.
+#
+# Git runs as it does on a runner: no global or system config, `user.useConfigOnly`
+# in every repository, and no author or committer identity in the environment of
+# the CLI runs. The one identity a CLI run gets is the one the workflow gives the
+# 3.x tag step, read from the workflow file itself (RELEASE_WORKFLOW overrides
+# the path, to falsify the workflow against a scratch copy). The identity the
+# fixtures use to build their own repositories never reaches a CLI run.
 #
 # Network: only the two `pnpm add` installs may reach the registry. Every other
 # command runs with an unreachable registry, empty user/global npmrc files and
@@ -29,10 +37,12 @@ trap 'rm -rf "$WORK"' EXIT
 : >"$WORK/npmrc-global"
 unset NODE_AUTH_TOKEN NPM_TOKEN
 export NPM_CONFIG_USERCONFIG="$WORK/npmrc-user" NPM_CONFIG_GLOBALCONFIG="$WORK/npmrc-global"
-# Git: no user/system config (no signing, no hooks from the host), fixed identity.
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_TERMINAL_PROMPT=0
+# Git: no user/system config (no signing, no hooks from the host). The fixtures'
+# own commits and tags take the identity below; `noid` removes it for CLI runs.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
 export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid
 export GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
+noid() { env -u GIT_AUTHOR_NAME -u GIT_AUTHOR_EMAIL -u GIT_COMMITTER_NAME -u GIT_COMMITTER_EMAIL "$@"; }
 
 PASS=0
 FAIL=0
@@ -130,6 +140,7 @@ process.exitCode = await main({
     GITHUB_SHA: process.env.FIXTURE_SHA,
     CLI_MAJOR: process.env.FIXTURE_MAJOR,
     TAGS_FILE: process.env.FIXTURE_TAGS_FILE ?? '',
+    PUBLISHED_PACKAGES: process.env.FIXTURE_PUBLISHED ?? '',
     TARBALL_DIRECTORY: ''
   },
   fetchImpl
@@ -177,6 +188,9 @@ new_workspace() {
   printf '%s\n' "$config" >"$WS/.changeset/config.json"
   printf 'node_modules\n' >"$WS/.gitignore"
   git init -q -b main "$WS"
+  # As on a runner: git never guesses an identity, it takes one from the
+  # configuration or the environment or it refuses.
+  git -C "$WS" config --local user.useConfigOnly true
   git init -q --bare -b main "$REMOTE"
   git -C "$WS" remote add origin "$REMOTE"
   git -C "$WS" add -A
@@ -207,12 +221,33 @@ VALIDATE="$ACTIONS/tag-and-release/validate-tags.mjs"
 
 detect() { run "$WS" node "$DETECTOR"; }
 
-# collect3: collect-tags.mjs then validate-tags.mjs. Leaves collect's result in
-# C_RC/C_OUT, and validate's in $RC/$OUT.
+# The environment the workflow gives the 3.x tag step, as KEY=VALUE lines, read
+# from the workflow file so the fixtures follow it. Empty when the step has none.
+WORKFLOW="${RELEASE_WORKFLOW:-$REPO_ROOT/.github/workflows/apps-npm-release.yml}"
+WF_ENV="$(node - "$REPO_ROOT/node_modules/yaml" "$WORKFLOW" <<'NODE'
+const [yamlDir, file] = process.argv.slice(2);
+const YAML = require(yamlDir);
+const fs = require('node:fs');
+const wf = YAML.parse(fs.readFileSync(file, 'utf8'));
+const step = (wf.jobs['collect-tags']?.steps ?? []).find((st) => String(st.uses ?? '').includes('/tag-and-release@') || String(st.uses ?? '').endsWith('/tag-and-release'));
+for (const [key, value] of Object.entries(step?.env ?? {})) console.log(`${key}=${value}`);
+NODE
+)"
+# with_workflow_env CMD...: runs CMD with exactly that environment and no other identity.
+with_workflow_env() {
+  local line args=()
+  while IFS= read -r line; do [ -n "$line" ] && args+=("$line"); done <<<"$WF_ENV"
+  if [ "${#args[@]}" -eq 0 ]; then noid "$@"; else noid env "${args[@]}" "$@"; fi
+}
+if [ -n "$WF_ENV" ]; then pass "the workflow's tag step sets an environment ($(printf '%s\n' "$WF_ENV" | wc -l | tr -d ' ') values)"; else fail "the workflow's tag step sets no environment"; fi
+
+# collect3: collect-tags.mjs (under the workflow's env, otherwise no identity)
+# then validate-tags.mjs. Leaves collect's result in C_RC/C_OUT, and validate's
+# in $RC/$OUT.
 collect3() {
   TAGS_FILE="$WORK/tags-$CASE_N.json"
   export TAGS_FILE
-  run "$WS" node "$COLLECT"
+  run "$WS" with_workflow_env node "$COLLECT"
   C_RC=$RC C_OUT=$OUT
   if [ "$C_RC" -eq 0 ]; then
     GITHUB_WORKSPACE="$WS" GITHUB_SHA="$(head_sha)" run "$WS" node "$VALIDATE"
@@ -227,8 +262,8 @@ push_tags() {
 
 # check MAJOR: the end-state check against the local bare remote.
 check() {
-  FIXTURE_REMOTE="$REMOTE" FIXTURE_SHA="$(head_sha)" FIXTURE_MAJOR="$1" \
-    FIXTURE_TAGS_FILE="${2:-}" CHECK_MODULE="$ACTIONS/check-release-tags/check-release-tags.mjs" \
+  FIXTURE_REMOTE="$REMOTE" FIXTURE_SHA="$(head_sha)" FIXTURE_MAJOR="$1" FIXTURE_PUBLISHED="${PUBLISHED:-}" \
+    FIXTURE_TAGS_FILE="${2:-}" CHECK_MODULE="${CHECK_RELEASE_TAGS:-$ACTIONS/check-release-tags/check-release-tags.mjs}" \
     run "$WS" node "$WORK/check-driver.mjs"
 }
 
@@ -264,6 +299,23 @@ expect_eq "3.x re-run: creates no tag" "$(tag_names)" ""
 expect_eq "3.x re-run: expected tags unchanged" "$(expected_names)" "@fx/priv@1.0.0,@fx/pub@1.0.0"
 check 3 "$TAGS_FILE"
 expect_rc "3.x re-run: end-state check passes" 0
+
+echo "-- 3.x: git identity (a runner has none)"
+new_workspace 3 multi "$(config_json '[]' "$PRIV_ON")" @fx/pub 1.0.0 false @fx/priv 1.0.0 true
+TAGS_FILE="$WORK/tags-noenv-$CASE_N.json"
+export TAGS_FILE
+run "$WS" noid node "$COLLECT"
+IDENT_RC=$RC IDENT_OUT=$OUT
+expect_eq "3.x without an identity: collect-tags fails" "$IDENT_RC" "1"
+expect_eq "3.x without an identity: it names every tag the CLI reported and none created" "$IDENT_OUT" "::error title=Tagging failed::The tags \"changeset git-tag\" reported differ from the tags created at HEAD. Reported only: [@fx/priv@1.0.0, @fx/pub@1.0.0]. Created only: []."
+expect_eq "3.x without an identity: git created no local tag" "$(local_tags)" ""
+expect_eq "3.x without an identity: no tags file is left for the artifact step" "$(test -e "$TAGS_FILE" && echo present || echo absent)" "absent"
+collect3
+expect_rc "3.x with the workflow's env: collect-tags exits 0" 0
+expect_eq "3.x with the workflow's env: the CLI created both tags" "$(tag_names)" "@fx/priv@1.0.0,@fx/pub@1.0.0"
+expect_eq "3.x with the workflow's env: the tags exist locally at HEAD" "$(local_tags)" "@fx/priv@1.0.0,@fx/pub@1.0.0"
+expect_eq "3.x with the workflow's env: the tags are annotated" "$(git -C "$WS" for-each-ref --format='%(objecttype)' refs/tags | sort -u)" "tag"
+expect_eq "3.x with the workflow's env: the tagger is the workflow's identity" "$(git -C "$WS" for-each-ref --format='%(taggername) %(taggeremail)' refs/tags | sort -u)" "github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>"
 
 echo "-- 3.x: prefix-* layout"
 new_workspace 3 prefix "$(config_json '[]' "$PRIV_ON")" \
@@ -421,6 +473,7 @@ action_clone() {
   local depth="$1" sha cl="$WORK/clone-$CASE_N-$1"
   sha="$(git -C "$SEED_WS" rev-parse HEAD)"
   git init -q -b main "$cl"
+  git -C "$cl" config --local user.useConfigOnly true
   git -C "$cl" remote add origin "file://$REMOTE"
   if [ "$depth" = 0 ]; then
     git -C "$cl" -c protocol.version=2 fetch --prune --no-recurse-submodules origin \
@@ -471,23 +524,86 @@ expect_out "3.x forged tag: names the problem" "not the package.json name and ve
 echo "== @changesets/cli 2.30.0 =="
 # =============================================================================
 
-# tag2: the real `changeset tag`, then the local-tag derivation of the check.
-tag2() { run "$WS" pnpm exec changeset tag; }
+# changesets/action@a45c4d594aa4e2c509dc14a9f2b3b67ba3780d0d (v1.9.0), which the
+# 2.x finalize step runs with `publish: pnpm exec changeset tag` and
+# `commitMode: github-api`, builds its `publishedPackages` output in
+# src/run.ts `runPublish` from the script's stdout, whatever git did:
+#   multi-package repository (tool !== "root"): every line matching
+#     /New tag:\s+(@[^/]+\/[^@]+|[^/]+)@([^\s]+)/ names a package (its name is
+#     looked up among the workspace packages, an unknown name throws) and the
+#     output carries that package's `name` and the `version` in its package.json;
+#   single-package repository (tool "root"): any line matching /New tag:/ adds
+#     the root package once.
+# In github-api mode it then creates each tag on the remote with
+# git.createRef({ ref: refs/tags/<tag>, sha: GITHUB_SHA }) (src/git.ts `pushTag`),
+# which needs no local tag. The helper below reproduces that derivation.
+cat >"$WORK/derive-published.mjs" <<'DERIVE'
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
-echo "-- 2.x: public + private"
+const [stdoutFile, repo, layout] = process.argv.slice(2);
+const stdout = readFileSync(stdoutFile, 'utf8');
+const readPkg = (dir) => JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+const members = (layout === 'single' ? [] : readdirSync(repo, { recursive: true, withFileTypes: true }))
+  .filter((e) => e.isFile() && e.name === 'package.json')
+  .map((e) => join(e.parentPath, e.name))
+  .filter((f) => !f.includes('node_modules') && f !== join(repo, 'package.json'))
+  .map((f) => readPkg(join(f, '..')));
+const released = [];
+if (layout === 'single') {
+  const root = readPkg(repo);
+  if (stdout.split('\n').some((line) => /New tag:/.test(line))) released.push(root);
+} else {
+  const byName = new Map(members.map((p) => [p.name, p]));
+  for (const line of stdout.split('\n')) {
+    const match = line.match(/New tag:\s+(@[^/]+\/[^@]+|[^/]+)@([^\s]+)/);
+    if (match === null) continue;
+    const pkg = byName.get(match[1]);
+    if (pkg === undefined) throw new Error(`Package "${match[1]}" not found.`);
+    released.push(pkg);
+  }
+}
+console.log(JSON.stringify(released.map((p) => ({ name: p.name, version: p.version }))));
+DERIVE
+
+# tag2 [LAYOUT]: the real `changeset tag` with no git identity (the 2.x finalize
+# step gives none), then the action's `publishedPackages` from its stdout.
+# Leaves $PUBLISHED and the CLI's result in $RC/$OUT.
+tag2() {
+  run "$WS" noid pnpm exec changeset tag
+  printf '%s\n' "$OUT" >"$WORK/tag2-$CASE_N.out"
+  PUBLISHED="$(cd "$WS" && node "$WORK/derive-published.mjs" "$WORK/tag2-$CASE_N.out" "$WS" "${1:-multi}" 2>&1)"
+}
+
+# create_remote_tags TAGS...: the action's `createRef` for each reported tag, at
+# the run's commit, with no local tag.
+create_remote_tags() {
+  local tag
+  for tag in "$@"; do git -C "$WS" push -q origin "$(head_sha):refs/tags/$tag"; done
+}
+
+echo "-- 2.x: public + private, git without an identity"
 new_workspace 2 multi "$(config_json '[]' "$PRIV_ON")" \
   @fx/pub 1.0.0 false @fx/priv 1.0.0 true
 detect
 expect_rc "2.x pub+priv: detector accepts" 0
 expect_out "2.x pub+priv: detector reports major 2" "@changesets/cli 2.30.0"
 tag2
-expect_rc "2.x pub+priv: changeset tag succeeds" 0
-expect_eq "2.x pub+priv: tags at HEAD" "$(local_tags)" "@fx/priv@1.0.0,@fx/pub@1.0.0"
+expect_rc "2.x pub+priv: changeset tag exits 0 although git cannot create its tags" 0
+expect_eq "2.x pub+priv: changeset tag still prints a New tag line per package" "$(printf '%s\n' "$OUT" | grep -c 'New tag:')" "2"
+expect_eq "2.x pub+priv: git created no tag, so none is local" "$(local_tags)" ""
+expect_eq "2.x pub+priv: the action reports every tag, private included" "$(printf '%s' "$PUBLISHED" | jq -c 'sort_by(.name)')" '[{"name":"@fx/priv","version":"1.0.0"},{"name":"@fx/pub","version":"1.0.0"}]'
 check 2
-expect_rc "2.x pub+priv: end-state check fails before the push" 1
-push_tags @fx/pub@1.0.0 @fx/priv@1.0.0
+expect_rc "2.x pub+priv: end-state check fails while the remote has no tag" 1
+create_remote_tags @fx/pub@1.0.0
 check 2
-expect_rc "2.x pub+priv: end-state check passes after the push" 0
+expect_rc "2.x pub+priv: end-state check fails while one reported tag is missing" 1
+expect_out "2.x pub+priv: names the missing tag" "@fx/priv@1.0.0"
+create_remote_tags @fx/priv@1.0.0
+expect_eq "2.x pub+priv: still no local tag" "$(local_tags)" ""
+check 2
+expect_rc "2.x pub+priv: end-state check passes with the tags on the remote at the run commit" 0
+expect_out "2.x pub+priv: counts both created tags" "2 created tag(s)"
 
 echo "-- 2.x: prefix-* layout"
 new_workspace 2 prefix "$(config_json '[]' "$PRIV_ON")" \
@@ -497,10 +613,10 @@ expect_rc "2.x prefix-*: detector accepts" 0
 tag2
 expect_rc "2.x prefix-*: changeset tag succeeds" 0
 check 2
-expect_rc "2.x prefix-*: end-state check fails before the push" 1
-push_tags @fx/pub@1.0.0 @fx/priv@1.0.0
+expect_rc "2.x prefix-*: end-state check fails before the tags exist" 1
+create_remote_tags @fx/pub@1.0.0 @fx/priv@1.0.0
 check 2
-expect_rc "2.x prefix-*: end-state check passes after the push" 0
+expect_rc "2.x prefix-*: end-state check passes after the tags exist" 0
 
 echo "-- 2.x: private only"
 new_workspace 2 multi "$(config_json '[]' "$PRIV_ON")" @fx/priv 2.0.0 true
@@ -508,21 +624,36 @@ detect
 expect_rc "2.x private-only: detector accepts" 0
 tag2
 expect_rc "2.x private-only: changeset tag succeeds" 0
-expect_eq "2.x private-only: tags at HEAD" "$(local_tags)" "@fx/priv@2.0.0"
-push_tags @fx/priv@2.0.0
+expect_eq "2.x private-only: no local tag" "$(local_tags)" ""
+expect_eq "2.x private-only: the action reports the private tag" "$PUBLISHED" '[{"name":"@fx/priv","version":"2.0.0"}]'
 check 2
-expect_rc "2.x private-only: end-state check passes" 0
+expect_rc "2.x private-only: end-state check fails with no tag on the remote" 1
+expect_out "2.x private-only: names the missing tag" "@fx/priv@2.0.0"
+create_remote_tags @fx/priv@2.0.0
+check 2
+expect_rc "2.x private-only: end-state check passes with the tag on the remote" 0
+
+echo "-- 2.x: private only, the tag sits at another commit"
+new_workspace 2 multi "$(config_json '[]' "$PRIV_ON")" @fx/priv 2.0.0 true
+add_commit "second"
+tag2
+git -C "$WS" push -q origin "$(git -C "$WS" rev-parse HEAD~1):refs/tags/@fx/priv@2.0.0"
+check 2
+expect_rc "2.x private-only: a reported tag at another commit fails" 1
+expect_out "2.x private-only: names the conflicting tag" "@fx/priv@2.0.0 (points at another commit)"
 
 echo "-- 2.x: single-package repository"
 new_workspace 2 single "$(config_json '[]' '')" solo 1.2.3 false
 detect
 expect_rc "2.x single: detector accepts" 0
-tag2
+tag2 single
 expect_rc "2.x single: changeset tag succeeds" 0
-expect_eq "2.x single: tag is v<version>" "$(local_tags)" "v1.2.3"
-push_tags v1.2.3
+expect_eq "2.x single: the action reports the root package" "$PUBLISHED" '[{"name":"solo","version":"1.2.3"}]'
 check 2
-expect_rc "2.x single: end-state check passes" 0
+expect_rc "2.x single: end-state check fails before the tag exists" 1
+create_remote_tags v1.2.3
+check 2
+expect_rc "2.x single: end-state check passes with the v<version> tag on the remote" 0
 
 echo "-- 2.x: privatePackages absent with a private package"
 new_workspace 2 multi "$(config_json '[]' '')" @fx/pub 1.0.0 false @fx/priv 1.0.0 true
@@ -537,19 +668,16 @@ git -C "$WS" tag -d "@fx/pub@1.0.0" >/dev/null
 add_commit "second"
 tag2
 expect_rc "2.x earlier tag: changeset tag succeeds" 0
-expect_eq "2.x earlier tag: the CLI creates no tag" "$(local_tags)" ""
+expect_eq "2.x earlier tag: the CLI reports no tag" "$PUBLISHED" "[]"
 check 2
 expect_rc "2.x earlier tag: end-state check passes (nothing created)" 0
-# A tag the run created, that appears on the remote at another commit before the
-# check, is reported.
-new_workspace 2 multi "$(config_json '[]' "$PRIV_ON")" @fx/pub 1.0.0 false
-add_commit "second"
-tag2
-expect_eq "2.x conflict: the CLI creates the tag" "$(local_tags)" "@fx/pub@1.0.0"
-git -C "$WS" push -q origin "$(git -C "$WS" rev-parse HEAD~1):refs/tags/@fx/pub@1.0.0"
-check 2
-expect_rc "2.x conflict: end-state check fails" 1
-expect_out "2.x conflict: names the conflicting tag" "@fx/pub@1.0.0 (points at another commit)"
+
+echo "-- 2.x: the end-state check refuses a missing or malformed list"
+PUBLISHED="" check 2
+expect_rc "2.x no list: fails closed" 1
+expect_out "2.x no list: says so" "published packages list is missing"
+PUBLISHED='[{"name":"@fx/pub","version":"1.0.0","extra":1}]' check 2
+expect_rc "2.x malformed list: fails closed" 1
 
 echo
 echo "Results: $PASS passed, $FAIL failed"

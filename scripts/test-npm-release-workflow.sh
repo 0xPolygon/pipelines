@@ -343,7 +343,16 @@ const finPnpm = fin.findIndex((st) => stepUses(st) === 'pnpm/action-setup');
 check('finalize: pnpm/action-setup runs only on the 2.x arm and setup-node stays unconditional', finPnpm >= 0 && norm(fin[finPnpm]?.if) === "needs.version.outputs.cli_major == '2'" && fin.filter((st) => stepUses(st) === 'actions/setup-node').every((st) => !('if' in st)) && fin.some((st) => stepUses(st) === 'actions/setup-node'), norm(fin[finPnpm]?.if));
 check('version job exposes cli_major from the detector', norm(jobs.version?.outputs?.cli_major) === '${{ steps.cli.outputs.major }}', norm(jobs.version?.outputs?.cli_major));
 check('collect-tags permissions are exactly contents: read', json(jobs['collect-tags']?.permissions) === json({ contents: 'read' }), json(jobs['collect-tags']?.permissions));
-check('collect-tags has no app token, no secret, no id-token and no env', !/create-github-app-token|secrets\.|id-token|app-token/.test(json(jobs['collect-tags'])) && !('env' in (jobs['collect-tags'] ?? {})) && ct.every((st) => !('env' in st)));
+// The one env the job carries is the git identity on the tag step (below);
+// everything else stays env-free, so no credential or setting can ride in.
+const identityEnv = {
+  GIT_AUTHOR_NAME: 'github-actions[bot]',
+  GIT_AUTHOR_EMAIL: '41898282+github-actions[bot]@users.noreply.github.com',
+  GIT_COMMITTER_NAME: 'github-actions[bot]',
+  GIT_COMMITTER_EMAIL: '41898282+github-actions[bot]@users.noreply.github.com'
+};
+check('collect-tags has no app token, no secret, no id-token, and no env except the git identity on the tag step', !/create-github-app-token|secrets\.|id-token|app-token/.test(json(jobs['collect-tags'])) && !('env' in (jobs['collect-tags'] ?? {})) && ct.every((st, i) => i === ctColl || !('env' in st)), json(ct.map((st) => st.env)));
+check('collect-tags gives the tag step, and only that step, a git committer and author identity (`changeset git-tag` makes annotated tags, which git refuses without one)', json(Object.entries(ct[ctColl]?.env ?? {}).sort()) === json(Object.entries(identityEnv).sort()) && (json(wf).match(/GIT_(AUTHOR|COMMITTER)_(NAME|EMAIL)/g) ?? []).length === 4 && !('env' in wf) && !/user\.(name|email)/.test(json(wf)), json(ct[ctColl]?.env));
 check('collect-tags installs frozen with --ignore-scripts, then runs the detector, then the collect step, then uploads one artifact', ctInst >= 0 && norm(ct[ctInst]?.run) === 'pnpm install --frozen-lockfile --ignore-scripts' && ctDet > ctInst && ctColl > ctDet && ctUp > ctColl && norm(ct[ctColl]?.if) === "steps.cli.outputs.major == '3'" && ct[ctColl]?.id === 'tag-collect' && ct.filter((st) => stepUses(st) === 'actions/upload-artifact').length === 1 && /tag-collect\.outputs\.tags-file/.test(ct[ctUp]?.with?.path ?? ''), json([ctInst, ctDet, ctColl, ctUp]));
 check('collect-tags runs no changeset command of its own', !ct.some((st) => /changeset/.test(st.run ?? '')));
 const finalCollect = fin.filter((st) => stepUses(st)?.endsWith('/tag-and-release')).length;
@@ -359,6 +368,9 @@ check('finalize (3.x arm) runs no run step, pnpm exec or changeset call after th
 check('the tag-and-release step runs only on major 3, after the token mint and before the tag check and the Latest correction, with its inputs through env', tagRel > mint && tagRel > act && norm(fin[tagRel]?.if) === "needs.version.outputs.cli_major == '3'" && fin[tagRel]?.with?.['github-token'] === '${{ steps.app-token.outputs.token }}' && fin[tagRel]?.with?.retries === 3 && !/\$\{\{/.test(String(fin[tagRel]?.with?.script ?? '')) && fin[tagRel]?.env?.TAGS_FILE === '${{ runner.temp }}/release-tags/tags.json', json(fin[tagRel]));
 const tagCheck = fin.findIndex((st) => stepUses(st)?.endsWith('/check-release-tags'));
 check('finalize checks release tags after both tagging arms and before the Latest correction', tagCheck > act && tagCheck > tagRel && tagCheck < fix, `check-release-tags at ${tagCheck}, correction at ${fix}`);
+const checkAction = fs.readFileSync(path.join(repoRoot, '.github/actions/check-release-tags/action.yml'), 'utf8');
+const checkRun = String(YAML.parse(checkAction).runs?.steps?.[0]?.run ?? '');
+check('the tag check receives what changesets/action reported (2.x publishedPackages) as an input, through env and never in script text', fin[tagCheck]?.with?.['published-packages'] === '${{ steps.changesets.outputs.publishedPackages }}' && YAML.parse(checkAction).runs?.steps?.[0]?.env?.PUBLISHED_PACKAGES === '${{ inputs.published-packages }}' && !/\$\{\{/.test(checkRun), json(fin[tagCheck]?.with));
 check('the tag check receives the detected major and the validated tags file as inputs, with no expression in a script', fin[tagCheck]?.with?.major === '${{ needs.version.outputs.cli_major }}' && /release-tags\/tags\.json/.test(String(fin[tagCheck]?.with?.['tags-file'] ?? '')) && /needs\.version\.outputs\.cli_major == '3'/.test(String(fin[tagCheck]?.with?.['tags-file'] ?? '')), json(fin[tagCheck]?.with));
 // The end-state check runs on every run; only the artifact download depends
 // on the publish job (the artifact exists only when publish ran).

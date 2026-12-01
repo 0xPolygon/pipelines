@@ -368,9 +368,21 @@ jobs:
         id: cli
 
       # The action removes the pipelines checkout itself before the CLI starts.
+      # `changeset git-tag` makes annotated tags, which git refuses to create
+      # without a committer identity; the CLI reports each tag and exits 0
+      # anyway, so this step would fail on the mismatch between the tags
+      # reported and the tags created. A runner has no identity, so one is
+      # given to this step only, through the environment (no git config, no
+      # repository file). The tags stay local to this job; finalize creates
+      # them on the remote.
       - uses: ./.pipelines/.github/actions/tag-and-release
         id: tag-collect
         if: steps.cli.outputs.major == '3'
+        env:
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.cli.outputs.major == '3'
@@ -601,8 +613,9 @@ jobs:
       # passes, and a re-run after the tags exist passes. Runs before the
       # Latest correction below so a failure of that cosmetic step cannot hide
       # a missing tag or Release. Only the artifact download depends on the
-      # publish job having run; the tags it checks are in this job's clone
-      # (2.x) or in the validated tags file (3.x).
+      # publish job having run; the tags it checks are the packages
+      # changesets/action reported (2.x) or the validated tags file (3.x), each
+      # read from the remote, never from a local clone.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.publish.result == 'success'
         with:
@@ -650,6 +663,9 @@ jobs:
           major: ${{ needs.version.outputs.cli_major }}
           # Empty on 2.x, where there is no tags file.
           tags-file: ${{ needs.version.outputs.cli_major == '3' && format('{0}/release-tags/tags.json', runner.temp) || '' }}
+          # 2.x: what changesets/action reported tagging, private packages
+          # included, as data (empty on 3.x, where the step did not run).
+          published-packages: ${{ steps.changesets.outputs.publishedPackages }}
           token: ${{ github.token }}
 
       # Moves Latest off a Release that is not the highest stable version of
