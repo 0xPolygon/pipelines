@@ -360,12 +360,23 @@ jobs:
           path: .pipelines
           sparse-checkout: |
             .github/actions/check-changesets-cli
+            .github/actions/check-cli-major
             .github/actions/workspace-patterns
             .github/actions/tag-and-release
           persist-credentials: false
 
       - uses: ./.pipelines/.github/actions/check-changesets-cli
         id: cli
+
+      # This job's own detection must agree with the version job's. A
+      # disagreement would skip the tag and upload steps below and let the job
+      # succeed with no tags artifact, which would let publish run. This step
+      # must stay ahead of tag-and-release, which deletes the pipelines
+      # checkout.
+      - uses: ./.pipelines/.github/actions/check-cli-major
+        with:
+          major: ${{ steps.cli.outputs.major }}
+          expected: ${{ needs.version.outputs.cli_major }}
 
       # The action removes the pipelines checkout itself before the CLI starts.
       # `changeset git-tag` makes annotated tags, which git refuses to create

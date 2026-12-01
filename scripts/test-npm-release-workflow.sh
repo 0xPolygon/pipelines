@@ -390,6 +390,10 @@ const identityEnv = {
 check('collect-tags has no app token, no secret, no id-token, and no env except the git identity on the tag step', !/create-github-app-token|secrets\.|id-token|app-token/.test(json(jobs['collect-tags'])) && !('env' in (jobs['collect-tags'] ?? {})) && ct.every((st, i) => i === ctColl || !('env' in st)), json(ct.map((st) => st.env)));
 check('collect-tags gives the tag step, and only that step, a git committer and author identity (`changeset git-tag` makes annotated tags, which git refuses without one)', json(Object.entries(ct[ctColl]?.env ?? {}).sort()) === json(Object.entries(identityEnv).sort()) && (json(wf).match(/GIT_(AUTHOR|COMMITTER)_(NAME|EMAIL)/g) ?? []).length === 4 && !('env' in wf) && !/user\.(name|email)/.test(json(wf)), json(ct[ctColl]?.env));
 check('collect-tags installs frozen with --ignore-scripts, then runs the detector, then the collect step, then uploads one artifact', ctInst >= 0 && norm(ct[ctInst]?.run) === 'pnpm install --frozen-lockfile --ignore-scripts' && ctDet > ctInst && ctColl > ctDet && ctUp > ctColl && norm(ct[ctColl]?.if) === "steps.cli.outputs.major == '3'" && ct[ctColl]?.id === 'tag-collect' && ct.filter((st) => stepUses(st) === 'actions/upload-artifact').length === 1 && /tag-collect\.outputs\.tags-file/.test(ct[ctUp]?.with?.path ?? ''), json([ctInst, ctDet, ctColl, ctUp]));
+const ctMajor = ct.map((st, i) => ({ st, i })).filter(({ st }) => stepUses(st)?.endsWith('/check-cli-major'));
+check('collect-tags has exactly one unconditional check-cli-major step, after the detector and before the tag step, comparing the detector major with the version job output', ctMajor.length === 1 && !('if' in ctMajor[0].st) && ct[ctDet]?.id === 'cli' && ctMajor[0].i > ctDet && ctMajor[0].i < ctColl && ct[ctColl]?.id === 'tag-collect' && json(ctMajor[0].st.with) === json({ major: '${{ steps.cli.outputs.major }}', expected: '${{ needs.version.outputs.cli_major }}' }), json(ctMajor.map(({ i, st }) => [i, st.if, st.with])));
+const ctSparse = String(ct.find((st) => stepUses(st) === 'actions/checkout' && st.with?.path === '.pipelines')?.with?.['sparse-checkout'] ?? '').split('\n').map((l) => l.trim());
+check('collect-tags: the .pipelines sparse checkout lists check-cli-major', ctSparse.includes('.github/actions/check-cli-major'), json(ctSparse));
 check('collect-tags runs no changeset command of its own', !ct.some((st) => /changeset/.test(st.run ?? '')));
 const finalCollect = fin.filter((st) => stepUses(st)?.endsWith('/tag-and-release')).length;
 check('finalize runs no collect step and no changeset git-tag call', finalCollect === 0 && !/git-tag/.test(json(fin)) && !fin.some((st) => /changeset (git-)?tag/.test(String(st.run ?? ''))), json(fin.filter((st) => /git-tag/.test(json(st))).length));
@@ -468,6 +472,7 @@ const ctWant = [
   'run:pnpm install --frozen-lockfile --ignore-scripts if:',
   'actions/checkout if:',
   './.pipelines/.github/actions/check-changesets-cli if:',
+  './.pipelines/.github/actions/check-cli-major if:',
   "./.pipelines/.github/actions/tag-and-release if:steps.cli.outputs.major == '3'",
   "actions/upload-artifact if:steps.cli.outputs.major == '3'"
 ];

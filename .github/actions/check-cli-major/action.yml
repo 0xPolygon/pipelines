@@ -2,12 +2,17 @@ name: Check CLI major
 description: >
   Fails unless the given @changesets/cli major is exactly 2 or 3. It is a
   plain Node script that reads one value and runs no repository code, so it can
-  sit in a job that holds or is about to mint a release credential.
+  sit in a job that holds or is about to mint a release credential. When
+  `expected` is set, it also fails unless the major equals it.
 
 inputs:
   major:
     description: The major reported by the detector (a job output or a step output).
     required: true
+  expected:
+    description: Optional. A major the given one must equal, for a job that detects the major itself and must agree with an earlier job's detection.
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -19,4 +24,5 @@ runs:
         # to prevent expression injection.
         ACTION_PATH: ${{ github.action_path }}
         CLI_MAJOR: ${{ inputs.major }}
+        EXPECTED_MAJOR: ${{ inputs.expected }}
       run: node "$ACTION_PATH/check-cli-major.mjs"
