@@ -27,7 +27,8 @@
     "contents": "write",
     "pull-requests": "write",
     "id-token": "write",
-    "attestations": "write"
+    "attestations": "write",
+    "actions": "read"
   },
   "allowedRefs": [
     "main"

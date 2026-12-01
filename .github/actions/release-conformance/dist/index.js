@@ -8610,7 +8610,8 @@ const FIXED_CEILING = {
     contents: 'write',
     'pull-requests': 'write',
     'id-token': 'write',
-    attestations: 'write'
+    attestations: 'write',
+    actions: 'read'
 };
 const FIXED_ALLOWED_REFS = ['main'];
 const RANK = { none: 0, read: 1, write: 2 };

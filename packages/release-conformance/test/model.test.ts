@@ -310,6 +310,14 @@ suite('canonical profile', () => {
     assert.deepEqual({ ...after, floor: before.floor }, before);
   });
 
+  test('allows `actions: read` in the ceiling without requiring it in either floor', () => {
+    for (const shape of ['pr1', 'pr2'] as const) {
+      const profile = profileFor(shape);
+      assert.equal(profile.ceiling['actions'], 'read');
+      assert.equal(profile.floor['actions'], undefined);
+    }
+  });
+
   test('keeps the ceiling above both floors', () => {
     for (const shape of ['pr1', 'pr2'] as const) {
       const profile = profileFor(shape);

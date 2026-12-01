@@ -30,6 +30,9 @@ permissions:
   # repository (see the README, "npm release: what a consuming repository
   # must configure").
   id-token: write # required for npm OIDC trusted publishing
+  # The shared workflow's publish-environment preflight reads the `npm-publish`
+  # environment's protection rules, which needs Actions read on a private repository.
+  actions: read
 
 jobs:
   release:

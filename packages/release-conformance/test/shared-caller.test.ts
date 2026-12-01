@@ -96,6 +96,7 @@ suite('passing callers', () => {
       profile: pr2,
       label: 'job-level permissions under an empty top level, extra read-only job'
     },
+    { name: 'pass-actions-read.yml', profile: pr2, label: 'actions: read is allowed' },
     {
       name: 'pass-extra-steps-job.yml',
       profile: pr2,
@@ -152,6 +153,7 @@ suite('failing callers: each fixture fails exactly the intended rule', () => {
     { name: 'fail-ceiling-write-all.yml', rule: 'caller/permissions-ceiling' },
     { name: 'fail-ceiling-no-block.yml', rule: 'caller/permissions-ceiling' },
     { name: 'fail-ceiling-packages-write.yml', rule: 'caller/permissions-ceiling' },
+    { name: 'fail-ceiling-actions-write.yml', rule: 'caller/permissions-ceiling' },
     { name: 'fail-floor-missing-attestations.yml', rule: 'caller/permissions-floor', profile: pr2 },
     { name: 'fail-scope-second-job-inherits.yml', rule: 'caller/publish-permission-scope' },
     { name: 'fail-scope-second-job-token.yml', rule: 'caller/publish-permission-scope' },

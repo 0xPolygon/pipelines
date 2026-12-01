@@ -29,7 +29,8 @@ export const FIXED_CEILING: Record<string, PermissionLevel> = {
   contents: 'write',
   'pull-requests': 'write',
   'id-token': 'write',
-  attestations: 'write'
+  attestations: 'write',
+  actions: 'read'
 };
 export const FIXED_ALLOWED_REFS = ['main'];
 

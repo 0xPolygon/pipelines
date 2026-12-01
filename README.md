@@ -225,7 +225,9 @@ skips `publish` and is tagged by `finalize` without any approval.
   `scripts/check-publish-environment.sh <owner>/<repo>`. The script cannot
   check two conditions, which need a human: that the required reviewers hold
   no npm publish rights, and that only organisation admins can edit the
-  environment's protection rules.
+  environment's protection rules. The release trigger grants `actions: read`
+  so the release workflow can read the `npm-publish` environment's protection
+  rules.
 - **Trust config.** Each package's npm trusted-publisher configuration names
   the repository's release trigger workflow file and the environment
   `npm-publish`. Verify the environment with the script **before** recreating
