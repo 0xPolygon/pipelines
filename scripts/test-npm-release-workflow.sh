@@ -66,7 +66,8 @@ check "id-token: write only in: $EXPECTED_ID_TOKEN_JOBS" $? "got: $actual_idt"
 # --- Every job has its own permissions block ---
 missing=""
 for j in $(job_names); do
-  job_block "$j" | grep -qE '^    permissions:' || missing="$missing $j"
+  block="$(job_block "$j")"
+  grep -qE '^    permissions:' <<<"$block" || missing="$missing $j"
 done
 [ -z "$missing" ]
 check "every job declares permissions:" $? "missing:$missing"
@@ -74,10 +75,12 @@ check "every job declares permissions:" $? "missing:$missing"
 # --- Release guard placement ---
 bad=""
 for j in $GUARDED_JOBS; do
-  job_block "$j" | grep -qE 'uses: \./.*release-guard' || bad="$bad $j(missing)"
+  block="$(job_block "$j")"
+  grep -qE 'uses: \./.*release-guard' <<<"$block" || bad="$bad $j(missing)"
 done
 for j in $UNGUARDED_JOBS; do
-  ! job_block "$j" | grep -qE 'release-guard' || bad="$bad $j(present)"
+  block="$(job_block "$j")"
+  ! grep -qE 'release-guard' <<<"$block" || bad="$bad $j(present)"
 done
 [ -z "$bad" ]
 check "release-guard in [$GUARDED_JOBS], not in [$UNGUARDED_JOBS]" $? "$bad"
@@ -484,12 +487,12 @@ const vwant = [
   'actions/checkout',
   './.pipelines/.github/actions/check-workspace-protocol',
   './.pipelines/.github/actions/check-version-script',
-  './.pipelines/.github/actions/check-release-head',
   'run:rm -rf .pipelines .pipelines-guard',
   'run:pnpm install --frozen-lockfile --ignore-scripts',
   'actions/checkout',
   './.pipelines/.github/actions/check-changesets-cli',
   './.pipelines/.github/actions/check-cli-major',
+  './.pipelines/.github/actions/check-release-head',
   'run:rm -rf .pipelines',
   'actions/create-github-app-token',
   'changesets/action',
@@ -501,6 +504,10 @@ check('version steps are exactly the allowlist, in order', json(vhave) === json(
 const vhead = vsteps.findIndex((st) => stepUses(st)?.endsWith('/check-release-head'));
 const vtoken = vsteps.findIndex((st) => stepUses(st) === 'actions/create-github-app-token');
 const notSuperseded = "steps.head.outputs.superseded != 'true'";
+const vchk = vsteps.findIndex((st) => stepUses(st)?.endsWith('/check-cli-major'));
+const vpair = vsteps.findIndex((st, i) => i > vhead && norm(st.run ?? '') === 'rm -rf .pipelines');
+check('version job: the head check runs after the install and CLI checks, and only the checkout removal sits between it and the token mint', vhead > vchk && vchk >= 0 && vpair === vhead + 1 && vtoken === vpair + 1, `cli-major ${vchk} head ${vhead} rm ${vpair} token ${vtoken}`);
+check('version job: the head check is given the job token, not an app secret', vsteps[vhead]?.with?.token === '${{ github.token }}' && json(vsteps[vhead]?.with) === json({ token: '${{ github.token }}' }), json(vsteps[vhead]?.with));
 check('version job: head check has id head and runs unconditionally', vsteps[vhead]?.id === 'head' && !('if' in (vsteps[vhead] ?? {})));
 check('version job: token minting and both changesets/action arms are skipped in a superseded run', norm(vsteps[vtoken]?.if) === notSuperseded && norm(vsteps[vact]?.if) === `steps.cli.outputs.major == '2' && ${notSuperseded}` && norm(vsteps[vact3]?.if) === `steps.cli.outputs.major == '3' && ${notSuperseded}`, json([vsteps[vtoken]?.if, vsteps[vact]?.if, vsteps[vact3]?.if]));
 // The allowlist does not look at a step's shell, env or with values, or at

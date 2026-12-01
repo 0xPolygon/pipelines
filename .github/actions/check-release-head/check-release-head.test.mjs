@@ -100,4 +100,99 @@ describe('release head check', () => {
     });
     assert.equal(code, 1);
   });
+
+  it('does not count a dot-prefixed .md file as a changeset', async () => {
+    const { fetchImpl, urls } = headIs(NEWER);
+    const { outputs } = await run({ files: ['.hidden.md'], fetchImpl });
+    assert.equal(outputs.superseded, 'false');
+    assert.deepEqual(urls, []);
+  });
+
+  it('fails, rather than reporting superseded, when a 200 answer has no commit SHA', async () => {
+    for (const body of [{}, { object: {} }, { object: { sha: '' } }, { object: { sha: 'main' } }]) {
+      const { code, outputs, out } = await run({
+        files: ['a-change.md'],
+        fetchImpl: async () => ({ ok: true, status: 200, json: async () => body })
+      });
+      assert.equal(code, 1);
+      assert.equal(outputs.superseded, undefined);
+      assert.match(out, /the response has no commit SHA/);
+    }
+  });
+
+  it('fails when the run has no commit SHA', async () => {
+    const lines = [];
+    const code = await main({
+      env: { REF: 'refs/heads/main', SHA: '', REPOSITORY: 'o/r', GITHUB_TOKEN: 't' },
+      cwd: repo(['a-change.md']),
+      fetchImpl: headIs(SHA).fetchImpl,
+      log: (l) => lines.push(l),
+      setOutput: () => {}
+    });
+    assert.equal(code, 1);
+  });
+
+  it('retries a 5xx answer and a network error, then reads the head', async () => {
+    const answers = [
+      async () => ({ ok: false, status: 502 }),
+      async () => {
+        throw new TypeError('fetch failed');
+      },
+      async () => ({ ok: true, status: 200, json: async () => ({ object: { sha: SHA } }) })
+    ];
+    let calls = 0;
+    const { code, outputs } = await run({
+      files: ['a-change.md'],
+      fetchImpl: (...args) => answers[calls++](...args)
+    });
+    assert.equal(code, 0);
+    assert.equal(calls, 3);
+    assert.equal(outputs.superseded, 'false');
+  });
+
+  it('still fails closed after the retries are used up, and does not retry a 404', async () => {
+    let calls = 0;
+    const failing = await run({
+      files: ['a-change.md'],
+      fetchImpl: async () => {
+        calls++;
+        return { ok: false, status: 503 };
+      }
+    });
+    assert.equal(failing.code, 1);
+    assert.equal(calls, 3);
+
+    calls = 0;
+    const missing = await run({
+      files: ['a-change.md'],
+      fetchImpl: async () => {
+        calls++;
+        return { ok: false, status: 404 };
+      }
+    });
+    assert.equal(missing.code, 1);
+    assert.equal(calls, 1);
+  });
+
+  it('gives every request a timeout signal', async () => {
+    let signal;
+    await run({
+      files: ['a-change.md'],
+      fetchImpl: async (_url, init) => {
+        signal = init.signal;
+        return { ok: true, status: 200, json: async () => ({ object: { sha: SHA } }) };
+      }
+    });
+    assert.ok(signal instanceof AbortSignal);
+  });
+
+  it('escapes a branch name echoed into an error', async () => {
+    const { out } = await run({
+      files: ['a-change.md'],
+      fetchImpl: async () => ({ ok: false, status: 404 }),
+      ref: 'refs/heads/x%0A::set-output'
+    });
+    assert.doesNotMatch(out, /x%0A/);
+    assert.match(out, /x%250A/);
+  });
 });

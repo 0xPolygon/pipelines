@@ -264,7 +264,10 @@ skips `publish` and is tagged by `finalize` without any approval.
   `version` job and
   releases with nothing public to publish never wait on it. The `version` job
   has its own group, so release PR updates also run one at a time; a run that
-  a newer push has replaced leaves the release PR to the newer run. Runs on different
+  a newer push has replaced leaves the release PR to the newer run, which
+  assumes that run writes it: if it does not run or fails first, the release PR
+  stays stale until the next push (no publish is affected), so re-run the run
+  for the newest commit. Runs on different
   refs are not serialized, and the registry's package document can lag a
   fresh publish, so a publish that starts immediately after another may still
   read a stale `latest`.

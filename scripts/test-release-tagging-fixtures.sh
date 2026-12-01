@@ -63,7 +63,7 @@ expect_rc() {
 }
 # expect_out LABEL FIXED_STRING -- $OUT must contain the string.
 expect_out() {
-  if printf '%s' "$OUT" | grep -qF -- "$2"; then pass "$1"; else fail "$1 (output lacks: $2)" "$OUT"; fi
+  if grep -qF -- "$2" <<<"$OUT"; then pass "$1"; else fail "$1 (output lacks: $2)" "$OUT"; fi
 }
 expect_eq() {
   if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 (got '$2', wanted '$3')"; fi

@@ -33,21 +33,63 @@ export function hasPendingChangesets(cwd) {
   );
 }
 
-// The git refs endpoint, not the commits one: it reads the ref itself, so it
-// reflects a push as soon as the push is accepted.
-export async function readBranchHead({ apiUrl, repository, branch, token, fetchImpl = fetch }) {
-  const path = branch.split('/').map(encodeURIComponent).join('/');
-  const response = await fetchImpl(`${apiUrl}/repos/${repository}/git/ref/heads/${path}`, {
+const REQUEST_TIMEOUT_MS = 15_000;
+const MAX_ATTEMPTS = 3;
+const GIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+// A hung request would hold the version group, and every run queued behind
+// it, until the job timeout. 5xx answers and network errors are retried; any
+// other failure ends the read.
+const readOnce = async ({ url, token, fetchImpl }) => {
+  const response = await fetchImpl(url, {
     headers: {
       Accept: 'application/vnd.github+json',
       Authorization: `Bearer ${token}`,
       'X-GitHub-Api-Version': '2022-11-28'
-    }
+    },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
   });
+  if (response.status >= 500) {
+    const err = new Error(`GitHub answered ${response.status}`);
+    err.transient = true;
+    throw err;
+  }
   if (!response.ok) throw new Error(`GitHub answered ${response.status}`);
+  // Only a real commit id counts: a malformed answer must fail the step, not
+  // read as a head that differs from this run's commit.
   const sha = (await response.json())?.object?.sha;
-  if (typeof sha !== 'string' || sha === '') throw new Error('the response has no commit SHA');
+  if (typeof sha !== 'string' || !GIT_SHA.test(sha))
+    throw new Error('the response has no commit SHA');
   return sha;
+};
+
+// The git refs endpoint, not the commits one: it reads the ref itself, so it
+// reflects a push as soon as the push is accepted. A read that still returned
+// the previous head would make the newest run stand down; the next push
+// recovers that.
+export async function readBranchHead({
+  apiUrl,
+  repository,
+  branch,
+  token,
+  fetchImpl = fetch,
+  attempts = MAX_ATTEMPTS
+}) {
+  const path = branch.split('/').map(encodeURIComponent).join('/');
+  const url = `${apiUrl}/repos/${repository}/git/ref/heads/${path}`;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await readOnce({ url, token, fetchImpl });
+    } catch (err) {
+      // A thrown non-HTTP error (network, timeout) has no `transient` flag but
+      // is also retried; only answers that are final stop the loop.
+      const final =
+        err instanceof Error &&
+        !err.transient &&
+        (/^GitHub answered /.test(err.message) || /^the response has no/.test(err.message));
+      if (final || attempt >= attempts) throw err;
+    }
+  }
 }
 
 export async function main({
@@ -72,7 +114,8 @@ export async function main({
   const sha = env.SHA ?? '';
   if (!ref.startsWith('refs/heads/') || sha === '') {
     log(
-      `::error::Cannot tell which branch and commit this run is for (ref '${ref}', sha '${sha}').`
+      `::error::Cannot tell which branch and commit this run is for ` +
+        `(ref '${escapeCommandData(ref)}', sha '${escapeCommandData(sha)}').`
     );
     return 1;
   }

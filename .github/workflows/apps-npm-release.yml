@@ -161,19 +161,6 @@ jobs:
         with:
           enabled: 'true'
 
-      # A newer push may have landed while this run waited or ran. Rebuilding
-      # the release PR from this older checkout would overwrite the newer
-      # run's work, and when the newer push was the release PR being merged it
-      # opens a duplicate of that PR. A superseded run with changesets pending
-      # leaves the release PR to the newer run. A run with no changesets
-      # pending is never superseded: it publishes its own commit. A push that
-      # lands after this step can still slip through; the window is the
-      # install and changesets steps below.
-      - uses: ./.pipelines/.github/actions/check-release-head
-        id: head
-        with:
-          token: ${{ github.token }}
-
       # changesets/action in github-api mode commits untracked files too, so
       # the pipelines checkout must be gone before it runs or it would land in
       # the Version Packages commit.
@@ -205,6 +192,7 @@ jobs:
             .github/actions/check-changesets-cli
             .github/actions/workspace-patterns
             .github/actions/check-cli-major
+            .github/actions/check-release-head
           persist-credentials: false
 
       - uses: ./.pipelines/.github/actions/check-changesets-cli
@@ -216,6 +204,25 @@ jobs:
       - uses: ./.pipelines/.github/actions/check-cli-major
         with:
           major: ${{ steps.cli.outputs.major }}
+
+      # A newer push may have landed while this run waited or ran. Rebuilding
+      # the release PR from this older checkout would overwrite the newer
+      # run's work, and when the newer push was the release PR being merged it
+      # opens a duplicate of that PR. A superseded run with changesets pending
+      # leaves the release PR to the newer run. A run with no changesets
+      # pending is never superseded: it publishes its own commit.
+      #
+      # This runs last, just before the token mint, so the window a later push
+      # can still slip through is only the mint and changesets/action. It
+      # assumes the newer run writes the release PR: if that run does not run
+      # or fails first, the release PR stays stale until the next push (no
+      # publish, tag or version is affected). The head read is eventually
+      # consistent, so a stale read could make the newest run stand down; the
+      # next push recovers it.
+      - uses: ./.pipelines/.github/actions/check-release-head
+        id: head
+        with:
+          token: ${{ github.token }}
 
       - name: Remove the pipelines checkout
         run: rm -rf .pipelines
@@ -522,6 +529,7 @@ jobs:
           sparse-checkout: |
             .github/actions/release-guard
             .github/actions/check-cli-major
+            .github/actions/check-release-head
           persist-credentials: false
 
       - uses: ./.pipelines-guard/.github/actions/release-guard
