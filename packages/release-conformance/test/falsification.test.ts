@@ -6,10 +6,9 @@ import { after, describe, it } from 'node:test';
 
 import type { Finding, Profile } from '../src/types.ts';
 
-import { deriveProfile } from '../src/canonical.ts';
 import { runChecks } from '../src/engine.ts';
 import { NEVER_WAIVABLE_RULE_IDS, WAIVABLE_RULE_IDS } from '../src/exceptions.ts';
-import { parseWorkflow } from '../src/workflow-model.ts';
+import { liveProfile, skeletonProfile } from './helpers/live-profile.ts';
 
 const suite = (name: string, body: () => void): void => {
   void describe(name, body);
@@ -26,17 +25,8 @@ after(() => {
   for (const dir of scratch) rmSync(dir, { recursive: true, force: true });
 });
 
-const loadProfile = (shape: 'pr1' | 'pr2'): Profile => {
-  const read = (name: string) =>
-    parseWorkflow({
-      file: name,
-      text: readFileSync(join(fixtures, 'canonical', shape, name), 'utf8')
-    });
-  return deriveProfile({
-    trigger: read('apps-npm-release-trigger.yml'),
-    release: read('apps-npm-release.yml')
-  });
-};
+const loadProfile = (shape: 'pr1' | 'pr2'): Profile =>
+  shape === 'pr1' ? liveProfile() : skeletonProfile();
 const profiles = { pr1: loadProfile('pr1'), pr2: loadProfile('pr2') };
 
 interface Fixture {

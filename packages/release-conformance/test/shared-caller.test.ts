@@ -6,10 +6,14 @@ import { after, describe, it } from 'node:test';
 
 import type { Finding, Profile, RuleContext } from '../src/types.ts';
 
-import { deriveProfile } from '../src/canonical.ts';
 import { scanRepo } from '../src/repo-scan.ts';
 import { checkSharedCaller } from '../src/rules/shared-caller.ts';
-import { parseWorkflow } from '../src/workflow-model.ts';
+import {
+  liveProfile,
+  liveWorkflows,
+  skeletonDir,
+  skeletonProfile
+} from './helpers/live-profile.ts';
 
 /** `node:test` registration returns a promise that runner bookkeeping owns; callers never await it. */
 const suite = (name: string, body: () => void): void => {
@@ -22,20 +26,10 @@ const test = (name: string, body: () => void): void => {
 const fixtures = join(import.meta.dirname, 'fixtures');
 const callerDir = join(fixtures, 'shared-caller');
 
-const loadProfile = (shape: 'pr1' | 'pr2' | 'pr3'): Profile => {
-  const read = (name: string) =>
-    parseWorkflow({
-      file: name,
-      text: readFileSync(join(fixtures, 'canonical', shape, name), 'utf8')
-    });
-  return deriveProfile({
-    trigger: read('apps-npm-release-trigger.yml'),
-    release: read('apps-npm-release.yml')
-  });
-};
+const loadProfile = (shape: 'pr1' | 'pr2'): Profile =>
+  shape === 'pr1' ? liveProfile() : skeletonProfile();
 const pr1 = loadProfile('pr1');
 const pr2 = loadProfile('pr2');
-const pr3 = loadProfile('pr3');
 
 const context: RuleContext = {
   defaultBranch: 'main',
@@ -119,9 +113,9 @@ suite('passing callers', () => {
   }
 
   for (const shape of ['pr1', 'pr2'] as const) {
-    test(`the canonical trigger of ${shape} passes in the checker's own repository`, () => {
+    test(`the ${shape === 'pr1' ? 'live' : 'attestation skeleton'} trigger passes in the checker's own repository`, () => {
       const findings = runRule({
-        dir: join(fixtures, 'canonical', shape),
+        dir: shape === 'pr1' ? liveWorkflows : skeletonDir,
         name: 'apps-npm-release-trigger.yml',
         profile: shape === 'pr1' ? pr1 : pr2,
         ctx: { ...context, repository: '0xPolygon/pipelines' }
@@ -191,7 +185,7 @@ suite('shared caller: allowed opt-in inputs', () => {
     'pass-opt-in-version-script-expression.yml'
   ]) {
     test(`${name} passes when the release workflow declares the input`, () => {
-      assert.deepEqual(runRule({ dir: callerDir, name, profile: pr3 }), []);
+      assert.deepEqual(runRule({ dir: callerDir, name, profile: pr1 }), []);
     });
   }
 
@@ -199,7 +193,7 @@ suite('shared caller: allowed opt-in inputs', () => {
     const findings = runRule({
       dir: callerDir,
       name: 'fail-opt-in-version-script-string.yml',
-      profile: pr3
+      profile: pr1
     });
     assert.deepEqual(ruleIds(findings), ['caller/inputs']);
     assert.ok(findings[0]?.message.includes('version_script'));
@@ -210,7 +204,7 @@ suite('shared caller: allowed opt-in inputs', () => {
     'fail-opt-in-version-script-quoted-true.yml'
   ]) {
     test(`${name}: a quoted string is not a boolean`, () => {
-      const findings = runRule({ dir: callerDir, name, profile: pr3 });
+      const findings = runRule({ dir: callerDir, name, profile: pr1 });
       assert.deepEqual(ruleIds(findings), ['caller/inputs']);
     });
   }
@@ -223,7 +217,7 @@ suite('shared caller: allowed opt-in inputs', () => {
     const text = base.replace('      version_script: true\n', `${yaml}\n`);
     assert.notEqual(text, base, 'the fixture line to replace moved');
     writeFileSync(join(dir, 'case.yml'), text);
-    return runRule({ dir, name: 'case.yml', profile: pr3 });
+    return runRule({ dir, name: 'case.yml', profile: pr1 });
   };
 
   const rejectedValues: [string, string][] = [
@@ -254,7 +248,7 @@ suite('shared caller: allowed opt-in inputs', () => {
   });
 
   test('an unknown key still fails and the message lists the opt-ins', () => {
-    const findings = runRule({ dir: callerDir, name: 'fail-inputs-unknown-key.yml', profile: pr3 });
+    const findings = runRule({ dir: callerDir, name: 'fail-inputs-unknown-key.yml', profile: pr1 });
     assert.deepEqual(ruleIds(findings), ['caller/inputs']);
     assert.ok(findings[0]?.message.includes('foo'));
     assert.ok(findings[0]?.message.includes('Allowed opt-ins: version_script'));
@@ -262,11 +256,12 @@ suite('shared caller: allowed opt-in inputs', () => {
   });
 
   test('the opt-in fails when the release workflow does not declare the input', () => {
-    assert.deepEqual(pr2.optInWithKeys, []);
+    // Both committed shapes declare the input, so derive one that does not.
+    const undeclared: Profile = { ...pr1, optInWithKeys: [] };
     const findings = runRule({
       dir: callerDir,
       name: 'pass-opt-in-version-script-true.yml',
-      profile: pr2
+      profile: undeclared
     });
     assert.deepEqual(ruleIds(findings), ['caller/inputs']);
     assert.ok(findings[0]?.message.includes('version_script'));

@@ -1,15 +1,14 @@
 import { strict as assert } from 'node:assert';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 
 import type { CheckResult, Finding, Profile } from '../src/types.ts';
 
-import { deriveProfile } from '../src/canonical.ts';
 import { runChecks } from '../src/engine.ts';
 import { formatAnnotations } from '../src/report.ts';
-import { parseWorkflow } from '../src/workflow-model.ts';
+import { liveProfile } from './helpers/live-profile.ts';
 
 const suite = (name: string, body: () => void): void => {
   void describe(name, body);
@@ -26,17 +25,7 @@ after(() => {
   for (const path of scratch) rmSync(path, { recursive: true, force: true });
 });
 
-const profile: Profile = (() => {
-  const read = (name: string) =>
-    parseWorkflow({
-      file: name,
-      text: readFileSync(join(fixtures, 'canonical', 'pr1', name), 'utf8')
-    });
-  return deriveProfile({
-    trigger: read('apps-npm-release-trigger.yml'),
-    release: read('apps-npm-release.yml')
-  });
-})();
+const profile: Profile = liveProfile();
 
 /** A tree holding one publisher that violates publisher rules, at `target`. */
 const treeWithPublisherAt = (target: string): string => {

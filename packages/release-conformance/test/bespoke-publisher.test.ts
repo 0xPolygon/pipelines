@@ -1,12 +1,11 @@
 import { strict as assert } from 'node:assert';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 
 import type { Finding, Profile, RuleContext, ScannedFile } from '../src/types.ts';
 
-import { deriveProfile } from '../src/canonical.ts';
 import { scanRepo } from '../src/repo-scan.ts';
 import {
   PUBLISHER_NEVER_WAIVABLE_RULES,
@@ -15,8 +14,8 @@ import {
   checkUnclassifiedJobs,
   runsRepositoryCode
 } from '../src/rules/bespoke-publisher.ts';
-import { parseWorkflow } from '../src/workflow-model.ts';
 import { materialiseFixtureRepo } from './helpers/fixture-repo.ts';
+import { liveProfile } from './helpers/live-profile.ts';
 
 const suite = (name: string, body: () => void): void => {
   void describe(name, body);
@@ -39,17 +38,7 @@ const context: RuleContext = {
   today: '2026-11-15'
 };
 
-const profile: Profile = (() => {
-  const read = (name: string) =>
-    parseWorkflow({
-      file: name,
-      text: readFileSync(join(fixtures, 'canonical', 'pr1', name), 'utf8')
-    });
-  return deriveProfile({
-    trigger: read('apps-npm-release-trigger.yml'),
-    release: read('apps-npm-release.yml')
-  });
-})();
+const profile: Profile = liveProfile();
 
 const scanFlat = (name: string): ScannedFile => {
   const root = mkdtempSync(join(tmpdir(), 'publisher-'));

@@ -6,12 +6,11 @@ import { after, describe, it } from 'node:test';
 
 import type { CheckResult, Finding, Profile } from '../src/types.ts';
 
-import { deriveProfile } from '../src/canonical.ts';
 import { REFERENCE_DOWNGRADE_RULES, runChecks } from '../src/engine.ts';
 import { scanRepo } from '../src/repo-scan.ts';
 import { runsRepositoryCode } from '../src/rules/bespoke-publisher.ts';
 import { analyzeShell } from '../src/shell-commands.ts';
-import { parseWorkflow } from '../src/workflow-model.ts';
+import { liveProfile } from './helpers/live-profile.ts';
 
 const suite = (name: string, body: () => void): void => {
   void describe(name, body);
@@ -28,17 +27,7 @@ after(() => {
   for (const path of scratch) rmSync(path, { recursive: true, force: true });
 });
 
-const profile: Profile = (() => {
-  const read = (name: string) =>
-    parseWorkflow({
-      file: name,
-      text: readFileSync(join(fixtures, 'canonical', 'pr1', name), 'utf8')
-    });
-  return deriveProfile({
-    trigger: read('apps-npm-release-trigger.yml'),
-    release: read('apps-npm-release.yml')
-  });
-})();
+const profile: Profile = liveProfile();
 
 /** A scratch repository tree from `{ path: text }`. */
 const tree = (files: Record<string, string>): string => {

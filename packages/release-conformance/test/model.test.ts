@@ -11,6 +11,7 @@ import { runChecks } from '../src/engine.ts';
 import { scanRepo } from '../src/repo-scan.ts';
 import { MAX_WORKFLOW_BYTES, parseWorkflow } from '../src/workflow-model.ts';
 import { materialiseFixtureRepo } from './helpers/fixture-repo.ts';
+import { liveProfile, skeletonProfile } from './helpers/live-profile.ts';
 
 /** `node:test` registration returns a promise that runner bookkeeping owns; callers never await it. */
 const suite = (name: string, body: () => void): void => {
@@ -274,19 +275,10 @@ suite('local call graph', () => {
 });
 
 suite('canonical profile', () => {
-  const profileFor = (shape: 'pr1' | 'pr2') => {
-    const read = (name: string) =>
-      parseWorkflow({
-        file: name,
-        text: readFileSync(join(fixtures, 'canonical', shape, name), 'utf8')
-      });
-    return deriveProfile({
-      trigger: read('apps-npm-release-trigger.yml'),
-      release: read('apps-npm-release.yml')
-    });
-  };
+  const profileFor = (shape: 'pr1' | 'pr2') =>
+    shape === 'pr1' ? liveProfile() : skeletonProfile();
 
-  test('derives the pre-attestation profile', () => {
+  test('derives the live profile', () => {
     const profile = profileFor('pr1');
     assert.deepEqual(profile.floor, {
       contents: 'write',

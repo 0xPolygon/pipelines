@@ -25,14 +25,8 @@ const tmp = (): string => {
   return dir;
 };
 
-const canonicalDir = (() => {
-  const dir = tmp();
-  mkdirSync(join(dir, '.github/workflows'), { recursive: true });
-  for (const name of ['apps-npm-release-trigger.yml', 'apps-npm-release.yml']) {
-    cpSync(join(fixtures, 'canonical/pr2', name), join(dir, '.github/workflows', name));
-  }
-  return dir;
-})();
+/** The repository itself: it holds the live release workflow and trigger the CLI reads. */
+const canonicalDir = join(import.meta.dirname, '..', '..', '..');
 
 const repoWith = (workflow?: string): string => {
   const root = tmp();

@@ -6,10 +6,9 @@ import { after, describe, it } from 'node:test';
 
 import type { CheckResult, Finding, Profile } from '../src/types.ts';
 
-import { deriveProfile } from '../src/canonical.ts';
 import { runChecks } from '../src/engine.ts';
 import { NEVER_WAIVABLE_RULE_IDS, WAIVABLE_RULE_IDS } from '../src/exceptions.ts';
-import { parseWorkflow } from '../src/workflow-model.ts';
+import { liveProfile } from './helpers/live-profile.ts';
 
 const fixtures = join(import.meta.dirname, 'fixtures');
 const scratch: string[] = [];
@@ -17,17 +16,7 @@ after(() => {
   for (const path of scratch) rmSync(path, { recursive: true, force: true });
 });
 
-const profile: Profile = (() => {
-  const read = (name: string) =>
-    parseWorkflow({
-      file: name,
-      text: readFileSync(join(fixtures, 'canonical', 'pr1', name), 'utf8')
-    });
-  return deriveProfile({
-    trigger: read('apps-npm-release-trigger.yml'),
-    release: read('apps-npm-release.yml')
-  });
-})();
+const profile: Profile = liveProfile();
 
 const WF = '.github/workflows/ci.yml';
 const PLAIN = 'runner/registry-fetch';
