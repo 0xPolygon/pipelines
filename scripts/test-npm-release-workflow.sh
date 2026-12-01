@@ -125,29 +125,13 @@ check "every third-party uses: has a 40-hex SHA and a # vX.Y.Z comment" $? "$unp
 ! grep -nE 'pnpm dlx|npx |(^|[^p])npm exec' "$WORK/rel.yml" >"$WORK/out"
 check "no pnpm dlx, npx or npm exec" $? "$(head -2 "$WORK/out" | tr '\n' ';')"
 
-# --- Trigger permissions cover every job's request (write >= read) ---
-rank() { case "$1" in write) echo 2 ;; read) echo 1 ;; *) echo 0 ;; esac; }
-awk '/^permissions:/{p=1;next} p&&/^[^ ]/{p=0} p&&/^  [a-z-]+: (read|write)/{sub(/:/,"");print $1, $2}' "$WORK/trig.yml" >"$WORK/trig-perms"
-awk '/^jobs:/{j=1;next}
-     j&&/^  [a-z][a-z0-9_-]*:$/{inp=0}
-     j&&/^    permissions:/{inp=1;next}
-     j&&inp&&/^    [a-z]/{inp=0}
-     j&&inp&&/^      [a-z-]+: (read|write)/{sub(/:/,"");print $1, $2}' "$WORK/rel.yml" >"$WORK/job-perms"
-short=""
-while read -r scope level; do
-  have="$(awk -v s="$scope" '$1==s{print $2}' "$WORK/trig-perms" | head -1)"
-  [ "$(rank "${have:-none}")" -ge "$(rank "$level")" ] || short="$short $scope:$level(has ${have:-none})"
-done < <(sort -u "$WORK/job-perms")
-[ -z "$short" ]
-check "trigger top-level permissions cover every job scope" $? "short:$short"
-
 # --- Parsed checks (YAML parser, so quoting and layout cannot hide a change) ---
 YAML_DIR="$REPO_ROOT/node_modules/yaml"
 if [ ! -f "$YAML_DIR/package.json" ]; then
   fail "yaml parser available (run pnpm install)"
 else
-  node - "$YAML_DIR" "$REL" "$REPO_ROOT" >"$WORK/parsed.out" 2>&1 <<'NODE'
-const [yamlDir, relPath, repoRoot] = process.argv.slice(2);
+  node - "$YAML_DIR" "$REL" "$REPO_ROOT" "$TRIG" >"$WORK/parsed.out" 2>&1 <<'NODE'
+const [yamlDir, relPath, repoRoot, trigPath] = process.argv.slice(2);
 const fs = require('node:fs');
 const path = require('node:path');
 const YAML = require(yamlDir);
@@ -542,6 +526,28 @@ const armStart = crt.indexOf('if (artifact === undefined) {');
 const armEnd = crt.indexOf('} else {', armStart);
 check('check-release-tags: workspacePackages is called only on the 2.x path (artifact === undefined)', callSites.length === 2 && armStart > 0 && callSites.filter((i) => i > armStart && i < armEnd).length === 1 && callSites.some((i) => crt.slice(Math.max(0, i - 30), i).includes('function ')), json(callSites));
 check('workspace-patterns spawns nothing: no child_process import, no spawn/exec, no pnpm', !/child_process|\bspawn(Sync)?\b|\bexecFile(Sync)?\b|\bexecSync\b|['"`]pnpm['"`]/.test(wsp), '');
+// Trigger permissions: the top level is empty and the calling job's own block is the
+// effective grant. It must cover, scope by scope (write >= read), the highest level
+// any job of the release workflow declares.
+{
+  const trig = YAML.parse(fs.readFileSync(trigPath, 'utf8'));
+  check('trigger top-level permissions is an empty mapping', isMap(trig.permissions) && Object.keys(trig.permissions).length === 0);
+  const rank = (v) => ({ write: 2, read: 1 })[v] ?? 0;
+  const relName = path.basename(relPath);
+  const caller = Object.values(trig.jobs ?? {}).find((j) => typeof j.uses === 'string' && j.uses.split('@')[0].endsWith(`/${relName}`));
+  const need = {};
+  for (const j of Object.values(jobs)) {
+    if (!isMap(j.permissions)) continue;
+    for (const [scope, level] of Object.entries(j.permissions)) {
+      if (rank(level) > rank(need[scope])) need[scope] = level;
+    }
+  }
+  const effective = caller ? (isMap(caller.permissions) ? caller.permissions : isMap(trig.permissions) ? trig.permissions : {}) : {};
+  const short = Object.entries(need)
+    .filter(([scope, level]) => rank(effective[scope]) < rank(level))
+    .map(([scope, level]) => `${scope}:${level}(has ${effective[scope] ?? 'none'})`);
+  check('trigger calling job permissions cover every job scope', Boolean(caller) && short.length === 0, caller ? `short: ${short.join(' ')}` : `no job calls ${relName}`);
+}
 const pnpmBad = [];
 let pnpmCalls = 0;
 {
