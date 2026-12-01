@@ -4,11 +4,15 @@ import type {
   JobModel,
   PermissionLevel,
   Permissions,
-  Rule
+  Profile,
+  Rule,
+  RuleContext
 } from '../types.ts';
 
 import {
   CALLEE_REPOSITORY,
+  FULL_SHA,
+  RELEASE_PIN_FLOOR_SHA,
   levelRank,
   normalizeWorkflowTarget,
   sameRepository
@@ -53,6 +57,42 @@ const exceedsCeiling = ({
     .map(([scope, level]) => `${scope}: ${level}`);
 };
 
+const ACCEPTED = (profile: Profile): string =>
+  `${profile.allowedRefs.map((ref) => `\`@${ref}\``).join(' or ')} or a full commit SHA from the shared workflow repository's ${profile.allowedRefs.join('/')} branch (the merge commit of a merged pull request) no older than \`${RELEASE_PIN_FLOOR_SHA.slice(0, 7)}\``;
+
+/** The reason a ref is rejected, or undefined when it is accepted. */
+const refProblem = ({
+  ref,
+  profile,
+  context
+}: {
+  ref: string;
+  profile: Profile;
+  context: RuleContext;
+}): string | undefined => {
+  if (profile.allowedRefs.includes(ref)) return undefined;
+  const accepted = ACCEPTED(profile);
+  if (!FULL_SHA.test(ref)) {
+    return `must call the release workflow at ${accepted}, not \`${ref}\`.`;
+  }
+  const verdict = context.pins?.get(ref);
+  if (verdict === undefined) {
+    return `pins \`${ref}\`, which could not be verified (no resolution was available), so it is rejected; \`@${profile.allowedRefs[0]}\` always passes.`;
+  }
+  switch (verdict.kind) {
+    case 'verified':
+      return undefined;
+    case 'not-on-main':
+      return `pins \`${ref}\`, which is not on the shared workflow repository's ${profile.allowedRefs.join('/')} branch; use ${accepted}.`;
+    case 'older-than-floor':
+      return `pins \`${ref}\`, which is older than the required floor \`${RELEASE_PIN_FLOOR_SHA.slice(0, 7)}\`; use ${accepted}.`;
+    case 'not-merge-commit':
+      return `pins \`${ref}\`, which is not the merge commit of a pull request merged into ${profile.allowedRefs.join('/')}; use ${accepted}.`;
+    case 'unverifiable':
+      return `pins \`${ref}\`, which could not be verified (${verdict.reason}), so it is rejected; \`@${profile.allowedRefs[0]}\` always passes.`;
+  }
+};
+
 /**
  * Rules for workflow files that call the shared npm release workflow. The
  * profile (events, inputs, secrets, floor) comes from the canonical trigger and
@@ -78,7 +118,7 @@ export const checkSharedCaller: Rule = ({ model, scan, profile, context }) => {
         add({
           ruleId: 'caller/callee',
           line: job.line,
-          message: `Job \`${job.id}\` must call \`${profile.callee}\` at one of: ${profile.allowedRefs.join(', ')}; a local path is accepted only in ${CALLEE_REPOSITORY}.`
+          message: `Job \`${job.id}\` must call \`${profile.callee}\` at ${ACCEPTED(profile)}; a local path is accepted only in ${CALLEE_REPOSITORY}.`
         });
       }
       continue;
@@ -90,12 +130,15 @@ export const checkSharedCaller: Rule = ({ model, scan, profile, context }) => {
         line: job.line,
         message: `Job \`${job.id}\` must call \`${profile.callee}\`, not \`${target}\`.`
       });
-    } else if (!profile.allowedRefs.includes(uses.ref)) {
-      add({
-        ruleId: 'caller/callee',
-        line: job.line,
-        message: `Job \`${job.id}\` must call the release workflow at ref ${profile.allowedRefs.map((ref) => `\`${ref}\``).join(' or ')}, not \`${uses.ref}\`.`
-      });
+    } else {
+      const problem = refProblem({ ref: uses.ref, profile, context });
+      if (problem !== undefined) {
+        add({
+          ruleId: 'caller/callee',
+          line: job.line,
+          message: `Job \`${job.id}\` ${problem}`
+        });
+      }
     }
   }
 

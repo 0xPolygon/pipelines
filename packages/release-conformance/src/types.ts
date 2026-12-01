@@ -156,7 +156,17 @@ export interface Profile {
   callee: string;
 }
 
+/** What resolving a pinned commit SHA against the shared workflow repository found. */
+export type PinVerdict =
+  | { kind: 'verified' }
+  | { kind: 'not-on-main' }
+  | { kind: 'older-than-floor' }
+  | { kind: 'not-merge-commit' }
+  | { kind: 'unverifiable'; reason: string };
+
 export interface RuleContext {
+  /** Verdicts for the full commit SHAs the scanned callers pin to; a SHA missing here is rejected. */
+  pins?: ReadonlyMap<string, PinVerdict>;
   defaultBranch: string;
   repository: string;
   /** UTC date, `YYYY-MM-DD`. */
