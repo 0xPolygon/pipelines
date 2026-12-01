@@ -1,26 +1,18 @@
 import { strict as assert } from 'node:assert';
-import {
-  cpSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync
-} from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 
 import type { FileClass, Finding, Profile } from '../src/types.ts';
 
-import { deriveProfile } from '../src/canonical.ts';
 import { runChecks } from '../src/engine.ts';
 import { normalizeShell, scanRepo, stripShellComments } from '../src/repo-scan.ts';
 import { escapeMarkdown } from '../src/report.ts';
 import { runsRepositoryCode } from '../src/rules/bespoke-publisher.ts';
-import { parseUses, parseWorkflow, secretReferences } from '../src/workflow-model.ts';
+import { parseUses, secretReferences } from '../src/workflow-model.ts';
 import { materialiseFixtureRepo } from './helpers/fixture-repo.ts';
+import { liveProfile } from './helpers/live-profile.ts';
 
 const suite = (name: string, body: () => void): void => {
   void describe(name, body);
@@ -43,17 +35,7 @@ const tmp = (): string => {
   return path;
 };
 
-const profile: Profile = (() => {
-  const read = (name: string) =>
-    parseWorkflow({
-      file: name,
-      text: readFileSync(join(fixtures, 'canonical', 'pr1', name), 'utf8')
-    });
-  return deriveProfile({
-    trigger: read('apps-npm-release-trigger.yml'),
-    release: read('apps-npm-release.yml')
-  });
-})();
+const profile: Profile = liveProfile();
 
 const check = ({ root, repository = 'acme/widget' }: { root: string; repository?: string }) =>
   runChecks({

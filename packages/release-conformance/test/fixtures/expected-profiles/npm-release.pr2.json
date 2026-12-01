@@ -16,7 +16,9 @@
   "withKeys": [
     "snapshot_tag"
   ],
-  "optInWithKeys": [],
+  "optInWithKeys": [
+    "version_script"
+  ],
   "floor": {
     "contents": "write",
     "pull-requests": "write",
