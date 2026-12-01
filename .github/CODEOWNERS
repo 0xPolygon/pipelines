@@ -32,6 +32,7 @@
 /.github/actions/correct-latest-release/       @0xPolygon/product-applications
 /.github/actions/check-changesets-cli/         @0xPolygon/product-applications
 /.github/actions/check-dockerfile/             @0xPolygon/product-applications
+/.github/actions/check-release-head/           @0xPolygon/product-applications
 /.github/actions/check-release-tags/           @0xPolygon/product-applications
 /.github/actions/check-version-script/         @0xPolygon/product-applications
 /.github/actions/check-workspace-protocol/     @0xPolygon/product-applications
