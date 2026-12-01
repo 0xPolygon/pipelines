@@ -161,6 +161,7 @@ export type PinVerdict =
   | { kind: 'verified' }
   | { kind: 'not-on-main' }
   | { kind: 'older-than-floor' }
+  | { kind: 'not-merge-commit' }
   | { kind: 'unverifiable'; reason: string };
 
 export interface RuleContext {

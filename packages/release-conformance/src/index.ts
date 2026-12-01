@@ -4,10 +4,10 @@ import { parseArgs } from 'node:util';
 
 import type { Profile } from './types.ts';
 
-import { deriveProfile, FULL_SHA } from './canonical.ts';
+import { deriveProfile } from './canonical.ts';
 import { runChecks } from './engine.ts';
-import { resolvePins } from './pin-resolver.ts';
-import { isSharedCallee, scanRepo } from './repo-scan.ts';
+import { resolveScannedPins } from './pin-collection.ts';
+import { scanRepo } from './repo-scan.ts';
 import { escapeCommandData, formatAnnotations, formatJson, formatSummary } from './report.ts';
 import { parseWorkflow } from './workflow-model.ts';
 
@@ -123,21 +123,7 @@ const main = async (): Promise<number> => {
   const profile = loadProfile(canonicalDir);
   const scanned = scanRepo({ root, repository });
   // Rules stay synchronous and offline: the only network use is resolving pinned SHAs here, once each.
-  const pinned = new Set<string>();
-  for (const file of scanned.files) {
-    if (file.class !== 'shared-caller') continue;
-    for (const job of file.model.jobs) {
-      const uses = job.uses;
-      if (uses !== undefined && !uses.local && isSharedCallee(uses) && FULL_SHA.test(uses.ref)) {
-        pinned.add(uses.ref);
-      }
-    }
-  }
-  const token = env['RC_GITHUB_TOKEN'];
-  const pins = await resolvePins({
-    shas: pinned,
-    ...(token === undefined || token === '' ? {} : { token })
-  });
+  const pins = await resolveScannedPins({ scanned, profile, token: env['RC_GITHUB_TOKEN'] });
   const context = { defaultBranch, repository, today, pins };
   const result = runChecks({ root, profile, context });
 
@@ -165,6 +151,8 @@ const main = async (): Promise<number> => {
   return errors > 0 ? 1 : 0;
 };
 
+// A main() that never settles or crashes must not exit 0; only a settled run overwrites this.
+process.exitCode = 2;
 main().then(
   (code) => {
     process.exitCode = code;

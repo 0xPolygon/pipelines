@@ -58,7 +58,7 @@ const exceedsCeiling = ({
 };
 
 const ACCEPTED = (profile: Profile): string =>
-  `${profile.allowedRefs.map((ref) => `\`@${ref}\``).join(' or ')} or a full commit SHA from the shared workflow repository's ${profile.allowedRefs.join('/')} branch no older than \`${RELEASE_PIN_FLOOR_SHA.slice(0, 7)}\``;
+  `${profile.allowedRefs.map((ref) => `\`@${ref}\``).join(' or ')} or a full commit SHA from the shared workflow repository's ${profile.allowedRefs.join('/')} branch (the merge commit of a merged pull request) no older than \`${RELEASE_PIN_FLOOR_SHA.slice(0, 7)}\``;
 
 /** The reason a ref is rejected, or undefined when it is accepted. */
 const refProblem = ({
@@ -86,6 +86,8 @@ const refProblem = ({
       return `pins \`${ref}\`, which is not on the shared workflow repository's ${profile.allowedRefs.join('/')} branch; use ${accepted}.`;
     case 'older-than-floor':
       return `pins \`${ref}\`, which is older than the required floor \`${RELEASE_PIN_FLOOR_SHA.slice(0, 7)}\`; use ${accepted}.`;
+    case 'not-merge-commit':
+      return `pins \`${ref}\`, which is not the merge commit of a pull request merged into ${profile.allowedRefs.join('/')}; use ${accepted}.`;
     case 'unverifiable':
       return `pins \`${ref}\`, which could not be verified (${verdict.reason}), so it is rejected; \`@${profile.allowedRefs[0]}\` always passes.`;
   }

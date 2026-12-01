@@ -347,7 +347,7 @@ Rules for shared callers:
 
 | Rule | Requirement |
 |------|-------------|
-| `caller/callee` | Calls the shared release workflow at `@main` or at a full 40-character commit SHA that is reachable from the shared repository's `main` and descends from the required floor commit (`04f6373`); tags, other branches, short or uppercase SHAs, off-main commits and commits older than the floor are rejected. A pin the checker cannot verify (API error, rate limit, timeout, redirect) is an error (a rate limit clears on re-run); the lookup uses the calling job's own token when the action runs, sent only to api.github.com; `@main` always passes |
+| `caller/callee` | Calls the shared release workflow at `@main` or at a full 40-character commit SHA that is the merge commit of a pull request merged into the shared repository's `main` and descends from the required floor commit (`04f6373`); tags, other branches, short or uppercase SHAs, off-main commits, commits older than the floor, and commits inside a merged branch or pushed straight to `main` are rejected. A pin the checker cannot verify (API error, rate limit, timeout, redirect) is an error (a rate limit clears on re-run); the lookup uses the calling job's own token when the action runs, sent only to api.github.com; `@main` always passes |
 | `caller/events` | Only events the canonical trigger has; `push` only on the default branch with no tags; `workflow_dispatch` inputs are a subset of the canonical's |
 | `caller/pull-request-target` | No `pull_request_target` trigger |
 | `caller/permissions-ceiling` | A top-level `permissions` block exists and no scope, at top level or on the calling job, exceeds the canonical's |

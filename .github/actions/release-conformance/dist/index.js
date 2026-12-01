@@ -10818,7 +10818,7 @@ const exceedsCeiling = ({ permissions, ceiling }) => {
         .filter(([scope, level]) => levelRank(level) > levelRank(ceiling[scope] ?? 'none'))
         .map(([scope, level]) => `${scope}: ${level}`);
 };
-const ACCEPTED = (profile) => `${profile.allowedRefs.map((ref) => `\`@${ref}\``).join(' or ')} or a full commit SHA from the shared workflow repository's ${profile.allowedRefs.join('/')} branch no older than \`${RELEASE_PIN_FLOOR_SHA.slice(0, 7)}\``;
+const ACCEPTED = (profile) => `${profile.allowedRefs.map((ref) => `\`@${ref}\``).join(' or ')} or a full commit SHA from the shared workflow repository's ${profile.allowedRefs.join('/')} branch (the merge commit of a merged pull request) no older than \`${RELEASE_PIN_FLOOR_SHA.slice(0, 7)}\``;
 /** The reason a ref is rejected, or undefined when it is accepted. */
 const refProblem = ({ ref, profile, context }) => {
     if (profile.allowedRefs.includes(ref))
@@ -10838,6 +10838,8 @@ const refProblem = ({ ref, profile, context }) => {
             return `pins \`${ref}\`, which is not on the shared workflow repository's ${profile.allowedRefs.join('/')} branch; use ${accepted}.`;
         case 'older-than-floor':
             return `pins \`${ref}\`, which is older than the required floor \`${RELEASE_PIN_FLOOR_SHA.slice(0, 7)}\`; use ${accepted}.`;
+        case 'not-merge-commit':
+            return `pins \`${ref}\`, which is not the merge commit of a pull request merged into ${profile.allowedRefs.join('/')}; use ${accepted}.`;
         case 'unverifiable':
             return `pins \`${ref}\`, which could not be verified (${verdict.reason}), so it is rejected; \`@${profile.allowedRefs[0]}\` always passes.`;
     }
@@ -11127,12 +11129,15 @@ const runChecks = ({ root, profile, context }) => {
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const BRANCH = 'main';
+/** Distinct SHAs resolved per run; above it every pin is rejected so a pull request cannot spend the job token's rate limit. */
+const MAX_DISTINCT_SHAS = 20;
 /**
- * One compare request. Anything other than a 200 with a recognised `status`
- * is an error, never a pass: the caller turns it into an unverifiable pin.
+ * One GET of a fixed api.github.com path under the shared repository. Anything
+ * other than a 200 JSON body is an error, never a pass: callers turn it into an
+ * unverifiable pin.
  */
-const compare = async ({ base, head, fetchFn, token, timeoutMs }) => {
-    const url = `https://api.github.com/repos/${CALLEE_REPOSITORY}/compare/${base}...${head}`;
+const getJson = async ({ path, fetchFn, token, timeoutMs }) => {
+    const url = `https://api.github.com/repos/${CALLEE_REPOSITORY}/${path}`;
     const headers = {
         accept: 'application/vnd.github+json',
         'user-agent': 'release-conformance'
@@ -11165,44 +11170,108 @@ const compare = async ({ base, head, fetchFn, token, timeoutMs }) => {
             }
             return { ok: false, reason: `HTTP ${response.status}` };
         }
-        const body = await response.json();
-        const status = typeof body === 'object' && body !== null && 'status' in body ? body.status : undefined;
-        if (status === 'ahead' ||
-            status === 'identical' ||
-            status === 'behind' ||
-            status === 'diverged') {
-            return { ok: true, status };
-        }
-        return { ok: false, reason: 'unexpected response body' };
+        return { ok: true, body: await response.json() };
     }
     catch (err) {
         if (controller.signal.aborted)
             return { ok: false, reason: `timed out after ${timeoutMs} ms` };
+        // fetch reports a refused redirect and a network failure alike (a TypeError), so say both.
+        if (err instanceof TypeError) {
+            const cause = err.cause instanceof Error ? err.cause.message : '';
+            return {
+                ok: false,
+                reason: /redirect/i.test(`${err.message} ${cause}`)
+                    ? 'redirect refused'
+                    : 'redirect refused or network error'
+            };
+        }
         return { ok: false, reason: err instanceof Error ? err.name : 'request failed' };
     }
     finally {
         clearTimeout(timer);
     }
 };
+const compare = async ({ base, head, ...rest }) => {
+    const fetched = await getJson({ path: `compare/${base}...${head}?per_page=1`, ...rest });
+    if (!fetched.ok)
+        return fetched;
+    const body = fetched.body;
+    const status = typeof body === 'object' && body !== null && 'status' in body ? body.status : undefined;
+    if (status === 'ahead' ||
+        status === 'identical' ||
+        status === 'behind' ||
+        status === 'diverged') {
+        return { ok: true, status };
+    }
+    return { ok: false, reason: 'unexpected response body' };
+};
+const PULLS_PAGE = 100;
+const pin_resolver_isRecord = (value) => typeof value === 'object' && value !== null;
+/**
+ * The pull requests that contain a commit. A pin must be the merge commit of
+ * one merged into main: a commit inside a merged branch was never the tip of
+ * main and may hold a state nobody reviewed on its own.
+ */
+const mergeCommitCheck = async ({ sha, ...rest }) => {
+    const fetched = await getJson({ path: `commits/${sha}/pulls?per_page=${PULLS_PAGE}`, ...rest });
+    if (!fetched.ok)
+        return fetched;
+    if (!Array.isArray(fetched.body))
+        return { ok: false, reason: 'unexpected response body' };
+    const items = fetched.body;
+    const matches = items.some((item) => {
+        if (!pin_resolver_isRecord(item))
+            return false;
+        const { base, merge_commit_sha: mergeSha, merged_at: mergedAt } = item;
+        return (typeof mergedAt === 'string' &&
+            mergedAt !== '' &&
+            pin_resolver_isRecord(base) &&
+            base['ref'] === BRANCH &&
+            typeof mergeSha === 'string' &&
+            mergeSha.toLowerCase() === sha);
+    });
+    if (matches)
+        return { ok: true, merge: true };
+    // A full page with no match may hide the match on the next page; that is unknown, not a rejection.
+    if (items.length >= PULLS_PAGE) {
+        return { ok: false, reason: `more than ${PULLS_PAGE - 1} pull requests list this commit` };
+    }
+    return { ok: true, merge: false };
+};
 const reaches = (result) => result.ok ? result.status === 'ahead' || result.status === 'identical' : undefined;
 /**
- * Resolves each distinct SHA once, with two compares: is it reachable from
- * the shared repository's main, and does it descend from the required floor.
+ * Resolves each distinct SHA once, with two compares and one pull-request lookup: is it reachable from
+ * the shared repository's main, does it descend from the required floor, and is it the merge commit of a merged pull request.
  * The optional `token` is sent only to api.github.com's compare endpoint,
  * and only when given; the entry point passes the calling job's own token.
  */
-const resolvePins = async ({ shas, fetchFn = fetch, token, timeoutMs = REQUEST_TIMEOUT_MS, floor = RELEASE_PIN_FLOOR_SHA }) => {
+const resolvePins = async ({ shas, fetchFn = fetch, token, timeoutMs = REQUEST_TIMEOUT_MS, floor = RELEASE_PIN_FLOOR_SHA, maxShas = MAX_DISTINCT_SHAS }) => {
     const distinct = [...new Set(shas)];
+    if (distinct.length > maxShas) {
+        const reason = `more than ${maxShas} distinct commit SHAs are pinned, so none were checked; pin fewer or use \`@main\``;
+        return new Map(distinct.map((sha) => [sha, { kind: 'unverifiable', reason }]));
+    }
     const entries = await Promise.all(distinct.map(async (sha) => {
-        const [onMain, aboveFloor] = await Promise.all([
+        // Checked here, before any URL is built, so no caller can steer the token to another path.
+        if (!FULL_SHA.test(sha) || !FULL_SHA.test(floor)) {
+            return [
+                sha,
+                { kind: 'unverifiable', reason: 'not a full 40-character lowercase commit SHA' }
+            ];
+        }
+        const [onMain, aboveFloor, merged] = await Promise.all([
             compare({ base: sha, head: BRANCH, fetchFn, token, timeoutMs }),
-            compare({ base: floor, head: sha, fetchFn, token, timeoutMs })
+            compare({ base: floor, head: sha, fetchFn, token, timeoutMs }),
+            mergeCommitCheck({ sha, fetchFn, token, timeoutMs })
         ]);
         if (reaches(onMain) === false)
             return [sha, { kind: 'not-on-main' }];
-        if (reaches(aboveFloor) === false)
+        // An unverifiable main compare must not read as a definite floor verdict.
+        if (onMain.ok && reaches(aboveFloor) === false)
             return [sha, { kind: 'older-than-floor' }];
-        for (const result of [onMain, aboveFloor]) {
+        if (merged.ok && !merged.merge)
+            return [sha, { kind: 'not-merge-commit' }];
+        for (const result of [onMain, aboveFloor, merged]) {
             if (!result.ok)
                 return [sha, { kind: 'unverifiable', reason: result.reason }];
         }
@@ -11210,6 +11279,40 @@ const resolvePins = async ({ shas, fetchFn = fetch, token, timeoutMs = REQUEST_T
     }));
     return new Map(entries);
 };
+
+;// CONCATENATED MODULE: ./packages/release-conformance/src/pin-collection.ts
+
+
+
+/**
+ * The full SHAs that shared callers pin the release workflow to. Only refs whose
+ * target is the shared workflow itself are collected, matched case-insensitively
+ * as the rule matches it; the rule rejects any other target without a lookup.
+ */
+const collectPinnedShas = ({ scanned, profile }) => {
+    const pinned = new Set();
+    const callee = normalizeWorkflowTarget(profile.callee);
+    for (const file of scanned.files) {
+        if (file.class !== 'shared-caller')
+            continue;
+        for (const job of file.model.jobs) {
+            const uses = job.uses;
+            if (uses === undefined || uses.local || !isSharedCallee(uses) || !FULL_SHA.test(uses.ref)) {
+                continue;
+            }
+            if (normalizeWorkflowTarget(`${uses.owner}/${uses.repo}/${uses.path}`) !== callee)
+                continue;
+            pinned.add(uses.ref);
+        }
+    }
+    return pinned;
+};
+/** Verdicts for every SHA the scanned callers pin; the token goes only to the resolver. */
+const resolveScannedPins = ({ scanned, profile, token, fetchFn }) => resolvePins({
+    shas: collectPinnedShas({ scanned, profile }),
+    ...(token === undefined || token === '' ? {} : { token }),
+    ...(fetchFn === undefined ? {} : { fetchFn })
+});
 
 ;// CONCATENATED MODULE: ./packages/release-conformance/src/report.ts
 /**
@@ -11425,22 +11528,7 @@ const main = async () => {
     const profile = loadProfile(canonicalDir);
     const scanned = scanRepo({ root, repository });
     // Rules stay synchronous and offline: the only network use is resolving pinned SHAs here, once each.
-    const pinned = new Set();
-    for (const file of scanned.files) {
-        if (file.class !== 'shared-caller')
-            continue;
-        for (const job of file.model.jobs) {
-            const uses = job.uses;
-            if (uses !== undefined && !uses.local && isSharedCallee(uses) && FULL_SHA.test(uses.ref)) {
-                pinned.add(uses.ref);
-            }
-        }
-    }
-    const token = env['RC_GITHUB_TOKEN'];
-    const pins = await resolvePins({
-        shas: pinned,
-        ...(token === undefined || token === '' ? {} : { token })
-    });
+    const pins = await resolveScannedPins({ scanned, profile, token: env['RC_GITHUB_TOKEN'] });
     const context = { defaultBranch, repository, today, pins };
     const result = runChecks({ root, profile, context });
     const inScope = scanned.files.flatMap((file) => file.class === 'not-in-scope' ? [] : [{ file: file.model.file, class: file.class }]);
@@ -11459,6 +11547,8 @@ const main = async () => {
     }
     return errors > 0 ? 1 : 0;
 };
+// A main() that never settles or crashes must not exit 0; only a settled run overwrites this.
+process.exitCode = 2;
 main().then((code) => {
     process.exitCode = code;
 }, (err) => {
