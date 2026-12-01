@@ -82,9 +82,13 @@ const CASES: Record<string, Case> = {
     failing: [{ path: 'shared-caller/fail-inputs-extra.yml' }]
   },
   'caller/permissions-ceiling': {
-    passing: [{ path: 'shared-caller/pass-wrapper-extra-jobs.yml' }],
+    passing: [
+      { path: 'shared-caller/pass-wrapper-extra-jobs.yml' },
+      { path: 'shared-caller/pass-actions-read.yml' }
+    ],
     failing: [
       { path: 'shared-caller/fail-ceiling-packages-write.yml' },
+      { path: 'shared-caller/fail-ceiling-actions-write.yml' },
       { path: 'shared-caller/fail-ceiling-no-block.yml' }
     ]
   },
