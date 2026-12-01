@@ -396,9 +396,13 @@ jobs:
     # Runs only when build packed at least one tarball. Checks out and
     # installs no repository code: it downloads the artifact and publishes it
     # with the npm client bundled with the pinned Node version, using the
-    # runner's OIDC identity.
-    needs: [version, build]
-    if: inputs.snapshot_tag == '' && needs.build.outputs.has_tarballs == 'true'
+    # runner's OIDC identity. It waits for collect-tags because publishing is
+    # the one irreversible step: a tag-collection failure must stop it rather
+    # than leave versions published with no tags. The status function keeps a
+    # skipped need (collect-tags on 2.x) from skipping this job implicitly.
+    needs: [version, build, collect-tags]
+    # The ${{ }} wrapper is required: a plain YAML scalar cannot start with `!`.
+    if: ${{ !cancelled() && inputs.snapshot_tag == '' && needs.build.result == 'success' && needs.build.outputs.has_tarballs == 'true' && ((needs.version.outputs.cli_major == '3' && needs.collect-tags.result == 'success') || (needs.version.outputs.cli_major == '2' && needs.collect-tags.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # The environment's reviewers approve the publish. A repository that
