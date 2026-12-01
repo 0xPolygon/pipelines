@@ -33,6 +33,18 @@ export const FIXED_CEILING: Record<string, PermissionLevel> = {
 };
 export const FIXED_ALLOWED_REFS = ['main'];
 
+/**
+ * The oldest commit of the shared workflow repository a caller may pin to: the
+ * one that carries the hardened release path. A pinned commit must descend from
+ * it (or be it). Raise this constant in the same pull request whenever a
+ * required release control lands, so a pin that predates the control fails the
+ * check instead of silently running without it.
+ */
+export const RELEASE_PIN_FLOOR_SHA = '04f6373c6a0197562386116d2c1b0f4139be18e7';
+
+/** A full commit SHA, the only pin form accepted besides the allowed branch refs. */
+export const FULL_SHA = /^[0-9a-f]{40}$/;
+
 const RANK: Record<PermissionLevel, number> = { none: 0, read: 1, write: 2 };
 
 export const higherLevel = ({

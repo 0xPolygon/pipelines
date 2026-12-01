@@ -23,5 +23,6 @@ runs:
         RC_CANONICAL_DIR: ${{ inputs.canonical-dir }}
         RC_DEFAULT_BRANCH: ${{ inputs.default-branch }}
         RC_REPOSITORY: ${{ github.repository }}
+        RC_GITHUB_TOKEN: ${{ github.token }}
         ACTION_PATH: ${{ github.action_path }}
       run: node "$ACTION_PATH/dist/index.js"

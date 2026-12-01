@@ -8613,6 +8613,16 @@ const FIXED_CEILING = {
     attestations: 'write'
 };
 const FIXED_ALLOWED_REFS = ['main'];
+/**
+ * The oldest commit of the shared workflow repository a caller may pin to: the
+ * one that carries the hardened release path. A pinned commit must descend from
+ * it (or be it). Raise this constant in the same pull request whenever a
+ * required release control lands, so a pin that predates the control fails the
+ * check instead of silently running without it.
+ */
+const RELEASE_PIN_FLOOR_SHA = '04f6373c6a0197562386116d2c1b0f4139be18e7';
+/** A full commit SHA, the only pin form accepted besides the allowed branch refs. */
+const FULL_SHA = /^[0-9a-f]{40}$/;
 const RANK = { none: 0, read: 1, write: 2 };
 const higherLevel = ({ a, b }) => (RANK[a] >= RANK[b] ? a : b);
 const levelRank = (level) => RANK[level];
@@ -10574,7 +10584,7 @@ const actionName = (step) => step.uses && !step.uses.local
  * SHA is pinned with the version in a trailing comment on the `uses:` line
  * (`@<sha> # v4.4.0`); that comment supplies the major version.
  */
-const FULL_SHA = /^[0-9a-f]{40}$/i;
+const bespoke_publisher_FULL_SHA = /^[0-9a-f]{40}$/i;
 /** The major version in the comment that trails a step's `uses:` line, if there is one. */
 const commentMajor = ({ step, lines }) => {
     const raw = step.uses?.raw ?? '';
@@ -10600,7 +10610,7 @@ const setupNodeCachesByDefault = ({ step, lines }) => {
     if (step.with['package-manager-cache']?.trim().toLowerCase() === 'false')
         return false;
     const ref = step.uses?.ref ?? '';
-    const major = FULL_SHA.test(ref)
+    const major = bespoke_publisher_FULL_SHA.test(ref)
         ? commentMajor({ step, lines })
         : /^v?(\d+)(?:\.\d+){0,2}$/.exec(ref)?.[1];
     return major === undefined || Number(major) >= SETUP_NODE_DEFAULT_CACHE_MAJOR;
@@ -10808,6 +10818,30 @@ const exceedsCeiling = ({ permissions, ceiling }) => {
         .filter(([scope, level]) => levelRank(level) > levelRank(ceiling[scope] ?? 'none'))
         .map(([scope, level]) => `${scope}: ${level}`);
 };
+const ACCEPTED = (profile) => `${profile.allowedRefs.map((ref) => `\`@${ref}\``).join(' or ')} or a full commit SHA from the shared workflow repository's ${profile.allowedRefs.join('/')} branch no older than \`${RELEASE_PIN_FLOOR_SHA.slice(0, 7)}\``;
+/** The reason a ref is rejected, or undefined when it is accepted. */
+const refProblem = ({ ref, profile, context }) => {
+    if (profile.allowedRefs.includes(ref))
+        return undefined;
+    const accepted = ACCEPTED(profile);
+    if (!FULL_SHA.test(ref)) {
+        return `must call the release workflow at ${accepted}, not \`${ref}\`.`;
+    }
+    const verdict = context.pins?.get(ref);
+    if (verdict === undefined) {
+        return `pins \`${ref}\`, which could not be verified (no resolution was available), so it is rejected; \`@${profile.allowedRefs[0]}\` always passes.`;
+    }
+    switch (verdict.kind) {
+        case 'verified':
+            return undefined;
+        case 'not-on-main':
+            return `pins \`${ref}\`, which is not on the shared workflow repository's ${profile.allowedRefs.join('/')} branch; use ${accepted}.`;
+        case 'older-than-floor':
+            return `pins \`${ref}\`, which is older than the required floor \`${RELEASE_PIN_FLOOR_SHA.slice(0, 7)}\`; use ${accepted}.`;
+        case 'unverifiable':
+            return `pins \`${ref}\`, which could not be verified (${verdict.reason}), so it is rejected; \`@${profile.allowedRefs[0]}\` always passes.`;
+    }
+};
 /**
  * Rules for workflow files that call the shared npm release workflow. The
  * profile (events, inputs, secrets, floor) comes from the canonical trigger and
@@ -10830,7 +10864,7 @@ const checkSharedCaller = ({ model, scan, profile, context }) => {
                 add({
                     ruleId: 'caller/callee',
                     line: job.line,
-                    message: `Job \`${job.id}\` must call \`${profile.callee}\` at one of: ${profile.allowedRefs.join(', ')}; a local path is accepted only in ${CALLEE_REPOSITORY}.`
+                    message: `Job \`${job.id}\` must call \`${profile.callee}\` at ${ACCEPTED(profile)}; a local path is accepted only in ${CALLEE_REPOSITORY}.`
                 });
             }
             continue;
@@ -10843,12 +10877,15 @@ const checkSharedCaller = ({ model, scan, profile, context }) => {
                 message: `Job \`${job.id}\` must call \`${profile.callee}\`, not \`${target}\`.`
             });
         }
-        else if (!profile.allowedRefs.includes(uses.ref)) {
-            add({
-                ruleId: 'caller/callee',
-                line: job.line,
-                message: `Job \`${job.id}\` must call the release workflow at ref ${profile.allowedRefs.map((ref) => `\`${ref}\``).join(' or ')}, not \`${uses.ref}\`.`
-            });
+        else {
+            const problem = refProblem({ ref: uses.ref, profile, context });
+            if (problem !== undefined) {
+                add({
+                    ruleId: 'caller/callee',
+                    line: job.line,
+                    message: `Job \`${job.id}\` ${problem}`
+                });
+            }
         }
     }
     // caller/events
@@ -11086,6 +11123,94 @@ const runChecks = ({ root, profile, context }) => {
     };
 };
 
+;// CONCATENATED MODULE: ./packages/release-conformance/src/pin-resolver.ts
+
+const REQUEST_TIMEOUT_MS = 10_000;
+const BRANCH = 'main';
+/**
+ * One compare request. Anything other than a 200 with a recognised `status`
+ * is an error, never a pass: the caller turns it into an unverifiable pin.
+ */
+const compare = async ({ base, head, fetchFn, token, timeoutMs }) => {
+    const url = `https://api.github.com/repos/${CALLEE_REPOSITORY}/compare/${base}...${head}`;
+    const headers = {
+        accept: 'application/vnd.github+json',
+        'user-agent': 'release-conformance'
+    };
+    if (token !== undefined)
+        headers['authorization'] = `Bearer ${token}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        // A redirect could carry the Authorization header to another origin, so any redirect is an error.
+        const response = await fetchFn(url, {
+            headers,
+            signal: controller.signal,
+            redirect: 'error'
+        });
+        if (response.status >= 300 && response.status < 400) {
+            return { ok: false, reason: `unexpected redirect (HTTP ${response.status})` };
+        }
+        if (response.status !== 200) {
+            if (response.status === 403 || response.status === 429) {
+                const limited = response.headers?.get('x-ratelimit-remaining') === '0' ||
+                    response.headers?.get('retry-after') != null ||
+                    /rate limit/i.test(await response.json().then(JSON.stringify, () => ''));
+                if (limited) {
+                    return {
+                        ok: false,
+                        reason: `HTTP ${response.status}, GitHub API rate limit reached; a re-run clears it`
+                    };
+                }
+            }
+            return { ok: false, reason: `HTTP ${response.status}` };
+        }
+        const body = await response.json();
+        const status = typeof body === 'object' && body !== null && 'status' in body ? body.status : undefined;
+        if (status === 'ahead' ||
+            status === 'identical' ||
+            status === 'behind' ||
+            status === 'diverged') {
+            return { ok: true, status };
+        }
+        return { ok: false, reason: 'unexpected response body' };
+    }
+    catch (err) {
+        if (controller.signal.aborted)
+            return { ok: false, reason: `timed out after ${timeoutMs} ms` };
+        return { ok: false, reason: err instanceof Error ? err.name : 'request failed' };
+    }
+    finally {
+        clearTimeout(timer);
+    }
+};
+const reaches = (result) => result.ok ? result.status === 'ahead' || result.status === 'identical' : undefined;
+/**
+ * Resolves each distinct SHA once, with two compares: is it reachable from
+ * the shared repository's main, and does it descend from the required floor.
+ * The optional `token` is sent only to api.github.com's compare endpoint,
+ * and only when given; the entry point passes the calling job's own token.
+ */
+const resolvePins = async ({ shas, fetchFn = fetch, token, timeoutMs = REQUEST_TIMEOUT_MS, floor = RELEASE_PIN_FLOOR_SHA }) => {
+    const distinct = [...new Set(shas)];
+    const entries = await Promise.all(distinct.map(async (sha) => {
+        const [onMain, aboveFloor] = await Promise.all([
+            compare({ base: sha, head: BRANCH, fetchFn, token, timeoutMs }),
+            compare({ base: floor, head: sha, fetchFn, token, timeoutMs })
+        ]);
+        if (reaches(onMain) === false)
+            return [sha, { kind: 'not-on-main' }];
+        if (reaches(aboveFloor) === false)
+            return [sha, { kind: 'older-than-floor' }];
+        for (const result of [onMain, aboveFloor]) {
+            if (!result.ok)
+                return [sha, { kind: 'unverifiable', reason: result.reason }];
+        }
+        return [sha, { kind: 'verified' }];
+    }));
+    return new Map(entries);
+};
+
 ;// CONCATENATED MODULE: ./packages/release-conformance/src/report.ts
 /**
  * Every value that comes from the repository under review (file names, keys,
@@ -11200,6 +11325,7 @@ const formatJson = ({ result, inScope, context }) => `${JSON.stringify({
 
 
 
+
 const VERSION = '1.0.0';
 const MIN_NODE_MAJOR = 20;
 const TRIGGER_FILE = '.github/workflows/apps-npm-release-trigger.yml';
@@ -11238,7 +11364,7 @@ const requireDirectory = ({ path, what }) => {
         throw new UsageError(`${what} is not a directory: ${path}`);
     }
 };
-const main = () => {
+const main = async () => {
     const nodeMajor = Number(process.versions.node.split('.')[0]);
     if (nodeMajor < MIN_NODE_MAJOR) {
         throw new UsageError(`Node ${MIN_NODE_MAJOR} or newer is required; this is Node ${process.versions.node}.`);
@@ -11297,9 +11423,27 @@ const main = () => {
     requireDirectory({ path: root, what: 'The root' });
     requireDirectory({ path: canonicalDir, what: 'The canonical directory' });
     const profile = loadProfile(canonicalDir);
-    const context = { defaultBranch, repository, today };
+    const scanned = scanRepo({ root, repository });
+    // Rules stay synchronous and offline: the only network use is resolving pinned SHAs here, once each.
+    const pinned = new Set();
+    for (const file of scanned.files) {
+        if (file.class !== 'shared-caller')
+            continue;
+        for (const job of file.model.jobs) {
+            const uses = job.uses;
+            if (uses !== undefined && !uses.local && isSharedCallee(uses) && FULL_SHA.test(uses.ref)) {
+                pinned.add(uses.ref);
+            }
+        }
+    }
+    const token = env['RC_GITHUB_TOKEN'];
+    const pins = await resolvePins({
+        shas: pinned,
+        ...(token === undefined || token === '' ? {} : { token })
+    });
+    const context = { defaultBranch, repository, today, pins };
     const result = runChecks({ root, profile, context });
-    const inScope = scanRepo({ root, repository }).files.flatMap((file) => file.class === 'not-in-scope' ? [] : [{ file: file.model.file, class: file.class }]);
+    const inScope = scanned.files.flatMap((file) => file.class === 'not-in-scope' ? [] : [{ file: file.model.file, class: file.class }]);
     for (const line of formatAnnotations({ result }))
         process.stdout.write(`${line}\n`);
     const errors = result.findings.filter((f) => f.severity === 'error').length;
@@ -11315,13 +11459,12 @@ const main = () => {
     }
     return errors > 0 ? 1 : 0;
 };
-try {
-    process.exitCode = main();
-}
-catch (err) {
+main().then((code) => {
+    process.exitCode = code;
+}, (err) => {
     const message = err instanceof Error ? err.message : String(err);
     // A crash must never read as a pass: any failure here is exit 2.
     process.stderr.write(`release-conformance: ${escapeCommandData(message)}\n`);
     process.exitCode = 2;
-}
+});
 

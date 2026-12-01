@@ -9,7 +9,7 @@ permissions:
   attestations: write
 jobs:
   release:
-    uses: 0xPolygon/pipelines/.github/workflows/apps-npm-release.yml@0123456789abcdef0123456789abcdef01234567
+    uses: 0xPolygon/pipelines/.github/workflows/apps-npm-release.yml@0123456
     with:
       snapshot_tag: ${{ inputs.snapshot_tag || '' }}
     secrets:

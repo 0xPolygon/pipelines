@@ -4,9 +4,10 @@ import { parseArgs } from 'node:util';
 
 import type { Profile } from './types.ts';
 
-import { deriveProfile } from './canonical.ts';
+import { deriveProfile, FULL_SHA } from './canonical.ts';
 import { runChecks } from './engine.ts';
-import { scanRepo } from './repo-scan.ts';
+import { resolvePins } from './pin-resolver.ts';
+import { isSharedCallee, scanRepo } from './repo-scan.ts';
 import { escapeCommandData, formatAnnotations, formatJson, formatSummary } from './report.ts';
 import { parseWorkflow } from './workflow-model.ts';
 
@@ -52,7 +53,7 @@ const requireDirectory = ({ path, what }: { path: string; what: string }): void 
   }
 };
 
-const main = (): number => {
+const main = async (): Promise<number> => {
   const nodeMajor = Number(process.versions.node.split('.')[0]);
   if (nodeMajor < MIN_NODE_MAJOR) {
     throw new UsageError(
@@ -120,10 +121,27 @@ const main = (): number => {
   requireDirectory({ path: canonicalDir, what: 'The canonical directory' });
 
   const profile = loadProfile(canonicalDir);
-  const context = { defaultBranch, repository, today };
+  const scanned = scanRepo({ root, repository });
+  // Rules stay synchronous and offline: the only network use is resolving pinned SHAs here, once each.
+  const pinned = new Set<string>();
+  for (const file of scanned.files) {
+    if (file.class !== 'shared-caller') continue;
+    for (const job of file.model.jobs) {
+      const uses = job.uses;
+      if (uses !== undefined && !uses.local && isSharedCallee(uses) && FULL_SHA.test(uses.ref)) {
+        pinned.add(uses.ref);
+      }
+    }
+  }
+  const token = env['RC_GITHUB_TOKEN'];
+  const pins = await resolvePins({
+    shas: pinned,
+    ...(token === undefined || token === '' ? {} : { token })
+  });
+  const context = { defaultBranch, repository, today, pins };
   const result = runChecks({ root, profile, context });
 
-  const inScope = scanRepo({ root, repository }).files.flatMap((file) =>
+  const inScope = scanned.files.flatMap((file) =>
     file.class === 'not-in-scope' ? [] : [{ file: file.model.file, class: file.class }]
   );
 
@@ -147,11 +165,14 @@ const main = (): number => {
   return errors > 0 ? 1 : 0;
 };
 
-try {
-  process.exitCode = main();
-} catch (err) {
-  const message = err instanceof Error ? err.message : String(err);
-  // A crash must never read as a pass: any failure here is exit 2.
-  process.stderr.write(`release-conformance: ${escapeCommandData(message)}\n`);
-  process.exitCode = 2;
-}
+main().then(
+  (code) => {
+    process.exitCode = code;
+  },
+  (err: unknown) => {
+    const message = err instanceof Error ? err.message : String(err);
+    // A crash must never read as a pass: any failure here is exit 2.
+    process.stderr.write(`release-conformance: ${escapeCommandData(message)}\n`);
+    process.exitCode = 2;
+  }
+);
