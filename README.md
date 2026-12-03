@@ -134,9 +134,13 @@ use this as a pre-flight to short-circuit library-only release tags
 (`spol-contracts-sdk@…`, `spol-db@…`) — the trigger gates every
 Dockerfile-dependent step on `steps.gate.outputs.has_dockerfile == 'true'`.
 
-`docker-test` already returns `should_build=false` for the same library case,
-but it does so after `actions/checkout`, `pnpm install`, and the buildx setup
-have run. For triggers with no expensive pre-test steps (e.g. the
+`docker-test` already returns `should_build=false` for the same library case.
+It skips right after `actions/checkout`, before `pnpm/action-setup`,
+`setup-node`, and the buildx setup run, because it finds the package by the
+`name` field in its `package.json` rather than through pnpm. Two or more
+`package.json` files with the tagged name fail the step instead of building an
+arbitrary one. The pre-flight is still useful when the trigger has setup of its
+own that runs before `docker-test`. For triggers with no expensive pre-test steps (e.g. the
 `example-rest-api` template) this action is unnecessary; reach for it only
 when the trigger has setup that's wasted on a library tag.
 

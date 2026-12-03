@@ -113,11 +113,12 @@ else
   # Runs the resolve script as the composite action's `shell: bash` does
   # (-eo pipefail) with the tag in TAG_INPUT. Sets RESOLVE_STATUS,
   # RESOLVE_STDOUT and RESOLVE_OUTPUTS (the $GITHUB_OUTPUT file contents).
+  # RESOLVE_PATH, when set, replaces PATH for the run.
   run_resolve() {
     local ws="$1" tag="$2"
     : >"$WORK/gh-output"
-    RESOLVE_STDOUT="$(TAG_INPUT="$tag" GITHUB_WORKSPACE="$ws" GITHUB_OUTPUT="$WORK/gh-output" \
-      bash -eo pipefail "$WORK/resolve.sh" 2>&1)"
+    RESOLVE_STDOUT="$(env PATH="${RESOLVE_PATH:-$PATH}" TAG_INPUT="$tag" GITHUB_WORKSPACE="$ws" \
+      GITHUB_OUTPUT="$WORK/gh-output" "$BASH" -eo pipefail "$WORK/resolve.sh" 2>&1)"
     RESOLVE_STATUS=$?
     RESOLVE_OUTPUTS="$(cat "$WORK/gh-output")"
   }
@@ -192,6 +193,54 @@ else
     pass "resolve: a .claude copy beside the real package resolves to the real one"
   else
     fail "resolve: a .claude copy beside the real package resolves to the real one (status $RESOLVE_STATUS: $RESOLVE_STDOUT $RESOLVE_OUTPUTS)"
+  fi
+
+  # (vi) a package at the workspace root. The emitted path is pinned exactly:
+  # for a root package the workspace-prefix strip does not apply, so the path
+  # is absolute, and docker's -f accepts that.
+  new_ws
+  mk_pkg "$WS" svc
+  : >"$WS/Dockerfile"
+  run_resolve "$WS" svc@1.0.0
+  if [ "$RESOLVE_STATUS" -eq 0 ] \
+    && grep -qxF "dockerfile_path=$WS/Dockerfile" <<<"$RESOLVE_OUTPUTS" \
+    && grep -qx 'should_build=true' <<<"$RESOLVE_OUTPUTS"; then
+    pass "resolve: a root package resolves to its Dockerfile"
+  else
+    fail "resolve: a root package resolves to its Dockerfile (status $RESOLVE_STATUS: $RESOLVE_STDOUT $RESOLVE_OUTPUTS)"
+  fi
+
+  # (vii) a library tag: the name matches but there is no Dockerfile. A green
+  # skip with a single notice, not an error.
+  new_ws
+  mk_pkg "$WS/pkgs/lib" lib
+  run_resolve "$WS" lib@1.0.0
+  if [ "$RESOLVE_STATUS" -eq 0 ] \
+    && grep -qx 'should_build=false' <<<"$RESOLVE_OUTPUTS" \
+    && ! grep -q 'should_build=true' <<<"$RESOLVE_OUTPUTS" \
+    && [ "$(grep -c '^::notice::' <<<"$RESOLVE_STDOUT")" -eq 1 ] \
+    && ! grep -q '^::error::' <<<"$RESOLVE_STDOUT"; then
+    pass "resolve: a library tag with no Dockerfile skips green with one notice"
+  else
+    fail "resolve: a library tag with no Dockerfile skips green with one notice (status $RESOLVE_STATUS: $RESOLVE_STDOUT $RESOLVE_OUTPUTS)"
+  fi
+
+  # (viii) the lookup itself failing (node missing from PATH) must fail the
+  # step. A swallowed failure would read as "package not found" and skip a
+  # deployable service's tests and release green.
+  new_ws
+  mk_pkg "$WS/pkgs/svc" svc
+  : >"$WS/pkgs/svc/Dockerfile"
+  NO_NODE_BIN="$WORK/no-node-bin"
+  mkdir -p "$NO_NODE_BIN"
+  for tool in find xargs sort dirname wc paste; do
+    ln -sf "$(command -v "$tool")" "$NO_NODE_BIN/$tool"
+  done
+  RESOLVE_PATH="$NO_NODE_BIN" run_resolve "$WS" svc@1.0.0
+  if [ "$RESOLVE_STATUS" -ne 0 ] && ! grep -q 'should_build=true' <<<"$RESOLVE_OUTPUTS"; then
+    pass "resolve: a failing lookup fails the step instead of skipping green"
+  else
+    fail "resolve: a failing lookup fails the step instead of skipping green (status $RESOLVE_STATUS: $RESOLVE_STDOUT $RESOLVE_OUTPUTS)"
   fi
 fi
 
