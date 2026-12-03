@@ -30,11 +30,12 @@
     "test:actions": "node --test \".github/actions/**/*.test.mjs\"",
     "test:publish-environment": "bash scripts/test-check-publish-environment.sh",
     "test:npm-release-workflow": "bash scripts/test-npm-release-workflow.sh",
+    "test:docker-test-action": "bash scripts/test-docker-test-action.sh",
     "test:release-conformance": "node --test \"packages/release-conformance/test/**/*.test.ts\"",
     "test:release-conformance-workflow": "bash scripts/test-release-conformance-workflow.sh",
     "test:claude-autofix-guards": "bash scripts/test-claude-autofix-guards.sh",
     "test:release-tagging-fixtures": "bash scripts/test-release-tagging-fixtures.sh",
-    "test": "pnpm run test:slack-pr-merged && pnpm run test:claude-autofix-guards && pnpm run test:actions && pnpm run test:publish-environment && pnpm run test:npm-release-workflow && pnpm run test:release-conformance && pnpm run test:release-conformance-workflow"
+    "test": "pnpm run test:slack-pr-merged && pnpm run test:claude-autofix-guards && pnpm run test:actions && pnpm run test:publish-environment && pnpm run test:npm-release-workflow && pnpm run test:release-conformance && pnpm run test:release-conformance-workflow && pnpm run test:docker-test-action"
   },
   "devDependencies": {
     "@changesets/cli": "^2.30.0",
