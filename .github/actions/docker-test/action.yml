@@ -90,7 +90,7 @@ runs:
           -not -path '*/.claude/*' -print0 \
           | SERVICE="${SERVICE}" xargs -0 node -e \
           "const fs=require('fs');for(const f of process.argv.slice(1)){try{if(JSON.parse(fs.readFileSync(f,'utf8')).name===process.env.SERVICE){console.log(f)}}catch{}}" \
-          | sort)
+          | sort || true)
 
         if [ -z "$MATCHES" ]; then
           echo "::notice::package ${SERVICE} not found in workspace: nothing to build"
