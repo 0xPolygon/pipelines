@@ -39,7 +39,10 @@ const toStringList = (value: unknown): string[] | undefined => {
 const toStringMap = (value: unknown): Record<string, string> => {
   const out: Record<string, string> = {};
   if (isRecord(value)) {
-    for (const [key, entry] of Object.entries(value)) out[key] = toText(entry);
+    // A list or mapping input (`run_install: [- args: ...]`) is kept as JSON text so it is not read as empty.
+    for (const [key, entry] of Object.entries(value))
+      out[key] =
+        typeof entry === 'object' && entry !== null ? JSON.stringify(entry) : toText(entry);
   }
   return out;
 };

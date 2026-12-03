@@ -4,6 +4,7 @@ import { join, posix } from 'node:path';
 import { parse } from 'yaml';
 
 import type { ScriptReader } from './package-scripts.ts';
+import type { ScriptRef } from './shell-commands.ts';
 import type {
   EventModel,
   FileClass,
@@ -782,10 +783,78 @@ const INERT_ACTIONS = new Set([
   'actions/download-artifact'
 ]);
 
+/** True for a `with:` value that switches an install on (`run_install: true`, or a list of install settings); an expression counts as on. */
+const truthyInput = (value: string | undefined): boolean =>
+  value !== undefined && !['', 'false', 'null', '0', 'no'].includes(value.trim().toLowerCase());
+
+/** `pnpm/action-setup` with `run_install` runs `pnpm install` itself, and with it every lifecycle script. */
+export const installsThroughAction = ({
+  uses,
+  with: withInputs
+}: {
+  uses: string | undefined;
+  with: Record<string, string>;
+}): boolean =>
+  uses !== undefined &&
+  /^pnpm\/action-setup(?:\/[^@]*)?(?:@|$)/i.test(uses.trim()) &&
+  truthyInput(withInputs['run_install']);
+
 /** A `uses:` value that is code beside a publishing token: anything but an exact match on the list above. */
 const usesIsCode = (raw: string): boolean => {
   const match = /^([^/@\s]+\/[^/@\s]+)(?:@\S*)?$/.exec(raw.trim());
   return match === null || !INERT_ACTIONS.has((match[1] ?? '').toLowerCase());
+};
+
+/**
+ * True when `pnpm/action-setup`'s `run_install` runs an install that may run lifecycle scripts: anything
+ * truthy, unless it is a list in which every entry carries `--ignore-scripts` in its `args`. An expression
+ * or text that does not parse fails closed.
+ */
+const installRunsScripts = (value: string | undefined): boolean => {
+  if (!truthyInput(value) || value === undefined) return false;
+  if (value.includes('${{')) return true;
+  let parsed: unknown;
+  try {
+    parsed = parse(value);
+  } catch {
+    return true;
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) return true;
+  return !parsed.every((entry: unknown) => {
+    const args = (entry as { args?: unknown } | null)?.args;
+    const list = Array.isArray(args) ? args : typeof args === 'string' ? args.split(/\s+/) : [];
+    return list.some(
+      (arg) => typeof arg === 'string' && /^--ignore-scripts(?:=(?:true|1))?$/.test(arg)
+    );
+  });
+};
+
+/** The `with:` inputs of `changesets/action` that hold commands it runs. */
+const CHANGESETS_COMMAND_INPUTS = ['publish', 'publish-script', 'version'];
+
+/**
+ * Whether an action step is code beside a publishing token. `pnpm/action-setup` is code when its install
+ * may run scripts; `changesets/action` with a `publish` input is the recognised publish step, so it is not
+ * code by itself, but the commands it is given are classified like a `run:` line (`commandsRunCode`); any
+ * other use of it is code.
+ */
+const actionStepIsCode = ({
+  raw,
+  withInputs,
+  commandsRunCode
+}: {
+  raw: string;
+  withInputs: Record<string, string>;
+  commandsRunCode: (text: string) => boolean;
+}): boolean => {
+  if (installsThroughAction({ uses: raw, with: withInputs }))
+    return installRunsScripts(withInputs['run_install']);
+  if (isChangesetsAction(raw) && changesetsPublishesPackages(withInputs))
+    return CHANGESETS_COMMAND_INPUTS.some((key) => {
+      const text = withInputs[key];
+      return text !== undefined && text.trim() !== '' && commandsRunCode(text);
+    });
+  return usesIsCode(raw);
 };
 
 const isChangesetsAction = (uses: string | undefined): boolean =>
@@ -948,6 +1017,23 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     }
   };
 
+  // A script is "the publish" only when every body of that name is nothing but a publish (plus inert
+  // commands); a nested script name or any other command in the body is other code and fails closed.
+  const publishingScript = (ref: ScriptRef): boolean => {
+    const { bodies } = env.reader.lookup(ref);
+    return (
+      bodies.length > 0 &&
+      bodies.every((body) => {
+        const inner = analyzeShell({ text: body });
+        return inner.publishes && !inner.runsOtherCode;
+      })
+    );
+  };
+
+  /** Whether a command an action is given runs other code, judged as a `run:` line is. */
+  const commandsRunCode = (text: string): boolean =>
+    analyzeShell({ text, publishingScript }).runsOtherCode;
+
   const readShell = ({
     text,
     baseDirs,
@@ -962,18 +1048,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       text,
       baseDirs,
       ...(actionPathVars === undefined ? {} : { actionPathVars }),
-      // A script is "the publish" only when every body of that name is nothing but a publish (plus inert
-      // commands); a nested script name or any other command in the body is other code and fails closed.
-      publishingScript: (ref) => {
-        const { bodies } = env.reader.lookup(ref);
-        return (
-          bodies.length > 0 &&
-          bodies.every((body) => {
-            const inner = analyzeShell({ text: body });
-            return inner.publishes && !inner.runsOtherCode;
-          })
-        );
-      }
+      publishingScript
     });
     if (facts.livePublishes) livePublish = true;
     noteText({ text, baseDirs, lookup: true, dry: facts.publishes && !facts.livePublishes });
@@ -1037,7 +1112,11 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
         line: step.line,
         what: `step at line ${step.line} hands it to the action \`${step.uses.raw}\`, whose code the check does not read`
       });
-    if (step.uses !== undefined && !step.uses.local && usesIsCode(step.uses.raw))
+    if (
+      step.uses !== undefined &&
+      !step.uses.local &&
+      actionStepIsCode({ raw: step.uses.raw, withInputs: step.with, commandsRunCode })
+    )
       runsOtherCode = true;
     if (step.envSecretRefs.some(isNpmTokenRef)) npmToken = true;
     if (Object.entries(step.with).some(([key, expression]) => isNpmTokenRef({ key, expression })))
@@ -1103,7 +1182,11 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
         if (isChangesetsAction(inner.uses) && changesetsPublishesPackages(inner.with)) {
           livePublish = true;
         }
-        if (inner.uses !== undefined && !inner.local && usesIsCode(inner.uses))
+        if (
+          inner.uses !== undefined &&
+          !inner.local &&
+          actionStepIsCode({ raw: inner.uses, withInputs: inner.with, commandsRunCode })
+        )
           runsOtherCode = true;
         if (inner.uses !== undefined)
           for (const value of Object.values(inner.with)) readInput(value, []);

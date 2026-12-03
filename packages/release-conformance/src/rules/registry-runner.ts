@@ -17,7 +17,7 @@ import type {
 
 import { CALLEE_REPOSITORY, sameRepository } from '../canonical.ts';
 import { createScriptReader } from '../package-scripts.ts';
-import { localCallee, textRunnerHits } from '../repo-scan.ts';
+import { installsThroughAction, localCallee, textRunnerHits } from '../repo-scan.ts';
 import { linkedParent, readRegularFile } from '../safe-read.ts';
 import { analyzeShell } from '../shell-commands.ts';
 import {
@@ -123,18 +123,6 @@ const isPinnedClaudeAction = (uses: UsesRef | undefined): boolean =>
   uses.repo === 'claude-code-action' &&
   uses.path === '' &&
   /^[0-9a-f]{40}$/i.test(uses.ref);
-
-/** True for a `with:` value that switches an install on (`run_install: true`, or a list of install settings). */
-const truthyInput = (value: string | undefined): boolean =>
-  value !== undefined && !['', 'false', 'null', '0', 'no'].includes(value.trim().toLowerCase());
-
-/** `pnpm/action-setup` with `run_install` runs `pnpm install` itself, and with it every lifecycle script. */
-const installsThroughAction = (step: Pick<StepModel, 'uses' | 'with'>): boolean =>
-  step.uses !== undefined &&
-  /^pnpm\/action-setup(?:\/|$)/i.test(
-    `${step.uses.owner}/${step.uses.repo}${step.uses.path === '' ? '' : `/${step.uses.path}`}`
-  ) &&
-  truthyInput(step.with['run_install']);
 
 const GITHUB_TOKEN_ONLY = /^\$\{\{\s*(?:secrets\s*\.\s*GITHUB_TOKEN|github\s*\.\s*token)\s*\}\}$/i;
 
@@ -485,7 +473,7 @@ export const checkRegistryRunners = ({
             claudeArgs: key === 'claude_args' && isPinnedClaudeAction(step.uses)
           })
         );
-      if (installsThroughAction(step))
+      if (installsThroughAction({ uses: step.uses?.raw, with: step.with }))
         hits.push(...runnersIn({ text: 'pnpm install', baseDirs, reader, credential }));
     }
     return hits;

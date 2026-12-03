@@ -732,3 +732,187 @@ suite('actions in a job that publishes with a long-lived token', () => {
       assert.equal(fires(withAction(uses)), true, uses);
   });
 });
+
+suite(
+  'install through pnpm/action-setup, the changesets publish step, traps, dry-run spellings',
+  () => {
+    const PIN = '0000000000000000000000000000000000000000';
+    const publishing = ({ steps, idToken = false }: { steps: string; idToken?: boolean }): string =>
+      `${PUSH}jobs:\n  release:\n    runs-on: ubuntu-latest\n    environment: npm-publish\n    permissions:\n      contents: read\n${idToken ? '      id-token: write\n' : ''}    env:\n      NODE_AUTH_TOKEN: ${TOKEN}\n    steps:\n${steps}`;
+    const codeFinding = (files: Record<string, string>): string[] =>
+      errorIds(run(files)).filter((id) => /token-with-code$/.test(id));
+    const setup = (inputs: string): string =>
+      `      - uses: pnpm/action-setup@${PIN}\n${inputs}      - run: npm publish\n`;
+
+    test('run_install true, the list form and an expression are an install with scripts', () => {
+      for (const inputs of [
+        '        with:\n          run_install: true\n',
+        '        with:\n          run_install: |\n            - args: [--frozen-lockfile]\n',
+        '        with:\n          run_install: ${{ inputs.install }}\n'
+      ])
+        assert.deepEqual(
+          codeFinding({ [WF]: publishing({ steps: setup(inputs) }) }),
+          ['publisher/token-with-code'],
+          inputs
+        );
+    });
+
+    test('a real YAML list: fires without --ignore-scripts, passes with it on every entry', () => {
+      const list = (entries: string): string => `        with:\n          run_install:\n${entries}`;
+      const bare = '            - args: [--frozen-lockfile]\n';
+      const safe = '            - args: [--frozen-lockfile, --ignore-scripts]\n';
+      assert.deepEqual(codeFinding({ [WF]: publishing({ steps: setup(list(bare)) }) }), [
+        'publisher/token-with-code'
+      ]);
+      assert.deepEqual(codeFinding({ [WF]: publishing({ steps: setup(list(safe + safe)) }) }), []);
+      assert.deepEqual(codeFinding({ [WF]: publishing({ steps: setup(list(safe + bare)) }) }), [
+        'publisher/token-with-code'
+      ]);
+    });
+
+    test('run_install inside a readable local action is an install with scripts', () => {
+      const files = {
+        [WF]: publishing({
+          steps: '      - uses: ./.github/actions/prep\n      - run: npm publish\n'
+        }),
+        '.github/actions/prep/action.yml': `name: prep\nruns:\n  using: composite\n  steps:\n    - uses: pnpm/action-setup@${PIN}\n      with:\n        run_install: true\n`
+      };
+      assert.deepEqual(codeFinding(files), ['publisher/token-with-code']);
+    });
+
+    test('with id-token: write the same install is id-token-with-code', () => {
+      const steps = setup('        with:\n          run_install: true\n');
+      assert.ok(
+        codeFinding({ [WF]: publishing({ steps, idToken: true }) }).includes(
+          'publisher/id-token-with-code'
+        )
+      );
+    });
+
+    test('run_install false, or unset, stays allowed', () => {
+      for (const inputs of ['', '        with:\n          run_install: false\n'])
+        assert.deepEqual(codeFinding({ [WF]: publishing({ steps: setup(inputs) }) }), [], inputs);
+    });
+
+    const changesets = (inputs: string, extra = ''): Record<string, string> => ({
+      [WF]: publishing({
+        steps: `      - uses: actions/checkout@${PIN}\n      - uses: changesets/action@${PIN}\n        with:\n${inputs}${extra}`
+      })
+    });
+
+    test('changesets/action used as the publish step is not an unknown action', () => {
+      assert.deepEqual(codeFinding(changesets('          publish: pnpm changeset publish\n')), []);
+    });
+
+    test('changesets/action without a publish input is code beside a publish', () => {
+      assert.deepEqual(
+        codeFinding(
+          changesets('          version: pnpm changeset version\n', '      - run: npm publish\n')
+        ),
+        ['publisher/token-with-code']
+      );
+    });
+
+    const other = (text: string): boolean => analyzeShell({ text }).runsOther;
+
+    test('changesets/action: the commands it is given are judged like a run line', () => {
+      const files = {
+        ...changesets('          publish: pnpm run release\n'),
+        'package.json': JSON.stringify({ scripts: { release: 'pnpm build && changeset publish' } })
+      };
+      assert.deepEqual(codeFinding(files), ['publisher/token-with-code']);
+      const version = changesets(
+        '          publish: pnpm changeset publish\n          version: pnpm run bump\n'
+      );
+      assert.deepEqual(
+        codeFinding({
+          ...version,
+          'package.json': JSON.stringify({ scripts: { bump: 'node bump.js' } })
+        }),
+        ['publisher/token-with-code']
+      );
+      assert.deepEqual(codeFinding(changesets('          publish: pnpm changeset publish\n')), []);
+    });
+
+    test('trap is read through wrappers, quoting and substitution', () => {
+      for (const text of [
+        'command trap ./x EXIT',
+        'time trap ./x EXIT',
+        '"trap" ./x EXIT',
+        "'trap' ./x EXIT",
+        "trap ''./x EXIT",
+        'trap ""./x EXIT',
+        'trap "$(cat handler.txt)" EXIT',
+        "trap 'echo '$CMD EXIT",
+        'builtin trap ./x EXIT',
+        '\\trap ./x EXIT',
+        'trap -- ./x EXIT',
+        'trap $CMD EXIT',
+        'X=1 trap ./x EXIT',
+        '! trap ./x EXIT'
+      ])
+        assert.equal(other(text), true, text);
+    });
+
+    test('an inert trap handler stays inert', () => {
+      for (const text of [
+        "trap 'echo bye' EXIT",
+        'trap - EXIT',
+        'cleanup() { echo; }\ntrap cleanup EXIT'
+      ])
+        assert.equal(other(text), false, text);
+    });
+
+    test('a token publishing job with a disguised trap is token-with-code', () => {
+      for (const trap of ['"trap" ./x EXIT', 'command trap ./x EXIT', "trap ''./x EXIT"])
+        assert.deepEqual(
+          codeFinding({
+            [WF]: publishing({
+              steps: `      - run: |\n          ${trap}\n          npm publish\n`
+            })
+          }),
+          ['publisher/token-with-code'],
+          trap
+        );
+    });
+
+    test('anything but an exact dry-run spelling is a live publish', () => {
+      for (const flags of [
+        '--dry-run --no-dry-run=true',
+        '--dry-run --No-dry-run',
+        '--dry-run --no-dry',
+        '--dry-run=true --dry-run=false'
+      ])
+        assert.equal(analyzeShell({ text: `npm publish ${flags}` }).livePublishes, true, flags);
+      for (const flags of ['--dry-run', '--dry-run=true', '--dry-run=false --dry-run'])
+        assert.equal(analyzeShell({ text: `npm publish ${flags}` }).livePublishes, false, flags);
+    });
+
+    test('a script is the publish only when every body of that name is', () => {
+      const files = {
+        [WF]: publishing({ steps: '      - run: pnpm -r run ship\n' }),
+        'package.json': JSON.stringify({ scripts: { ship: 'changeset publish' } }),
+        'packages/b/package.json': JSON.stringify({ scripts: { ship: 'node build.js' } })
+      };
+      assert.deepEqual(codeFinding(files), ['publisher/token-with-code']);
+    });
+
+    test('a script name with no body is not the publish', () => {
+      const files = {
+        [WF]: publishing({ steps: '      - run: npm run ghost\n      - run: npm publish\n' }),
+        'package.json': JSON.stringify({ scripts: { other: 'changeset publish' } })
+      };
+      assert.deepEqual(codeFinding(files), ['publisher/token-with-code']);
+    });
+
+    test('an unknown action inside a local action is code', () => {
+      const files = {
+        [WF]: publishing({
+          steps: '      - uses: ./.github/actions/prep\n      - run: npm publish\n'
+        }),
+        '.github/actions/prep/action.yml': `name: prep\nruns:\n  using: composite\n  steps:\n    - uses: example-org/build-everything@${PIN}\n`
+      };
+      assert.deepEqual(codeFinding(files), ['publisher/token-with-code']);
+    });
+  }
+);

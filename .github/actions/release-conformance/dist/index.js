@@ -10023,14 +10023,17 @@ const isDryRun = ({ words, flags = new Set(['--dry-run']) }) => {
     let dry = false;
     for (let index = 0; index < words.length; index += 1) {
         const token = words[index] ?? '';
-        if (token === '--no-dry-run')
-            dry = false;
-        else if (flags.has(token)) {
+        // Fail closed: npm reads `--no-` prefixes case-insensitively, expands unique abbreviations and splits
+        // `--flag=value`, so a flag word is a dry run only in the exact spellings below; any other flag that
+        // names `dry`, or starts `--no-d`, switches it off.
+        if (flags.has(token)) {
             const next = words[index + 1] ?? '';
             dry = !(IGNORE_SCRIPTS_OFF_VALUE.test(next) || isShellBuilt(next));
         }
-        else if (token.startsWith('--dry-run='))
-            dry = /^--dry-run=["']?(?:true|1)["']?$/.test(token);
+        else if (/^--dry-run=["']?(?:true|1)["']?$/.test(token))
+            dry = true;
+        else if (token.startsWith('-') && (/dry/i.test(token) || /^--no-d/i.test(token)))
+            dry = false;
     }
     return dry;
 };
@@ -10626,11 +10629,75 @@ const definedFunctions = (text) => {
         }
     return names;
 };
-/** `trap <handler> <signal>`: a quoted handler is read as commands elsewhere; an unquoted one must be `-` or a function the text defines. */
-const trapHandlerIsInert = ({ segment, functions }) => {
+/** Words that may stand before `trap` without changing that it is the command: wrappers, keywords, `!` and a brace or paren. */
+const TRAP_PREFIX = new Set([
+    'command',
+    'builtin',
+    'time',
+    'exec',
+    'env',
+    'nohup',
+    '!',
+    '{',
+    '(',
+    ...SHELL_KEYWORDS
+]);
+/**
+ * True when a command is a `trap` whose handler may run code the check does not read. `trap` is found
+ * through quoting, a backslash, and wrappers; the handler is inert only when it is `-`, an empty string,
+ * a function the text defines, or one whole quoted literal with no substitution or variable (its text is
+ * read as commands elsewhere). Anything else fails closed.
+ */
+const trapHandlerIsRisky = ({ segment, functions }) => {
     const raw = splitWords(segment.trim());
-    const handler = raw[raw.indexOf('trap') + 1] ?? '';
-    return (handler.startsWith('"') || handler.startsWith("'") || handler === '-' || functions.has(handler));
+    const bare = (word) => word.replace(/["'\\]/g, '');
+    let at = 0;
+    while (at < raw.length) {
+        const word = raw[at] ?? '';
+        if (bare(word) === 'trap')
+            break;
+        if (!(shell_commands_ASSIGNMENT.test(word) || TRAP_PREFIX.has(bare(word)) || /^[({]/.test(word)))
+            return false;
+        at += 1;
+    }
+    if (at >= raw.length)
+        return false;
+    // A `trap` written with quotes or a backslash is not seen by the readers of quoted command strings.
+    if (raw[at] !== 'trap')
+        return true;
+    // The handler is the next shell word, which may hold spaces inside quotes.
+    const readWord = (from) => {
+        let out = '';
+        let quote = '';
+        let i = from;
+        while (i < rest.length && /\s/.test(rest[i] ?? ''))
+            i += 1;
+        for (; i < rest.length; i += 1) {
+            const ch = rest[i] ?? '';
+            if (quote === '' && /\s/.test(ch))
+                break;
+            if (quote === '' && (ch === '"' || ch === "'"))
+                quote = ch;
+            else if (quote === ch)
+                quote = '';
+            else if (ch === '\\' && quote !== "'") {
+                out += ch + (rest[i + 1] ?? '');
+                i += 1;
+                continue;
+            }
+            out += ch;
+        }
+        return out;
+    };
+    const rest = raw.slice(at + 1).join(' ');
+    let handler = readWord(0);
+    if (handler === '--')
+        handler = readWord(rest.indexOf('--') + 2);
+    if (handler === '' || handler === '-' || handler === '-p' || handler === '-l')
+        return false;
+    if (functions.has(handler))
+        return false;
+    return !(/^'[^']*'$/.test(handler) || /^"[^"$`\\]*"$/.test(handler));
 };
 const CASE_OPEN = /(?:^|[;&|\s])case\s.*\sin(?:\s|$)/;
 const CASE_CLOSE = /(?:^|[;\s])esac\b/;
@@ -10683,7 +10750,7 @@ const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, pros
         if (functions.has(head))
             continue;
         const found = classify({ words, dirs });
-        if (head === 'trap' && !trapHandlerIsInert({ segment, functions }))
+        if (trapHandlerIsRisky({ segment, functions }))
             found.runsOther = true;
         found.runsOtherCode =
             found.runsOther &&
@@ -10727,8 +10794,10 @@ const toStringList = (value) => {
 const toStringMap = (value) => {
     const out = {};
     if (isRecord(value)) {
+        // A list or mapping input (`run_install: [- args: ...]`) is kept as JSON text so it is not read as empty.
         for (const [key, entry] of Object.entries(value))
-            out[key] = toText(entry);
+            out[key] =
+                typeof entry === 'object' && entry !== null ? JSON.stringify(entry) : toText(entry);
     }
     return out;
 };
@@ -11774,10 +11843,59 @@ const INERT_ACTIONS = new Set([
     'actions/upload-artifact',
     'actions/download-artifact'
 ]);
+/** True for a `with:` value that switches an install on (`run_install: true`, or a list of install settings); an expression counts as on. */
+const truthyInput = (value) => value !== undefined && !['', 'false', 'null', '0', 'no'].includes(value.trim().toLowerCase());
+/** `pnpm/action-setup` with `run_install` runs `pnpm install` itself, and with it every lifecycle script. */
+const installsThroughAction = ({ uses, with: withInputs }) => uses !== undefined &&
+    /^pnpm\/action-setup(?:\/[^@]*)?(?:@|$)/i.test(uses.trim()) &&
+    truthyInput(withInputs['run_install']);
 /** A `uses:` value that is code beside a publishing token: anything but an exact match on the list above. */
 const usesIsCode = (raw) => {
     const match = /^([^/@\s]+\/[^/@\s]+)(?:@\S*)?$/.exec(raw.trim());
     return match === null || !INERT_ACTIONS.has((match[1] ?? '').toLowerCase());
+};
+/**
+ * True when `pnpm/action-setup`'s `run_install` runs an install that may run lifecycle scripts: anything
+ * truthy, unless it is a list in which every entry carries `--ignore-scripts` in its `args`. An expression
+ * or text that does not parse fails closed.
+ */
+const installRunsScripts = (value) => {
+    if (!truthyInput(value) || value === undefined)
+        return false;
+    if (value.includes('${{'))
+        return true;
+    let parsed;
+    try {
+        parsed = (0,dist/* parse */.qg)(value);
+    }
+    catch {
+        return true;
+    }
+    if (!Array.isArray(parsed) || parsed.length === 0)
+        return true;
+    return !parsed.every((entry) => {
+        const args = entry?.args;
+        const list = Array.isArray(args) ? args : typeof args === 'string' ? args.split(/\s+/) : [];
+        return list.some((arg) => typeof arg === 'string' && /^--ignore-scripts(?:=(?:true|1))?$/.test(arg));
+    });
+};
+/** The `with:` inputs of `changesets/action` that hold commands it runs. */
+const CHANGESETS_COMMAND_INPUTS = ['publish', 'publish-script', 'version'];
+/**
+ * Whether an action step is code beside a publishing token. `pnpm/action-setup` is code when its install
+ * may run scripts; `changesets/action` with a `publish` input is the recognised publish step, so it is not
+ * code by itself, but the commands it is given are classified like a `run:` line (`commandsRunCode`); any
+ * other use of it is code.
+ */
+const actionStepIsCode = ({ raw, withInputs, commandsRunCode }) => {
+    if (installsThroughAction({ uses: raw, with: withInputs }))
+        return installRunsScripts(withInputs['run_install']);
+    if (isChangesetsAction(raw) && changesetsPublishesPackages(withInputs))
+        return CHANGESETS_COMMAND_INPUTS.some((key) => {
+            const text = withInputs[key];
+            return text !== undefined && text.trim() !== '' && commandsRunCode(text);
+        });
+    return usesIsCode(raw);
 };
 const isChangesetsAction = (uses) => uses !== undefined && /^changesets\/action@/i.test(uses);
 const changesetsPublishesPackages = (withInputs) => {
@@ -11896,22 +12014,25 @@ const scanJob = ({ job, env }) => {
             }
         }
     };
+    // A script is "the publish" only when every body of that name is nothing but a publish (plus inert
+    // commands); a nested script name or any other command in the body is other code and fails closed.
+    const publishingScript = (ref) => {
+        const { bodies } = env.reader.lookup(ref);
+        return (bodies.length > 0 &&
+            bodies.every((body) => {
+                const inner = shell_commands_analyzeShell({ text: body });
+                return inner.publishes && !inner.runsOtherCode;
+            }));
+    };
+    /** Whether a command an action is given runs other code, judged as a `run:` line is. */
+    const commandsRunCode = (text) => shell_commands_analyzeShell({ text, publishingScript }).runsOtherCode;
     const readShell = ({ text, baseDirs, actionPathVars }) => {
         runs.push(normalizeShell(text));
         const facts = shell_commands_analyzeShell({
             text,
             baseDirs,
             ...(actionPathVars === undefined ? {} : { actionPathVars }),
-            // A script is "the publish" only when every body of that name is nothing but a publish (plus inert
-            // commands); a nested script name or any other command in the body is other code and fails closed.
-            publishingScript: (ref) => {
-                const { bodies } = env.reader.lookup(ref);
-                return (bodies.length > 0 &&
-                    bodies.every((body) => {
-                        const inner = shell_commands_analyzeShell({ text: body });
-                        return inner.publishes && !inner.runsOtherCode;
-                    }));
-            }
+            publishingScript
         });
         if (facts.livePublishes)
             livePublish = true;
@@ -11978,7 +12099,9 @@ const scanJob = ({ job, env }) => {
                 line: step.line,
                 what: `step at line ${step.line} hands it to the action \`${step.uses.raw}\`, whose code the check does not read`
             });
-        if (step.uses !== undefined && !step.uses.local && usesIsCode(step.uses.raw))
+        if (step.uses !== undefined &&
+            !step.uses.local &&
+            actionStepIsCode({ raw: step.uses.raw, withInputs: step.with, commandsRunCode }))
             runsOtherCode = true;
         if (step.envSecretRefs.some(isNpmTokenRef))
             npmToken = true;
@@ -12042,7 +12165,9 @@ const scanJob = ({ job, env }) => {
                 if (isChangesetsAction(inner.uses) && changesetsPublishesPackages(inner.with)) {
                     livePublish = true;
                 }
-                if (inner.uses !== undefined && !inner.local && usesIsCode(inner.uses))
+                if (inner.uses !== undefined &&
+                    !inner.local &&
+                    actionStepIsCode({ raw: inner.uses, withInputs: inner.with, commandsRunCode }))
                     runsOtherCode = true;
                 if (inner.uses !== undefined)
                     for (const value of Object.values(inner.with))
@@ -12601,12 +12726,6 @@ const isPinnedClaudeAction = (uses) => uses !== undefined &&
     uses.repo === 'claude-code-action' &&
     uses.path === '' &&
     /^[0-9a-f]{40}$/i.test(uses.ref);
-/** True for a `with:` value that switches an install on (`run_install: true`, or a list of install settings). */
-const truthyInput = (value) => value !== undefined && !['', 'false', 'null', '0', 'no'].includes(value.trim().toLowerCase());
-/** `pnpm/action-setup` with `run_install` runs `pnpm install` itself, and with it every lifecycle script. */
-const installsThroughAction = (step) => step.uses !== undefined &&
-    /^pnpm\/action-setup(?:\/|$)/i.test(`${step.uses.owner}/${step.uses.repo}${step.uses.path === '' ? '' : `/${step.uses.path}`}`) &&
-    truthyInput(step.with['run_install']);
 const GITHUB_TOKEN_ONLY = /^\$\{\{\s*(?:secrets\s*\.\s*GITHUB_TOKEN|github\s*\.\s*token)\s*\}\}$/i;
 /**
  * True when the text reads any secret other than the workflow's own `GITHUB_TOKEN`, by name or
@@ -12872,7 +12991,7 @@ const checkRegistryRunners = ({ scan, repository }) => {
                     prose: PROSE_KEY.test(key),
                     claudeArgs: key === 'claude_args' && isPinnedClaudeAction(step.uses)
                 }));
-            if (installsThroughAction(step))
+            if (installsThroughAction({ uses: step.uses?.raw, with: step.with }))
                 hits.push(...runnersIn({ text: 'pnpm install', baseDirs, reader, credential }));
         }
         return hits;

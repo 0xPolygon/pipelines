@@ -815,11 +815,14 @@ const isDryRun = ({
   let dry = false;
   for (let index = 0; index < words.length; index += 1) {
     const token = words[index] ?? '';
-    if (token === '--no-dry-run') dry = false;
-    else if (flags.has(token)) {
+    // Fail closed: npm reads `--no-` prefixes case-insensitively, expands unique abbreviations and splits
+    // `--flag=value`, so a flag word is a dry run only in the exact spellings below; any other flag that
+    // names `dry`, or starts `--no-d`, switches it off.
+    if (flags.has(token)) {
       const next = words[index + 1] ?? '';
       dry = !(IGNORE_SCRIPTS_OFF_VALUE.test(next) || isShellBuilt(next));
-    } else if (token.startsWith('--dry-run=')) dry = /^--dry-run=["']?(?:true|1)["']?$/.test(token);
+    } else if (/^--dry-run=["']?(?:true|1)["']?$/.test(token)) dry = true;
+    else if (token.startsWith('-') && (/dry/i.test(token) || /^--no-d/i.test(token))) dry = false;
   }
   return dry;
 };
@@ -1455,8 +1458,27 @@ const definedFunctions = (text: string): Set<string> => {
   return names;
 };
 
-/** `trap <handler> <signal>`: a quoted handler is read as commands elsewhere; an unquoted one must be `-` or a function the text defines. */
-const trapHandlerIsInert = ({
+/** Words that may stand before `trap` without changing that it is the command: wrappers, keywords, `!` and a brace or paren. */
+const TRAP_PREFIX = new Set([
+  'command',
+  'builtin',
+  'time',
+  'exec',
+  'env',
+  'nohup',
+  '!',
+  '{',
+  '(',
+  ...SHELL_KEYWORDS
+]);
+
+/**
+ * True when a command is a `trap` whose handler may run code the check does not read. `trap` is found
+ * through quoting, a backslash, and wrappers; the handler is inert only when it is `-`, an empty string,
+ * a function the text defines, or one whole quoted literal with no substitution or variable (its text is
+ * read as commands elsewhere). Anything else fails closed.
+ */
+const trapHandlerIsRisky = ({
   segment,
   functions
 }: {
@@ -1464,10 +1486,43 @@ const trapHandlerIsInert = ({
   functions: ReadonlySet<string>;
 }): boolean => {
   const raw = splitWords(segment.trim());
-  const handler = raw[raw.indexOf('trap') + 1] ?? '';
-  return (
-    handler.startsWith('"') || handler.startsWith("'") || handler === '-' || functions.has(handler)
-  );
+  const bare = (word: string): string => word.replace(/["'\\]/g, '');
+  let at = 0;
+  while (at < raw.length) {
+    const word = raw[at] ?? '';
+    if (bare(word) === 'trap') break;
+    if (!(ASSIGNMENT.test(word) || TRAP_PREFIX.has(bare(word)) || /^[({]/.test(word))) return false;
+    at += 1;
+  }
+  if (at >= raw.length) return false;
+  // A `trap` written with quotes or a backslash is not seen by the readers of quoted command strings.
+  if (raw[at] !== 'trap') return true;
+  // The handler is the next shell word, which may hold spaces inside quotes.
+  const readWord = (from: number): string => {
+    let out = '';
+    let quote = '';
+    let i = from;
+    while (i < rest.length && /\s/.test(rest[i] ?? '')) i += 1;
+    for (; i < rest.length; i += 1) {
+      const ch = rest[i] ?? '';
+      if (quote === '' && /\s/.test(ch)) break;
+      if (quote === '' && (ch === '"' || ch === "'")) quote = ch;
+      else if (quote === ch) quote = '';
+      else if (ch === '\\' && quote !== "'") {
+        out += ch + (rest[i + 1] ?? '');
+        i += 1;
+        continue;
+      }
+      out += ch;
+    }
+    return out;
+  };
+  const rest = raw.slice(at + 1).join(' ');
+  let handler = readWord(0);
+  if (handler === '--') handler = readWord(rest.indexOf('--') + 2);
+  if (handler === '' || handler === '-' || handler === '-p' || handler === '-l') return false;
+  if (functions.has(handler)) return false;
+  return !(/^'[^']*'$/.test(handler) || /^"[^"$`\\]*"$/.test(handler));
 };
 
 const CASE_OPEN = /(?:^|[;&|\s])case\s.*\sin(?:\s|$)/;
@@ -1543,7 +1598,7 @@ export const analyzeShell = ({
     const head = (words[0] ?? '').replace(/\(\)?$/, '');
     if (functions.has(head)) continue;
     const found = classify({ words, dirs });
-    if (head === 'trap' && !trapHandlerIsInert({ segment, functions })) found.runsOther = true;
+    if (trapHandlerIsRisky({ segment, functions })) found.runsOther = true;
     found.runsOtherCode =
       found.runsOther &&
       !found.publishes &&
