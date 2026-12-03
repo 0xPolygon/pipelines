@@ -100,7 +100,7 @@ const splitFindings = (params: RuleParams): Finding[] => {
     // does not clear counts as repository code, besides the publish command itself.
     if (
       info.runsRepositoryCode ||
-      (!holdsIdToken(job) && info.holdsNpmToken && info.runsLivePublish && info.runsOtherCode)
+      (info.holdsNpmToken && info.runsLivePublish && info.runsOtherCode)
     ) {
       // The token and the OIDC credential each have their own never-waivable id, so a marker for
       // another condition (the permissions rules, say) can never silence either.

@@ -597,6 +597,11 @@ const commandWords = (segment: string): string[] => {
       index += 1;
       continue;
     }
+    // `function name { body; }` on one line: the keyword and name are dropped and the body is read as a command.
+    if (token === 'function' && index + 1 < raw.length) {
+      index += 2;
+      continue;
+    }
     if (ASSIGNMENT.test(token)) {
       if (IGNORE_SCRIPTS_ENV.test(token)) ignoreScripts = true;
       else if (IGNORE_SCRIPTS_OVERRIDE_ENV.test(token)) overridden = true;
@@ -728,10 +733,11 @@ const DRY_RUN_FLAGS = new Set(['--dry-run', '-d', '--preview']);
  * - `echo`, `printf`, `cat`: print text (a file write is caught from the redirection, not the command);
  * - `test`, `[`, `[[`, `true`, `false`, `:`: conditions that run nothing;
  * - `export`, `unset`, `set`, `local`, `declare`, `readonly`, `shift`, `return`, `exit`: shell state;
- * - `trap`: registers a handler whose quoted text is read as commands of its own;
+ * - `trap`: registers a handler; quoted handler text is read as commands of its own, and an unquoted
+ *   handler is inert only when it is `-` or a function the same text defines;
  * - `mktemp`, `mkdir`, `rm`, `chmod`: create, remove or mark a file;
  * - `read`, `umask`: read a line into variables, set the file-creation mask;
- * - `case`, `esac`, `for`, `in`, `select`, `function`, `fi`, `done`, `then`, `else`, `elif`, `do`,
+ * - `case`, `esac`, `for`, `in`, `select`, `fi`, `done`, `then`, `else`, `elif`, `do`,
  *   `while`, `until`, `}`, `{`, `;;`: shell syntax, whose bodies are read as commands of their own.
  * A function the same text defines is also inert at its call site, because its body is read.
  */
@@ -766,7 +772,6 @@ const INERT_COMMANDS = new Set([
   'for',
   'in',
   'select',
-  'function',
   'fi',
   'done',
   'then',
@@ -795,7 +800,29 @@ const WRAPPERS_INERT_ALONE = new Set([
   'sudo',
   'doas'
 ]);
-const DRY_RUN_WORD = /^--dry-run(?:=(?:true|1))?$/;
+/**
+ * True when the words leave a dry-run flag switched on at the end: the last of several dry-run flags wins,
+ * `--dry-run false` (or `0`, `no`, or a value the shell builds) and `--dry-run=<not true>` switch it off, and
+ * `--no-dry-run` does too. Mirrors how `--ignore-scripts` is read.
+ */
+const isDryRun = ({
+  words,
+  flags = new Set(['--dry-run'])
+}: {
+  words: string[];
+  flags?: ReadonlySet<string>;
+}): boolean => {
+  let dry = false;
+  for (let index = 0; index < words.length; index += 1) {
+    const token = words[index] ?? '';
+    if (token === '--no-dry-run') dry = false;
+    else if (flags.has(token)) {
+      const next = words[index + 1] ?? '';
+      dry = !(IGNORE_SCRIPTS_OFF_VALUE.test(next) || isShellBuilt(next));
+    } else if (token.startsWith('--dry-run=')) dry = /^--dry-run=["']?(?:true|1)["']?$/.test(token);
+  }
+  return dry;
+};
 
 const classify = ({
   words,
@@ -825,7 +852,7 @@ const classify = ({
   }
   if (PUBLISH_BINARIES.has(name)) {
     // A dry run or preview publishes nothing; any other form does.
-    const dry = rest.some((token) => DRY_RUN_FLAGS.has(token));
+    const dry = isDryRun({ words: rest, flags: DRY_RUN_FLAGS });
     return { ...noFacts(), publishes: !dry, livePublishes: !dry, runsOther: true };
   }
   if (DASH_DASH_WRAPPERS.has(name)) return alwaysRuns(afterDashDash(rest));
@@ -852,7 +879,7 @@ const classify = ({
     return {
       ...noFacts(),
       publishes,
-      livePublishes: publishes && !rest.some((token) => DRY_RUN_WORD.test(token)),
+      livePublishes: publishes && !isDryRun({ words: rest }),
       runsOther: true
     };
   }
@@ -949,7 +976,7 @@ const classifyManager = (params: {
   const facts = classifyManagerWords(params);
   return {
     ...facts,
-    livePublishes: facts.publishes && !params.rest.some((token) => DRY_RUN_WORD.test(token))
+    livePublishes: facts.publishes && !isDryRun({ words: params.rest })
   };
 };
 
@@ -1387,9 +1414,21 @@ const redirectTargets = (segment: string): string[] => {
     else if (char === '>') {
       let end = at + 1;
       if (segment[end] === '>' || segment[end] === '|') end += 1;
-      if (segment[end] === '&' || segment[end] === '(') {
+      if (segment[end] === '(') {
         at = end;
         continue;
+      }
+      if (segment[end] === '&') {
+        // `>&2` and `>&-` copy or close a descriptor; `>& file` and `>&file` write stdout and stderr to a file.
+        let probe = end + 1;
+        while (segment[probe] === ' ' || segment[probe] === '\t') probe += 1;
+        let word = '';
+        while (probe < segment.length && !/\s/.test(segment[probe] ?? '')) word += segment[probe++];
+        if (/^(?:\d+-?|-)$/.test(word)) {
+          at = end;
+          continue;
+        }
+        end += 1;
       }
       while (segment[end] === ' ' || segment[end] === '\t') end += 1;
       let target = '';
@@ -1414,6 +1453,21 @@ const definedFunctions = (text: string): Set<string> => {
       if (!PACKAGE_MANAGERS.has(name) && !BINARY_RUNNERS.has(name)) names.add(name);
     }
   return names;
+};
+
+/** `trap <handler> <signal>`: a quoted handler is read as commands elsewhere; an unquoted one must be `-` or a function the text defines. */
+const trapHandlerIsInert = ({
+  segment,
+  functions
+}: {
+  segment: string;
+  functions: ReadonlySet<string>;
+}): boolean => {
+  const raw = splitWords(segment.trim());
+  const handler = raw[raw.indexOf('trap') + 1] ?? '';
+  return (
+    handler.startsWith('"') || handler.startsWith("'") || handler === '-' || functions.has(handler)
+  );
 };
 
 const CASE_OPEN = /(?:^|[;&|\s])case\s.*\sin(?:\s|$)/;
@@ -1489,6 +1543,7 @@ export const analyzeShell = ({
     const head = (words[0] ?? '').replace(/\(\)?$/, '');
     if (functions.has(head)) continue;
     const found = classify({ words, dirs });
+    if (head === 'trap' && !trapHandlerIsInert({ segment, functions })) found.runsOther = true;
     found.runsOtherCode =
       found.runsOther &&
       !found.publishes &&

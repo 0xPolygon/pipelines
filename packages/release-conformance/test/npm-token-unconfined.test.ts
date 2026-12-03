@@ -190,12 +190,10 @@ suite('publish detection reaches a script and the token rules follow', () => {
 
   test('with id-token: write the same shape is id-token-with-code', () => {
     const files = scriptPublisher('semantic-release');
-    files[WF] = (files[WF] ?? '')
-      .replace('contents: read\njobs', 'contents: read\njobs')
-      .replace(
-        '    environment: npm-publish\n',
-        '    environment: npm-publish\n    permissions:\n      id-token: write\n'
-      );
+    files[WF] = (files[WF] ?? '').replace(
+      '    environment: npm-publish\n',
+      '    environment: npm-publish\n    permissions:\n      id-token: write\n'
+    );
     const result = run(files);
     assert.ok(errorIds(result).includes('publisher/id-token-with-code'));
   });
@@ -562,5 +560,175 @@ suite('H1 and H2: a token handed to a callee or a container is a reach', () => {
       }),
       LEAK
     );
+  });
+});
+
+suite('a publishing job with a long-lived token and unknown code', () => {
+  const publisher = ({ steps, idToken = false }: { steps: string; idToken?: boolean }): string =>
+    `${PUSH}jobs:\n  release:\n    runs-on: ubuntu-latest\n    environment: npm-publish\n    permissions:\n      contents: read\n${idToken ? '      id-token: write\n' : ''}    env:\n      NODE_AUTH_TOKEN: ${TOKEN}\n    steps:\n${steps}`;
+
+  test('id-token: write does not switch the rule off', () => {
+    for (const build of ['./scripts/build.sh', 'turbo build']) {
+      const steps = `      - run: ${build}\n      - run: npm publish --provenance\n`;
+      assert.ok(
+        errorIds(run({ [WF]: publisher({ steps, idToken: true }) })).includes(
+          'publisher/id-token-with-code'
+        ),
+        build
+      );
+      assert.ok(
+        errorIds(run({ [WF]: publisher({ steps }) })).includes('publisher/token-with-code'),
+        build
+      );
+    }
+  });
+
+  const aliasJob = (script: string): Record<string, string> => ({
+    [WF]: publisher({ steps: '      - run: npm run ship\n' }),
+    'package.json': JSON.stringify({ scripts: { ship: script } })
+  });
+
+  test('a script alias is the publish only when its body is nothing but the publish', () => {
+    assert.ok(!errorIds(run(aliasJob('changeset publish'))).includes('publisher/token-with-code'));
+    for (const body of [
+      'pnpm build && changeset publish',
+      'node scripts/build.js && npm publish',
+      'npm publish && node scripts/notify.js'
+    ])
+      assert.ok(errorIds(run(aliasJob(body))).includes('publisher/token-with-code'), body);
+  });
+});
+
+suite('dry-run detection reads the flag value', () => {
+  const live = (text: string): boolean => analyzeShell({ text }).livePublishes;
+
+  test('a value that switches the flag off is a live publish', () => {
+    for (const text of [
+      'npm publish --dry-run false',
+      'npm publish --dry-run=false',
+      'npm publish --dry-run 0',
+      'npm publish --dry-run $DRY',
+      'npm publish --dry-run ${{ inputs.dry }}',
+      'npm publish --dry-run --no-dry-run',
+      'pnpm publish --dry-run=${{ inputs.dry }}'
+    ])
+      assert.equal(live(text), true, text);
+  });
+
+  test('a true dry run is still one, and the last flag wins', () => {
+    for (const text of [
+      'npm publish --dry-run',
+      'npm publish --dry-run=true',
+      'npm publish --dry-run true',
+      'npm publish --no-dry-run --dry-run'
+    ])
+      assert.equal(live(text), false, text);
+  });
+
+  test('an OIDC job that installs and publishes with a switched-off dry run is id-token-with-code', () => {
+    for (const command of ['npm publish --dry-run false', 'npm publish --dry-run --no-dry-run']) {
+      const files = {
+        [WF]: `${PUSH}jobs:\n  release:\n    runs-on: ubuntu-latest\n    environment: npm-publish\n    permissions:\n      id-token: write\n    steps:\n      - run: pnpm install\n      - run: ${command}\n`
+      };
+      assert.ok(errorIds(run(files)).includes('publisher/id-token-with-code'), command);
+    }
+  });
+});
+
+suite('shell syntax that can wrap code is read, not skipped', () => {
+  const other = (text: string): boolean => analyzeShell({ text }).runsOther;
+
+  test('a one-line function definition has its body read', () => {
+    assert.equal(other('function build { ./evil.sh; }\nbuild'), true);
+    assert.equal(other('function build() { ./evil.sh; }\nbuild'), true);
+    assert.equal(other('function build {\n  echo hi\n}\nbuild'), false);
+  });
+
+  test('an unquoted trap handler is a reach unless it is - or a function the text defines', () => {
+    assert.equal(other('trap ./evil.sh EXIT'), true);
+    assert.equal(other('trap cleanup EXIT'), true);
+    assert.equal(other('cleanup() { rm -f x; }\ntrap cleanup EXIT'), false);
+    assert.equal(other('trap - EXIT'), false);
+    assert.equal(other("trap 'rm -f x' EXIT"), false);
+  });
+
+  test('a quoted trap handler is read as commands', () => {
+    assert.equal(other("trap './evil.sh' EXIT"), true);
+  });
+
+  test('>& and &> to a file write it; a descriptor copy does not', () => {
+    const writes = (text: string): string[] => analyzeShell({ text }).fileWrites;
+    assert.deepEqual(writes('echo token >& .npmrc'), ['.npmrc']);
+    assert.deepEqual(writes('echo token >&.npmrc'), ['.npmrc']);
+    assert.deepEqual(writes('echo token &> .npmrc'), ['.npmrc']);
+    assert.deepEqual(writes('echo hi >&2'), []);
+    assert.deepEqual(writes('echo hi 2>&1'), []);
+  });
+});
+
+suite('override forms of the confined install', () => {
+  const other = (text: string): boolean => analyzeShell({ text }).runsOther;
+
+  test('--ignore-pnpmfile false as two words is not confined', () => {
+    assert.equal(other('pnpm install --ignore-scripts --ignore-pnpmfile false'), true);
+  });
+
+  test('--config.ignore-scripts=false is not confined', () => {
+    assert.equal(other('npm ci --ignore-scripts --config.ignore-scripts=false'), true);
+  });
+
+  test('a local action that reads toJSON(inputs) reaches the token input', () => {
+    const files = {
+      [WF]: job({
+        steps: `      - uses: ./.github/actions/setup\n        with:\n          npm-token: ${TOKEN}\n`
+      }),
+      '.github/actions/setup/action.yml': `name: setup\ninputs:\n  npm-token:\n    required: false\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      env:\n        ALL: \${{ toJSON(inputs) }}\n      run: pnpm run build\n`
+    };
+    assert.deepEqual(errorIds(run(files)), ['publisher/npm-token-unconfined']);
+  });
+});
+
+suite('actions in a job that publishes with a long-lived token', () => {
+  const withAction = (uses: string, extra = ''): Record<string, string> => ({
+    [WF]: `${PUSH}jobs:\n  release:\n    runs-on: ubuntu-latest\n    environment: npm-publish\n    permissions:\n      contents: read\n    env:\n      NODE_AUTH_TOKEN: ${TOKEN}\n    steps:\n      - uses: ${uses}\n${extra}      - run: npm publish\n`
+  });
+  const fires = (files: Record<string, string>): boolean =>
+    errorIds(run(files)).includes('publisher/token-with-code');
+
+  test('an action that can run repository or third-party code is code', () => {
+    assert.equal(
+      fires(
+        withAction(
+          'actions/github-script@v7',
+          "        with:\n          script: require('./build.js')\n"
+        )
+      ),
+      true
+    );
+    assert.equal(fires(withAction('docker://ghcr.io/example/builder:1')), true);
+    assert.equal(fires(withAction('example-org/build-everything@v1')), true);
+    assert.equal(fires(withAction('actions/cache@v4')), true);
+  });
+
+  test('the five setup actions are not code, at any ref', () => {
+    for (const uses of [
+      'actions/checkout@v4',
+      'actions/setup-node@v4',
+      'pnpm/action-setup@v4',
+      'actions/upload-artifact@v4',
+      'actions/download-artifact@v4',
+      'Actions/Checkout@main'
+    ])
+      assert.equal(fires(withAction(uses)), false, uses);
+  });
+
+  test('a lookalike owner, repository or subpath is code', () => {
+    for (const uses of [
+      'actions-x/checkout@v4',
+      'actions/checkout-extra@v4',
+      'actions/checkout/sub@v4',
+      'pnpm/action-setup-x@v4'
+    ])
+      assert.equal(fires(withAction(uses)), true, uses);
   });
 });

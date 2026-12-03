@@ -9813,6 +9813,11 @@ const commandWords = (segment) => {
             index += 1;
             continue;
         }
+        // `function name { body; }` on one line: the keyword and name are dropped and the body is read as a command.
+        if (token === 'function' && index + 1 < raw.length) {
+            index += 2;
+            continue;
+        }
         if (shell_commands_ASSIGNMENT.test(token)) {
             if (IGNORE_SCRIPTS_ENV.test(token))
                 ignoreScripts = true;
@@ -9942,10 +9947,11 @@ const DRY_RUN_FLAGS = new Set(['--dry-run', '-d', '--preview']);
  * - `echo`, `printf`, `cat`: print text (a file write is caught from the redirection, not the command);
  * - `test`, `[`, `[[`, `true`, `false`, `:`: conditions that run nothing;
  * - `export`, `unset`, `set`, `local`, `declare`, `readonly`, `shift`, `return`, `exit`: shell state;
- * - `trap`: registers a handler whose quoted text is read as commands of its own;
+ * - `trap`: registers a handler; quoted handler text is read as commands of its own, and an unquoted
+ *   handler is inert only when it is `-` or a function the same text defines;
  * - `mktemp`, `mkdir`, `rm`, `chmod`: create, remove or mark a file;
  * - `read`, `umask`: read a line into variables, set the file-creation mask;
- * - `case`, `esac`, `for`, `in`, `select`, `function`, `fi`, `done`, `then`, `else`, `elif`, `do`,
+ * - `case`, `esac`, `for`, `in`, `select`, `fi`, `done`, `then`, `else`, `elif`, `do`,
  *   `while`, `until`, `}`, `{`, `;;`: shell syntax, whose bodies are read as commands of their own.
  * A function the same text defines is also inert at its call site, because its body is read.
  */
@@ -9980,7 +9986,6 @@ const INERT_COMMANDS = new Set([
     'for',
     'in',
     'select',
-    'function',
     'fi',
     'done',
     'then',
@@ -10009,7 +10014,26 @@ const WRAPPERS_INERT_ALONE = new Set([
     'sudo',
     'doas'
 ]);
-const DRY_RUN_WORD = /^--dry-run(?:=(?:true|1))?$/;
+/**
+ * True when the words leave a dry-run flag switched on at the end: the last of several dry-run flags wins,
+ * `--dry-run false` (or `0`, `no`, or a value the shell builds) and `--dry-run=<not true>` switch it off, and
+ * `--no-dry-run` does too. Mirrors how `--ignore-scripts` is read.
+ */
+const isDryRun = ({ words, flags = new Set(['--dry-run']) }) => {
+    let dry = false;
+    for (let index = 0; index < words.length; index += 1) {
+        const token = words[index] ?? '';
+        if (token === '--no-dry-run')
+            dry = false;
+        else if (flags.has(token)) {
+            const next = words[index + 1] ?? '';
+            dry = !(IGNORE_SCRIPTS_OFF_VALUE.test(next) || isShellBuilt(next));
+        }
+        else if (token.startsWith('--dry-run='))
+            dry = /^--dry-run=["']?(?:true|1)["']?$/.test(token);
+    }
+    return dry;
+};
 const classify = ({ words, dirs, depth = 0 }) => {
     if (depth > MAX_DEPTH)
         return tooDeepFacts();
@@ -10031,7 +10055,7 @@ const classify = ({ words, dirs, depth = 0 }) => {
     }
     if (PUBLISH_BINARIES.has(name)) {
         // A dry run or preview publishes nothing; any other form does.
-        const dry = rest.some((token) => DRY_RUN_FLAGS.has(token));
+        const dry = isDryRun({ words: rest, flags: DRY_RUN_FLAGS });
         return { ...noFacts(), publishes: !dry, livePublishes: !dry, runsOther: true };
     }
     if (DASH_DASH_WRAPPERS.has(name))
@@ -10062,7 +10086,7 @@ const classify = ({ words, dirs, depth = 0 }) => {
         return {
             ...noFacts(),
             publishes,
-            livePublishes: publishes && !rest.some((token) => DRY_RUN_WORD.test(token)),
+            livePublishes: publishes && !isDryRun({ words: rest }),
             runsOther: true
         };
     }
@@ -10136,7 +10160,7 @@ const classifyManager = (params) => {
     const facts = classifyManagerWords(params);
     return {
         ...facts,
-        livePublishes: facts.publishes && !params.rest.some((token) => DRY_RUN_WORD.test(token))
+        livePublishes: facts.publishes && !isDryRun({ words: params.rest })
     };
 };
 const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
@@ -10557,9 +10581,23 @@ const redirectTargets = (segment) => {
             let end = at + 1;
             if (segment[end] === '>' || segment[end] === '|')
                 end += 1;
-            if (segment[end] === '&' || segment[end] === '(') {
+            if (segment[end] === '(') {
                 at = end;
                 continue;
+            }
+            if (segment[end] === '&') {
+                // `>&2` and `>&-` copy or close a descriptor; `>& file` and `>&file` write stdout and stderr to a file.
+                let probe = end + 1;
+                while (segment[probe] === ' ' || segment[probe] === '\t')
+                    probe += 1;
+                let word = '';
+                while (probe < segment.length && !/\s/.test(segment[probe] ?? ''))
+                    word += segment[probe++];
+                if (/^(?:\d+-?|-)$/.test(word)) {
+                    at = end;
+                    continue;
+                }
+                end += 1;
             }
             while (segment[end] === ' ' || segment[end] === '\t')
                 end += 1;
@@ -10587,6 +10625,12 @@ const definedFunctions = (text) => {
                 names.add(name);
         }
     return names;
+};
+/** `trap <handler> <signal>`: a quoted handler is read as commands elsewhere; an unquoted one must be `-` or a function the text defines. */
+const trapHandlerIsInert = ({ segment, functions }) => {
+    const raw = splitWords(segment.trim());
+    const handler = raw[raw.indexOf('trap') + 1] ?? '';
+    return (handler.startsWith('"') || handler.startsWith("'") || handler === '-' || functions.has(handler));
 };
 const CASE_OPEN = /(?:^|[;&|\s])case\s.*\sin(?:\s|$)/;
 const CASE_CLOSE = /(?:^|[;\s])esac\b/;
@@ -10639,6 +10683,8 @@ const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, pros
         if (functions.has(head))
             continue;
         const found = classify({ words, dirs });
+        if (head === 'trap' && !trapHandlerIsInert({ segment, functions }))
+            found.runsOther = true;
         found.runsOtherCode =
             found.runsOther &&
                 !found.publishes &&
@@ -11720,6 +11766,19 @@ const readLocalAction = ({ root, path, calleeContext }) => {
     }
     return { ok: false, reason: 'no `action.yml` was found there' };
 };
+/** Actions that run no repository code and are not given the token to run anything, matched exactly (owner/repo, any ref). */
+const INERT_ACTIONS = new Set([
+    'actions/checkout',
+    'actions/setup-node',
+    'pnpm/action-setup',
+    'actions/upload-artifact',
+    'actions/download-artifact'
+]);
+/** A `uses:` value that is code beside a publishing token: anything but an exact match on the list above. */
+const usesIsCode = (raw) => {
+    const match = /^([^/@\s]+\/[^/@\s]+)(?:@\S*)?$/.exec(raw.trim());
+    return match === null || !INERT_ACTIONS.has((match[1] ?? '').toLowerCase());
+};
 const isChangesetsAction = (uses) => uses !== undefined && /^changesets\/action@/i.test(uses);
 const changesetsPublishesPackages = (withInputs) => {
     const command = withInputs['publish'] ?? withInputs['publish-script'] ?? '';
@@ -11843,7 +11902,16 @@ const scanJob = ({ job, env }) => {
             text,
             baseDirs,
             ...(actionPathVars === undefined ? {} : { actionPathVars }),
-            publishingScript: (ref) => env.reader.lookup(ref).bodies.some((body) => shell_commands_analyzeShell({ text: body }).publishes)
+            // A script is "the publish" only when every body of that name is nothing but a publish (plus inert
+            // commands); a nested script name or any other command in the body is other code and fails closed.
+            publishingScript: (ref) => {
+                const { bodies } = env.reader.lookup(ref);
+                return (bodies.length > 0 &&
+                    bodies.every((body) => {
+                        const inner = shell_commands_analyzeShell({ text: body });
+                        return inner.publishes && !inner.runsOtherCode;
+                    }));
+            }
         });
         if (facts.livePublishes)
             livePublish = true;
@@ -11910,6 +11978,8 @@ const scanJob = ({ job, env }) => {
                 line: step.line,
                 what: `step at line ${step.line} hands it to the action \`${step.uses.raw}\`, whose code the check does not read`
             });
+        if (step.uses !== undefined && !step.uses.local && usesIsCode(step.uses.raw))
+            runsOtherCode = true;
         if (step.envSecretRefs.some(isNpmTokenRef))
             npmToken = true;
         if (Object.entries(step.with).some(([key, expression]) => isNpmTokenRef({ key, expression })))
@@ -11972,6 +12042,8 @@ const scanJob = ({ job, env }) => {
                 if (isChangesetsAction(inner.uses) && changesetsPublishesPackages(inner.with)) {
                     livePublish = true;
                 }
+                if (inner.uses !== undefined && !inner.local && usesIsCode(inner.uses))
+                    runsOtherCode = true;
                 if (inner.uses !== undefined)
                     for (const value of Object.values(inner.with))
                         readInput(value, []);
@@ -12181,7 +12253,7 @@ const splitFindings = (params) => {
         // A long-lived npm token is judged by the same allowlist as confinement: any command the allowlist
         // does not clear counts as repository code, besides the publish command itself.
         if (info.runsRepositoryCode ||
-            (!holdsIdToken(job) && info.holdsNpmToken && info.runsLivePublish && info.runsOtherCode)) {
+            (info.holdsNpmToken && info.runsLivePublish && info.runsOtherCode)) {
             // The token and the OIDC credential each have their own never-waivable id, so a marker for
             // another condition (the permissions rules, say) can never silence either.
             const idToken = holdsIdToken(job);

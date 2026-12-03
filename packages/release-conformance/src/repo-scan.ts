@@ -773,6 +773,21 @@ export const readLocalAction = ({
   return { ok: false, reason: 'no `action.yml` was found there' };
 };
 
+/** Actions that run no repository code and are not given the token to run anything, matched exactly (owner/repo, any ref). */
+const INERT_ACTIONS = new Set([
+  'actions/checkout',
+  'actions/setup-node',
+  'pnpm/action-setup',
+  'actions/upload-artifact',
+  'actions/download-artifact'
+]);
+
+/** A `uses:` value that is code beside a publishing token: anything but an exact match on the list above. */
+const usesIsCode = (raw: string): boolean => {
+  const match = /^([^/@\s]+\/[^/@\s]+)(?:@\S*)?$/.exec(raw.trim());
+  return match === null || !INERT_ACTIONS.has((match[1] ?? '').toLowerCase());
+};
+
 const isChangesetsAction = (uses: string | undefined): boolean =>
   uses !== undefined && /^changesets\/action@/i.test(uses);
 
@@ -947,8 +962,18 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       text,
       baseDirs,
       ...(actionPathVars === undefined ? {} : { actionPathVars }),
-      publishingScript: (ref) =>
-        env.reader.lookup(ref).bodies.some((body) => analyzeShell({ text: body }).publishes)
+      // A script is "the publish" only when every body of that name is nothing but a publish (plus inert
+      // commands); a nested script name or any other command in the body is other code and fails closed.
+      publishingScript: (ref) => {
+        const { bodies } = env.reader.lookup(ref);
+        return (
+          bodies.length > 0 &&
+          bodies.every((body) => {
+            const inner = analyzeShell({ text: body });
+            return inner.publishes && !inner.runsOtherCode;
+          })
+        );
+      }
     });
     if (facts.livePublishes) livePublish = true;
     noteText({ text, baseDirs, lookup: true, dry: facts.publishes && !facts.livePublishes });
@@ -1012,6 +1037,8 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
         line: step.line,
         what: `step at line ${step.line} hands it to the action \`${step.uses.raw}\`, whose code the check does not read`
       });
+    if (step.uses !== undefined && !step.uses.local && usesIsCode(step.uses.raw))
+      runsOtherCode = true;
     if (step.envSecretRefs.some(isNpmTokenRef)) npmToken = true;
     if (Object.entries(step.with).some(([key, expression]) => isNpmTokenRef({ key, expression })))
       npmToken = true;
@@ -1076,6 +1103,8 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
         if (isChangesetsAction(inner.uses) && changesetsPublishesPackages(inner.with)) {
           livePublish = true;
         }
+        if (inner.uses !== undefined && !inner.local && usesIsCode(inner.uses))
+          runsOtherCode = true;
         if (inner.uses !== undefined)
           for (const value of Object.values(inner.with)) readInput(value, []);
       }
