@@ -3,13 +3,14 @@ name: PR labeler
 on:
   workflow_call:
 
-permissions:
-  contents: read
-  pull-requests: write
+permissions: {}
 
 jobs:
   label:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - name: Label .github-only PRs as do-not-notify
         env:

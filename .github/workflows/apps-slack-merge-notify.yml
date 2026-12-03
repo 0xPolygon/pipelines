@@ -17,13 +17,14 @@ on:
       SLACK_WEBHOOK_URL:
         required: true
 
-permissions:
-  contents: read
-  pull-requests: read
+permissions: {}
 
 jobs:
   notify:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Fetch PR data
         env:
