@@ -21,7 +21,9 @@ export const PUBLISHER_WAIVABLE_RULES = [
   // Waivable for now; move it to the never-waivable list if a publishing dispatch is ever disallowed outright.
   'publisher/publishing-dispatch',
   'publisher/unreadable-local-action',
-  'publisher/possible-publish'
+  'publisher/possible-publish',
+  // Waivable: whether the token can publish is not visible from the repository, so a code owner confirms its scope.
+  'publisher/npm-token-unconfined'
 ] as const;
 
 /**
@@ -39,6 +41,7 @@ export const UNCLASSIFIED_ID_TOKEN_RULE = 'publisher/unclassified-id-token';
 export const POSSIBLE_PUBLISH_RULE = 'publisher/possible-publish';
 export const UNREADABLE_LOCAL_ACTION_RULE = 'publisher/unreadable-local-action';
 export const UNCLASSIFIED_NPM_TOKEN_RULE = 'publisher/unclassified-npm-token';
+export const NPM_TOKEN_UNCONFINED_RULE = 'publisher/npm-token-unconfined';
 
 const finding = ({
   ruleId,
@@ -102,7 +105,7 @@ const splitFindings = (params: RuleParams): Finding[] => {
           ruleId: idToken ? 'publisher/id-token-with-code' : 'publisher/token-with-code',
           model,
           line: job.line,
-          message: `Job \`${job.id}\` holds the publishing credential and must not run a dependency install, build, test or lint command; run those in an earlier job and pass the result as an artifact.${info.commandTooDeep ? ' A command in it nests wrappers more deeply than the check reads, so it is treated as one that runs code.' : ''}`
+          message: `Job \`${job.id}\` publishes with ${idToken ? 'the `id-token: write` credential' : 'a long-lived npm token'} and must not also run a dependency install, build, test or lint command; run those in an earlier job and pass the result as an artifact.${info.commandTooDeep ? ' A command in it nests wrappers more deeply than the check reads, so it is treated as one that runs code.' : ''}`
         })
       );
     }
@@ -365,7 +368,22 @@ const unclassifiedNotices = ({
           })
         );
       }
-      if (info?.holdsNpmToken) {
+      if (info?.holdsNpmToken && info.npmTokenReach.length > 0) {
+        const shown = info.npmTokenReach
+          .slice(0, 3)
+          .map(({ what }) => what)
+          .join('; ');
+        const more =
+          info.npmTokenReach.length > 3 ? `; and ${info.npmTokenReach.length - 3} more` : '';
+        out.push(
+          finding({
+            ruleId: NPM_TOKEN_UNCONFINED_RULE,
+            model: params.model,
+            line: job.line,
+            message: `Job \`${job.id}\` holds an npm token that code in the job can reach: ${shown}${more}. The check cannot see whether the token can publish. Pass it only to an install run with \`--ignore-scripts\` (and \`--ignore-pnpmfile\` for pnpm), or add a code-owner-reviewed \`release-conformance-exception\` marker for \`${NPM_TOKEN_UNCONFINED_RULE}\` whose reason names who confirmed the token's scope and where.${unresolvedNote(info)}`
+          })
+        );
+      } else if (info?.holdsNpmToken) {
         out.push(
           finding({
             ruleId: UNCLASSIFIED_NPM_TOKEN_RULE,

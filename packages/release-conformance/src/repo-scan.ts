@@ -678,6 +678,8 @@ export interface CompositeStep {
   uses?: string;
   local: boolean;
   with: Record<string, string>;
+  /** The step's `env` entries as written. */
+  env: Record<string, string>;
   /** Environment variables the step sets from `github.action_path`. */
   actionPathVars: string[];
 }
@@ -734,7 +736,7 @@ export const readLocalAction = ({
       )
         return { ok: false, reason: 'it is not a composite action, so its code is not read' };
       const steps = runs.steps.map((step: unknown): CompositeStep => {
-        const out: CompositeStep = { local: false, with: {}, actionPathVars: [] };
+        const out: CompositeStep = { local: false, with: {}, env: {}, actionPathVars: [] };
         if (typeof step !== 'object' || step === null) return out;
         if ('run' in step && typeof step.run === 'string') out.run = step.run;
         if ('uses' in step && typeof step.uses === 'string') {
@@ -743,6 +745,7 @@ export const readLocalAction = ({
         }
         if ('env' in step && typeof step.env === 'object' && step.env !== null) {
           for (const [key, value] of Object.entries(step.env)) {
+            out.env[key] = String(value);
             if (/github\.action_path|GITHUB_ACTION_PATH/.test(String(value)))
               out.actionPathVars.push(key);
           }
@@ -775,6 +778,47 @@ const changesetsPublishesPackages = (withInputs: Record<string, string>): boolea
   return command.trim() !== '' && !isTagOnly(command);
 };
 
+/** A write to the file every later step's npm client reads: `$GITHUB_ENV`, or a user or project `.npmrc`. */
+const GITHUB_ENV_WRITE = /\bGITHUB_ENV\b/;
+const SHARED_NPMRC_WRITE =
+  /(?:>>?|\btee\s+(?:-a\s+)?)\s*["']?(?:~|\$\{?HOME\}?|\$\{?GITHUB_WORKSPACE\}?|\$\{\{\s*github\.workspace\s*\}\}|\.)?\/?\.npmrc\b/;
+const NPM_CONFIG_SET = /\b(?:npm|pnpm)\s+config\s+set\b/;
+
+/**
+ * How a step that holds the npm token lets code reach it, or undefined when it does not: it writes the
+ * token where later steps read it, or runs something other than an install that runs no lifecycle
+ * script (a temporary `.npmrc` removed in the same step is not a shared write).
+ */
+const stepTokenReach = ({
+  text,
+  baseDirs
+}: {
+  text: string;
+  baseDirs: string[];
+}): string | undefined => {
+  const clean = normalizeShell(text);
+  if (GITHUB_ENV_WRITE.test(clean))
+    return 'writes it to `$GITHUB_ENV`, which every later step reads';
+  if (
+    SHARED_NPMRC_WRITE.test(clean) ||
+    (NPM_CONFIG_SET.test(clean) && !/--userconfig\b/.test(clean))
+  )
+    return 'writes it to a user or project `.npmrc` that later steps read';
+  if (analyzeShell({ text, baseDirs }).runsOther)
+    return 'hands it to a command that is not an install run with `--ignore-scripts` (and `--ignore-pnpmfile` for pnpm)';
+  return undefined;
+};
+
+const referencesInput = ({ step, name }: { step: CompositeStep; name: string }): boolean => {
+  const escaped = name.replace(/[^A-Za-z0-9_-]/g, '');
+  const pattern = new RegExp(
+    `\\binputs\\s*(?:\\.\\s*${escaped}\\b|\\[\\s*['"]${escaped}['"]\\s*\\])`
+  );
+  return [step.run ?? '', ...Object.values(step.env), ...Object.values(step.with)].some((text) =>
+    pattern.test(text)
+  );
+};
+
 interface ScanEnvironment {
   root: string;
   reader: ScriptReader;
@@ -793,6 +837,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
   let idToken = false;
   let npmToken = false;
   const unreadable: JobScan['unreadableActions'] = [];
+  const reach: JobScan['npmTokenReach'] = [];
   const unresolved = new Set<string>();
   const eff = job.effectivePermissions;
   if (eff.all === 'write-all' || eff.scopes['id-token'] === 'write') idToken = true;
@@ -801,6 +846,11 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     Object.entries(job.withValues).some(([key, expression]) => isNpmTokenRef({ key, expression }))
   )
     npmToken = true;
+  if (job.envSecretRefs.some(isNpmTokenRef))
+    reach.push({
+      line: job.line,
+      what: 'it is set in the job or workflow `env`, so every step reads it'
+    });
 
   /**
    * The text-level test over any string a job hands to something that may run it. A word between
@@ -879,6 +929,15 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       readShell({ text: step.run, baseDirs });
       // A token written straight into a command (for example an `.npmrc` line) is still a credential.
       if (mentionsNpmSecret(step.run)) npmToken = true;
+      if (
+        step.envSecretRefs.some(isNpmTokenRef) ||
+        Object.entries(step.with).some(([key, expression]) => isNpmTokenRef({ key, expression })) ||
+        mentionsNpmSecret(step.run)
+      ) {
+        const what = stepTokenReach({ text: step.run, baseDirs });
+        if (what !== undefined)
+          reach.push({ line: step.line, what: `step at line ${step.line} ${what}` });
+      }
     }
     if (step.envSecretRefs.some(isNpmTokenRef)) npmToken = true;
     if (Object.entries(step.with).some(([key, expression]) => isNpmTokenRef({ key, expression })))
@@ -910,7 +969,23 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       const external =
         env.calleeContext &&
         posix.normalize(step.uses.path.replace(/^\.\//, '')).startsWith(CALLEE_CHECKOUT_PREFIX);
+      const outerEnvToken = step.envSecretRefs.some(isNpmTokenRef);
+      const tokenInputs = Object.entries(step.with)
+        .filter(([key, expression]) => isNpmTokenRef({ key, expression }))
+        .map(([key]) => key);
       for (const inner of read.steps) {
+        // The token reaches an action step through the calling step's `env`, or by naming the input that carries it.
+        if (
+          inner.run !== undefined &&
+          (outerEnvToken || tokenInputs.some((name) => referencesInput({ step: inner, name })))
+        ) {
+          const what = stepTokenReach({ text: inner.run, baseDirs: [] });
+          if (what !== undefined)
+            reach.push({
+              line: step.line,
+              what: `a step of the local action \`${step.uses.raw}\` (used at line ${step.line}) ${what}`
+            });
+        }
         if (inner.run !== undefined)
           readShell({
             text: inner.run,
@@ -938,6 +1013,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     possiblePublish: (printedPublish || wordPublish) && !confirmed && idToken,
     commandTooDeep: tooDeep,
     runsRepositoryCode: runsCode,
+    npmTokenReach: npmToken ? reach : [],
     unreadableActions: unreadable,
     unresolvedScripts: [...unresolved]
   };

@@ -120,6 +120,12 @@ export interface JobScan {
   commandTooDeep: boolean;
   /** The job installs dependencies or runs a build, test or lint step or a repository tool. */
   runsRepositoryCode: boolean;
+  /**
+   * Ways code in the job can reach its npm token, each with the line it was found on: the token in job
+   * or workflow `env`, written to `$GITHUB_ENV` or a shared `.npmrc`, or handed to a step that runs
+   * anything but an install without lifecycle scripts. Empty when the token is confined (or absent).
+   */
+  npmTokenReach: Array<{ line: number; what: string }>;
   /** Local actions the job uses that the checker could not read, with the reason. */
   unreadableActions: Array<{ path: string; reason: string }>;
   /** Package scripts the job runs by name that no package.json the checker reads defines. */

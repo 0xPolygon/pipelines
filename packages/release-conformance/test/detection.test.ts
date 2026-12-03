@@ -231,6 +231,10 @@ suite('publish detection: explicit commands and one-level script lookup', () => 
   const tokenJob = (steps: string) =>
     `${PUSH}jobs:\n  release:\n    runs-on: ubuntu-latest\n    environment: npm-publish\n    permissions:\n      contents: read\n    env:\n      NPM_TOKEN: \${{ secrets.NPM_TOKEN }}\n    steps:\n${steps}`;
 
+  /** A token job whose token reaches only an install without lifecycle scripts, so it stays a notice. */
+  const confinedTokenJob = (steps: string) =>
+    `${PUSH}jobs:\n  release:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n    steps:\n      - run: pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile\n        env:\n          NPM_TOKEN: \${{ secrets.NPM_TOKEN }}\n${steps}`;
+
   test('lerna publish and bun publish are publish commands', () => {
     for (const command of ['npx lerna publish from-package --yes', 'bun publish']) {
       const text = tokenJob(`      - run: ${command}\n`);
@@ -285,7 +289,7 @@ suite('publish detection: explicit commands and one-level script lookup', () => 
   });
 
   test('an unresolvable script in a token job is a notice, never a silent pass', () => {
-    const text = tokenJob('      - run: pnpm install\n      - run: pnpm run release\n');
+    const text = confinedTokenJob('      - run: pnpm run release\n');
     const result = run({ files: { [WF]: text } });
     assert.deepEqual(errors(result), []);
     const found = notices(result).filter((f) => f.ruleId === 'publisher/unclassified-npm-token');
@@ -329,7 +333,7 @@ suite('publish detection: explicit commands and one-level script lookup', () => 
   });
 
   test('a package.json that is not valid JSON counts as absent', () => {
-    const text = tokenJob('      - run: pnpm run release\n');
+    const text = confinedTokenJob('      - run: pnpm run release\n');
     const result = run({ files: { [WF]: text, 'package.json': '{not json' } });
     assert.deepEqual(errors(result), []);
     assert.ok(notices(result).some((f) => f.ruleId === 'publisher/unclassified-npm-token'));

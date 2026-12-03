@@ -161,7 +161,23 @@ const CASES: Record<string, Case> = {
   },
   'publisher/token-with-code': {
     passing: [{ path: 'bespoke-publisher/pass-split.yml' }],
-    failing: [{ path: 'bespoke-publisher/fail-token-install.yml' }]
+    failing: [
+      { path: 'bespoke-publisher/fail-token-install.yml' },
+      { path: 'bespoke-publisher/fail-semantic-release-token.yml' }
+    ]
+  },
+  'publisher/npm-token-unconfined': {
+    passing: [{ path: 'model/on-map.yml' }],
+    failing: [
+      { path: 'bespoke-publisher/fail-unconfined-job-env.yml' },
+      { path: 'bespoke-publisher/fail-unconfined-workflow-env.yml' },
+      { path: 'bespoke-publisher/fail-unconfined-step-env-build.yml' },
+      { path: 'bespoke-publisher/fail-unconfined-github-env.yml' },
+      { path: 'bespoke-publisher/fail-unconfined-npmrc-write.yml' },
+      { path: 'bespoke-publisher/fail-unconfined-install-with-scripts.yml' },
+      { path: 'bespoke-publisher/fail-unconfined-no-ignore-pnpmfile.yml' },
+      { path: 'bespoke-publisher/fail-unconfined-unknown-command.yml' }
+    ]
   },
   'publisher/unreadable-local-action': {
     passing: [{ path: 'bespoke-publisher/pass-release.yml' }],
@@ -169,7 +185,11 @@ const CASES: Record<string, Case> = {
   },
   'publisher/unclassified-npm-token': {
     passing: [{ path: 'model/on-map.yml' }],
-    failing: [{ path: 'bespoke-publisher/fail-unclassified-npm-token.yml' }]
+    failing: [
+      { path: 'bespoke-publisher/fail-unclassified-npm-token.yml' },
+      { path: 'bespoke-publisher/fail-unclassified-npm-token-npm-ci.yml' },
+      { path: 'bespoke-publisher/fail-unclassified-npm-token-env-form.yml' }
+    ]
   },
   'publisher/unclassified-id-token': {
     passing: [

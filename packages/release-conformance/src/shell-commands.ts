@@ -87,6 +87,13 @@ export interface ShellFacts {
   publishes: boolean;
   /** Installs dependencies or runs a build, test or lint step, or runs a tool from the repository. */
   runsCode: boolean;
+  /**
+   * Runs anything that could execute repository or third-party code, other than a known-harmless
+   * command (`echo`, `rm`, `mktemp`...) or an install that runs no lifecycle script and reads no
+   * `.pnpmfile.cjs` (`--ignore-scripts`, plus `--ignore-pnpmfile` for pnpm). Wider than `runsCode`: an
+   * unknown command or a package script of any name counts. It decides whether a token on a step is confined.
+   */
+  runsOther: boolean;
   scripts: ScriptRef[];
   /**
    * Runners that fetch a package from the registry at run time and run it (`npx`, `pnpm dlx`, `npm exec`),
@@ -130,6 +137,7 @@ export const stripVersion = (word: string): string => {
 const noFacts = (): ShellFacts => ({
   publishes: false,
   runsCode: false,
+  runsOther: false,
   scripts: [],
   registryRunners: [],
   runnerSites: []
@@ -138,6 +146,7 @@ const noFacts = (): ShellFacts => ({
 const merge = (into: ShellFacts, from: ShellFacts): void => {
   if (from.publishes) into.publishes = true;
   if (from.runsCode) into.runsCode = true;
+  if (from.runsOther) into.runsOther = true;
   if (from.tooDeep) into.tooDeep = true;
   into.scripts.push(...from.scripts);
   into.registryRunners.push(...from.registryRunners);
@@ -520,6 +529,13 @@ const IGNORE_SCRIPTS_OFF_VALUE = /^["']?(?:false|0|no)["']?$/i;
 /** A value built by the shell (`$X`, a substitution) is not known to be `true`. */
 const isShellBuilt = (word: string): boolean => /[$`(]/.test(word);
 const IGNORE_SCRIPTS_FLAG = /^--ignore-scripts(?:=(?:true|1))?$/;
+/**
+ * pnpm reads `.pnpmfile.cjs` at install time and runs it, even with `--ignore-scripts`; only
+ * `--ignore-pnpmfile` stops that, so an install is confined for pnpm only when it carries both.
+ */
+const IGNORE_PNPMFILE_FLAG = /^--ignore-pnpmfile(?:=(?:true|1))?$/;
+const IGNORE_PNPMFILE_OVERRIDE_FLAG =
+  /^(?:--no-ignore-pnpmfile|--ignore-pnpmfile=(?!(?:true|1)$).*)$/;
 /** Any later word that can switch the setting back on, so an install that also says so is read. */
 const IGNORE_SCRIPTS_OVERRIDE_ENV = /^npm_config_ignore_scripts=/i;
 const IGNORE_SCRIPTS_OVERRIDE_FLAG = /^(?:--no-ignore-scripts|--ignore-scripts=(?!(?:true|1)$).*)$/;
@@ -574,6 +590,7 @@ const basename = (word: string): string => word.replace(/^.*\//, '');
 const tooDeepFacts = (): ShellFacts => ({
   publishes: true,
   runsCode: true,
+  runsOther: true,
   scripts: [],
   registryRunners: [],
   runnerSites: [],
@@ -667,6 +684,49 @@ const findExecCommand = (rest: string[]): string[] => {
   return at < 0 ? [] : rest.slice(at + 1);
 };
 
+/**
+ * Release tools that publish a package when run with no subcommand: `semantic-release`, `release-it`
+ * and `np`. Matched as the command word only (after any path and `@version` are dropped), never as an
+ * argument or a substring, so `npm`, `np-helper` and `echo np` are not publishes.
+ */
+const PUBLISH_BINARIES = new Set(['semantic-release', 'release-it', 'np']);
+/** Flags that make one of those tools plan or preview without publishing. */
+const DRY_RUN_FLAGS = new Set(['--dry-run', '-d', '--preview']);
+
+/**
+ * Words that start a program the check cannot see into, beyond a path. Any other word that is not a
+ * path (`rm`, `printf`, a shell function the same text defines, `case` patterns) is read as plain shell
+ * for the token-confinement test: guessing at every unknown word would flag ordinary shell plumbing.
+ */
+const OPAQUE_PROGRAMS = new Set([
+  'bash',
+  'sh',
+  'zsh',
+  'dash',
+  'python',
+  'python3',
+  'ruby',
+  'perl',
+  'deno',
+  'tsx',
+  'ts-node',
+  'go',
+  'cargo',
+  'mvn',
+  'gradle',
+  'java',
+  'php',
+  'dotnet',
+  'eval',
+  'source',
+  '.',
+  'exec',
+  'curl',
+  'wget'
+]);
+const isOpaqueProgram = ({ first, name }: { first: string; name: string }): boolean =>
+  first.includes('/') || OPAQUE_PROGRAMS.has(name);
+
 const classify = ({
   words,
   dirs,
@@ -684,7 +744,12 @@ const classify = ({
   if (PACKAGE_MANAGERS.has(name)) return classifyManager({ manager: name, rest, dirs, depth });
   if (BINARY_RUNNERS.has(name)) return classifyExec({ rest, dirs, depth, runner: name });
   if (name === 'changeset' || name === 'changesets' || CHANGESETS_CLI.test(first)) {
-    return { ...noFacts(), publishes: isPublishWord(firstWord(rest) ?? '') };
+    return { ...noFacts(), publishes: isPublishWord(firstWord(rest) ?? ''), runsOther: true };
+  }
+  if (PUBLISH_BINARIES.has(name)) {
+    // A dry run or preview publishes nothing; any other form does.
+    const dry = rest.some((token) => DRY_RUN_FLAGS.has(token));
+    return { ...noFacts(), publishes: !dry, runsOther: true };
   }
   if (DASH_DASH_WRAPPERS.has(name)) return inner(afterDashDash(rest));
   if (name === 'docker' || name === 'podman') return inner(dockerCommand(rest));
@@ -692,18 +757,27 @@ const classify = ({
   if (WRAPPER_VALUE_FLAGS.has(name) || name === 'corepack') {
     return inner(wrappedCommand({ name, rest }));
   }
-  if (SHELL_NAMES.has(name)) return inner(shellCommandString(rest));
+  if (SHELL_NAMES.has(name)) {
+    const command = shellCommandString(rest);
+    // `bash script.sh` runs a file the check cannot read; `bash -c "<text>"` is read as that text.
+    return command.length === 0 ? { ...noFacts(), runsOther: true } : inner(command);
+  }
   if (name === 'find') return inner(findExecCommand(rest));
   if (name === 'nx') {
     // Nx's documented publish form is `nx release publish`; its flags are skipped to reach the words.
     const [verb, action] = rest.filter((token) => !token.startsWith('-'));
-    return { ...noFacts(), publishes: verb === 'release' && action === 'publish' };
+    return {
+      ...noFacts(),
+      publishes: verb === 'release' && action === 'publish',
+      runsOther: true
+    };
   }
   if (name === 'node') {
-    return { ...noFacts(), runsCode: !runsOwnActionScript(rest) && !onlyReportsVersion(rest) };
+    const runs = !runsOwnActionScript(rest) && !onlyReportsVersion(rest);
+    return { ...noFacts(), runsCode: runs, runsOther: runs };
   }
-  if (name === 'make') return { ...noFacts(), runsCode: true };
-  return noFacts();
+  if (name === 'make') return { ...noFacts(), runsCode: true, runsOther: true };
+  return { ...noFacts(), runsOther: isOpaqueProgram({ first, name }) };
 };
 
 /**
@@ -733,6 +807,8 @@ const TEST_SUBCOMMANDS = new Set(['test', 't', 'install-test', 'it']);
  * `rebuild` runs the install lifecycle scripts of every workspace package, like an install, and does not
  * honour the `--ignore-scripts` of an earlier install: `npm install --ignore-scripts && npm rebuild` runs them.
  */
+/** The installs that add dependencies and nothing else; `install-test` also runs the tests. */
+const CONFINED_INSTALLS = new Set(['install', 'i', 'ci', 'add']);
 const REBUILD_SUBCOMMANDS = new Set(['rebuild', 'rb']);
 
 const firstWord = (tokens: string[]): string | undefined => tokens.find((t) => !t.startsWith('-'));
@@ -762,11 +838,13 @@ const classifyExec = ({
     index += token === '--package' || token === '-p' ? 2 : 1;
   }
   const inner = rest.slice(index);
-  if (inner.length === 0) return { ...noFacts(), runsCode: true, registryRunners: own };
+  if (inner.length === 0)
+    return { ...noFacts(), runsCode: true, runsOther: true, registryRunners: own };
   const facts = classify({ words: inner, dirs, depth: depth + 1 });
   return {
     publishes: facts.publishes,
     runsCode: !facts.publishes || facts.tooDeep === true,
+    runsOther: true,
     scripts: facts.scripts,
     registryRunners: [...own, ...facts.registryRunners],
     runnerSites: [],
@@ -785,12 +863,15 @@ const classifyManager = ({
   dirs: string[];
   depth: number;
 }): ShellFacts => {
-  const facts = noFacts();
+  // Every package-manager command may run code; only the confined install and a global install clear it below.
+  const facts: ShellFacts = { ...noFacts(), runsOther: true };
   const flagDirs: string[] = [];
   let wide = false;
   const words: string[] = [];
   let global = false;
   let ignoreScripts = false;
+  let ignorePnpmfile = false;
+  let pnpmfileOverridden = false;
   let overridden = false;
   let subIndex = -1;
   for (let index = 0; index < rest.length; index += 1) {
@@ -801,6 +882,8 @@ const classifyManager = ({
         wide = true;
       if (IGNORE_SCRIPTS_FLAG.test(token)) ignoreScripts = true;
       if (IGNORE_SCRIPTS_OVERRIDE_FLAG.test(token)) overridden = true;
+      if (IGNORE_PNPMFILE_FLAG.test(token)) ignorePnpmfile = true;
+      if (IGNORE_PNPMFILE_OVERRIDE_FLAG.test(token)) pnpmfileOverridden = true;
       // `--ignore-scripts false` as two words turns the flag off in npm and pnpm; a value that is not a
       // plain word (`$X`, a substitution) is not known to be `true`, so it is read too.
       if (token === '--ignore-scripts') {
@@ -817,6 +900,8 @@ const classifyManager = ({
       if (DIR_FLAGS.has(flag) && value !== undefined) flagDirs.push(value);
       continue;
     }
+    // A function's forwarded arguments (`pnpm "$@" install`) are the caller's flags, not a subcommand.
+    if (/^["']?\$[@*]["']?$/.test(token)) continue;
     if (words.length === 0) subIndex = index;
     words.push(token);
   }
@@ -829,12 +914,19 @@ const classifyManager = ({
   if (sub === undefined) {
     // A bare `yarn` installs dependencies, and with them runs the lifecycle scripts of every workspace package.
     facts.runsCode = manager === 'yarn';
+    // A bare `yarn` is an install: confined when it runs no lifecycle script.
+    facts.runsOther = manager === 'yarn' ? !ignoreScripts : true;
     if (manager === 'yarn' && !ignoreScripts)
       for (const name of ['install', 'prepare'])
         facts.scripts.push({ name, optional: true, dirs: where, wide: true });
     return facts;
   }
   if (sub === 'foreach' || sub === 'workspaces') wide = true;
+  // `npm config` only reads or writes settings; a token it writes to a shared file is read from the text.
+  if (sub === 'config' && (manager === 'npm' || manager === 'pnpm')) {
+    facts.runsOther = false;
+    return facts;
+  }
   if (isPublish(sub)) {
     facts.publishes = true;
     return facts;
@@ -878,8 +970,18 @@ const classifyManager = ({
   if (sub === 'global') return facts;
   if (CODE_SUBCOMMANDS.has(sub) || CODE_SCRIPTS.test(sub)) {
     // A global install puts a tool on the machine; it does not install the repository's dependencies.
-    if (INSTALL_SUBCOMMANDS.has(sub) && global) return facts;
+    if (INSTALL_SUBCOMMANDS.has(sub) && global) {
+      facts.runsOther = false;
+      return facts;
+    }
     facts.runsCode = true;
+    // An install that reads neither lifecycle scripts nor (for pnpm) the pnpmfile cannot reach the token.
+    if (
+      CONFINED_INSTALLS.has(sub) &&
+      ignoreScripts &&
+      (manager !== 'pnpm' || (ignorePnpmfile && !pnpmfileOverridden))
+    )
+      facts.runsOther = false;
     const hooks = [
       ...(TEST_SUBCOMMANDS.has(sub) ? ['test'] : []),
       // `--ignore-scripts` (or its environment form) means the install runs no lifecycle script at all.

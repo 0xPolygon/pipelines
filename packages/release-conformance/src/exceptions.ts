@@ -23,6 +23,7 @@ export const WAIVABLE_RULE_IDS: readonly string[] = [
   'publisher/publishing-dispatch',
   'publisher/unreadable-local-action',
   'publisher/possible-publish',
+  'publisher/npm-token-unconfined',
   'runner/registry-fetch'
 ];
 

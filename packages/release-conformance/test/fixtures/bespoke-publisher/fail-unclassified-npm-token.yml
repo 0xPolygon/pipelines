@@ -1,14 +1,15 @@
-name: job with an npm token that publishes nothing visible
+name: npm token confined to an install without scripts
 on:
   push:
     branches: [main]
 permissions: {}
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    env:
-      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
-      - run: ./scripts/deploy.sh
+      - run: pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - run: pnpm run build
