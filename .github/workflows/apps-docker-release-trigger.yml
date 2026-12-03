@@ -13,13 +13,15 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: read
-  id-token: write
+permissions: {}
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions:
+      # `id-token` is granted to `release` only; add it here only if a step in
+      # this job authenticates to a cloud.
+      contents: read
     outputs:
       image_name: ${{ steps.docker-test.outputs.image_name }}
       image_tag: ${{ steps.docker-test.outputs.image_tag }}
@@ -36,6 +38,9 @@ jobs:
   release:
     needs: test
     if: needs.test.outputs.should_build == 'true'
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/apps-docker-release.yml
     with:
       image_name: ${{ needs.test.outputs.image_name }}
