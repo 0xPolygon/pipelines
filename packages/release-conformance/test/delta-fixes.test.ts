@@ -167,7 +167,6 @@ void describe('Nx release publish and per-command redirects', () => {
     'npx nx release publish',
     'yarn nx release publish',
     'nx release publish',
-    'pnpm nx release publish --dry-run --projects=a',
     'npx --yes nx@latest release publish'
   ]) {
     void it(`confirms ${command}`, () => {
@@ -175,6 +174,12 @@ void describe('Nx release publish and per-command redirects', () => {
       assert.equal(result.files[0]?.class, 'bespoke-publisher');
     });
   }
+  void it('does not confirm a dry run: it is not a publishing job', () => {
+    const result = scanRepo({
+      root: tree({ [WF]: workflow(runStep('pnpm nx release publish --dry-run --projects=a')) })
+    });
+    assert.equal(result.files[0]?.class, 'not-in-scope');
+  });
   void it('does not confirm other nx commands', () => {
     assert.notEqual(
       classOf({ [WF]: workflow(runStep('pnpm nx release version')) }),

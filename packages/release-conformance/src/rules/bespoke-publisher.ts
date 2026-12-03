@@ -96,7 +96,12 @@ const splitFindings = (params: RuleParams): Finding[] => {
     );
   }
   for (const { job, info } of publishingJobs(scan)) {
-    if (info.runsRepositoryCode) {
+    // A long-lived npm token is judged by the same allowlist as confinement: any command the allowlist
+    // does not clear counts as repository code, besides the publish command itself.
+    if (
+      info.runsRepositoryCode ||
+      (!holdsIdToken(job) && info.holdsNpmToken && info.runsLivePublish && info.runsOtherCode)
+    ) {
       // The token and the OIDC credential each have their own never-waivable id, so a marker for
       // another condition (the permissions rules, say) can never silence either.
       const idToken = holdsIdToken(job);
@@ -427,7 +432,13 @@ export const checkUnclassifiedJobs: Rule = (params) => [
 ];
 
 export const checkBespokePublisher: Rule = (params) => {
-  const publishing = new Set(publishingJobs(params.scan).map(({ job }) => job.id));
+  // A job that only runs a dry-run publish is still scanned for a reachable token: adding `--dry-run` to a
+  // leaking job must not remove the finding.
+  const publishing = new Set(
+    publishingJobs(params.scan)
+      .filter(({ info }) => info.runsLivePublish)
+      .map(({ job }) => job.id)
+  );
   return [
     ...splitFindings(params),
     ...cacheFindings(params),

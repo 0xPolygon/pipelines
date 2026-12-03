@@ -65,6 +65,8 @@ export interface StepModel {
   envSecretRefs: EnvSecretRef[];
   /** Literal `working-directory`, when the step sets one. */
   workingDirectory?: string;
+  /** The step's `shell`, as written; unset means the runner's default (bash). */
+  shell?: string;
 }
 
 export interface JobModel {
@@ -84,6 +86,8 @@ export interface JobModel {
   /** YAML type of each `with` value: a quoted `'true'` is a string, an unquoted `true` a boolean. */
   withTypes: Record<string, 'boolean' | 'string' | 'other'>;
   envSecretRefs: EnvSecretRef[];
+  /** Secret references in `container.env` and `services.*.env`: code in those containers reads them. */
+  containerEnvRefs: EnvSecretRef[];
   /** Literal `defaults.run.working-directory` of the job or the workflow, when set. */
   workingDirectory?: string;
   steps: StepModel[];
@@ -114,12 +118,16 @@ export interface JobScan {
   /** An npm token reaches the job through a secret, an environment value or an `.npmrc` line. */
   holdsNpmToken: boolean;
   runsPublishCommand: boolean;
+  /** A publish the job runs is not only a dry run or preview (`--dry-run`). */
+  runsLivePublish: boolean;
   /** Only the text-level test saw a publish command, the job holds no npm token, and it holds `id-token: write`. */
   possiblePublish: boolean;
   /** A command in the job nests wrappers deeper than the parser follows, so it was treated as publishing and running code. */
   commandTooDeep: boolean;
   /** The job installs dependencies or runs a build, test or lint step or a repository tool. */
   runsRepositoryCode: boolean;
+  /** A command other than a publish, an install run without scripts or an inert command runs in the job. */
+  runsOtherCode: boolean;
   /**
    * Ways code in the job can reach its npm token, each with the line it was found on: the token in job
    * or workflow `env`, written to `$GITHUB_ENV` or a shared `.npmrc`, or handed to a step that runs

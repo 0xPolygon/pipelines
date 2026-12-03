@@ -9,6 +9,6 @@ jobs:
     permissions:
       contents: read
     steps:
-      - run: npm_config_ignore_scripts=true yarn install --frozen-lockfile
+      - run: npm_config_ignore_scripts=true npm ci
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}

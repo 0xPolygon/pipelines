@@ -160,10 +160,15 @@ const CASES: Record<string, Case> = {
     ]
   },
   'publisher/token-with-code': {
-    passing: [{ path: 'bespoke-publisher/pass-split.yml' }],
+    passing: [
+      { path: 'bespoke-publisher/pass-split.yml' },
+      { path: 'bespoke-publisher/pass-token-inert-tool.yml' }
+    ],
     failing: [
       { path: 'bespoke-publisher/fail-token-install.yml' },
-      { path: 'bespoke-publisher/fail-semantic-release-token.yml' }
+      { path: 'bespoke-publisher/fail-semantic-release-token.yml' },
+      { path: 'bespoke-publisher/fail-token-unknown-command.yml' },
+      { path: 'bespoke-publisher/fail-token-script-path.yml' }
     ]
   },
   'publisher/npm-token-unconfined': {
@@ -176,7 +181,10 @@ const CASES: Record<string, Case> = {
       { path: 'bespoke-publisher/fail-unconfined-npmrc-write.yml' },
       { path: 'bespoke-publisher/fail-unconfined-install-with-scripts.yml' },
       { path: 'bespoke-publisher/fail-unconfined-no-ignore-pnpmfile.yml' },
-      { path: 'bespoke-publisher/fail-unconfined-unknown-command.yml' }
+      { path: 'bespoke-publisher/fail-unconfined-unknown-command.yml' },
+      { path: 'bespoke-publisher/fail-unconfined-setup-node-token.yml' },
+      { path: 'bespoke-publisher/fail-unconfined-inline-expression.yml' },
+      { path: 'bespoke-publisher/fail-unconfined-dry-run-publish.yml' }
     ]
   },
   'publisher/unreadable-local-action': {

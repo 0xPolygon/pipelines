@@ -680,6 +680,8 @@ export interface CompositeStep {
   with: Record<string, string>;
   /** The step's `env` entries as written. */
   env: Record<string, string>;
+  /** The step's `shell`, as written. */
+  shell?: string;
   /** Environment variables the step sets from `github.action_path`. */
   actionPathVars: string[];
 }
@@ -739,6 +741,7 @@ export const readLocalAction = ({
         const out: CompositeStep = { local: false, with: {}, env: {}, actionPathVars: [] };
         if (typeof step !== 'object' || step === null) return out;
         if ('run' in step && typeof step.run === 'string') out.run = step.run;
+        if ('shell' in step && typeof step.shell === 'string') out.shell = step.shell;
         if ('uses' in step && typeof step.uses === 'string') {
           out.uses = step.uses;
           out.local = step.uses.startsWith('./');
@@ -778,41 +781,55 @@ const changesetsPublishesPackages = (withInputs: Record<string, string>): boolea
   return command.trim() !== '' && !isTagOnly(command);
 };
 
-/** A write to the file every later step's npm client reads: `$GITHUB_ENV`, or a user or project `.npmrc`. */
-const GITHUB_ENV_WRITE = /\bGITHUB_ENV\b/;
-const SHARED_NPMRC_WRITE =
-  /(?:>>?|\btee\s+(?:-a\s+)?)\s*["']?(?:~|\$\{?HOME\}?|\$\{?GITHUB_WORKSPACE\}?|\$\{\{\s*github\.workspace\s*\}\}|\.)?\/?\.npmrc\b/;
-const NPM_CONFIG_SET = /\b(?:npm|pnpm)\s+config\s+set\b/;
+/** A write to a file every later step reads: `$GITHUB_ENV` and `$GITHUB_OUTPUT`. */
+const STEP_STATE_WRITE = /\bGITHUB_(?:ENV|OUTPUT)\b/;
+/** Only `bash` and `sh` are read as shell; any other `shell:` (python, pwsh, a custom template) runs text the check cannot parse. */
+const READABLE_SHELL = /^(?:bash|sh)(?:\s|$)/;
 
 /**
- * How a step that holds the npm token lets code reach it, or undefined when it does not: it writes the
- * token where later steps read it, or runs something other than an install that runs no lifecycle
- * script (a temporary `.npmrc` removed in the same step is not a shared write).
+ * How a step that holds the npm token lets code reach it, or undefined when it does not. Confinement is
+ * an allowlist: the step must run only installs that run no lifecycle script (and, for pnpm, no
+ * `.pnpmfile.cjs`) and a few inert commands, and must write the token to no file, to `$GITHUB_ENV` or to
+ * `$GITHUB_OUTPUT`. Any redirection to a file counts, including to a temporary file: it fails closed.
  */
 const stepTokenReach = ({
   text,
-  baseDirs
+  baseDirs,
+  shell
 }: {
   text: string;
   baseDirs: string[];
+  shell?: string;
 }): string | undefined => {
+  if (shell !== undefined && !READABLE_SHELL.test(shell.trim()))
+    return `runs under \`shell: ${shell}\`, which the check cannot read, so it may hand it to any code`;
   const clean = normalizeShell(text);
-  if (GITHUB_ENV_WRITE.test(clean))
-    return 'writes it to `$GITHUB_ENV`, which every later step reads';
-  if (
-    SHARED_NPMRC_WRITE.test(clean) ||
-    (NPM_CONFIG_SET.test(clean) && !/--userconfig\b/.test(clean))
-  )
-    return 'writes it to a user or project `.npmrc` that later steps read';
-  if (analyzeShell({ text, baseDirs }).runsOther)
-    return 'hands it to a command that is not an install run with `--ignore-scripts` (and `--ignore-pnpmfile` for pnpm)';
+  if (STEP_STATE_WRITE.test(clean))
+    return 'writes to `$GITHUB_ENV` or `$GITHUB_OUTPUT`, which later steps read';
+  const facts = analyzeShell({ text, baseDirs });
+  if (facts.runsOther)
+    return 'hands it to a command that is not an install run with `--ignore-scripts` (and `--ignore-pnpmfile` for pnpm) or a known-inert command';
+  if (facts.fileWrites.length > 0) {
+    // A file the step creates with `mktemp` (or under `$RUNNER_TEMP`) and removes in the same text is private to it.
+    const temp = [
+      ...clean.matchAll(/\b([A-Za-z_]\w*)=["']?(?:\$\(\s*mktemp\b|\$\{?RUNNER_TEMP\b)/g)
+    ].map((m) => m[1] ?? '');
+    const target = (name: string): RegExp => new RegExp(`^\\$(?:${name}\\b|\\{${name}\\})$`);
+    const removed = (name: string): boolean =>
+      new RegExp(`\\brm\\s+(?:-\\S+\\s+)*["']?\\$\\{?${name}\\b`).test(clean);
+    const stray = facts.fileWrites.filter(
+      (file) => !temp.some((name) => target(name).test(file) && removed(name))
+    );
+    if (stray.length > 0)
+      return 'redirects output to a file other than a temporary one it removes, where later steps can read the token';
+  }
   return undefined;
 };
 
 const referencesInput = ({ step, name }: { step: CompositeStep; name: string }): boolean => {
   const escaped = name.replace(/[^A-Za-z0-9_-]/g, '');
   const pattern = new RegExp(
-    `\\binputs\\s*(?:\\.\\s*${escaped}\\b|\\[\\s*['"]${escaped}['"]\\s*\\])`
+    `\\binputs\\s*(?:\\.\\s*${escaped}\\b|\\[\\s*['"]${escaped}['"]\\s*\\])|toJSON\\s*\\(\\s*inputs\\s*\\)`
   );
   return [step.run ?? '', ...Object.values(step.env), ...Object.values(step.with)].some((text) =>
     pattern.test(text)
@@ -828,12 +845,14 @@ interface ScanEnvironment {
 
 const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan => {
   const runs: string[] = [];
-  let publishes = false;
+  /** A publish that is not only a dry run; text that names a publish with no dry-run flag counts as live. */
+  let livePublish = false;
   /** Text that only names a publish (printed, or a word that may be a script): a person confirms it. */
   let printedPublish = false;
   let wordPublish = false;
   let tooDeep = false;
   let runsCode = false;
+  let runsOtherCode = false;
   let idToken = false;
   let npmToken = false;
   const unreadable: JobScan['unreadableActions'] = [];
@@ -851,6 +870,24 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       line: job.line,
       what: 'it is set in the job or workflow `env`, so every step reads it'
     });
+  if (
+    Object.entries(job.secrets.values).some(([key, expression]) =>
+      isNpmTokenRef({ key, expression })
+    )
+  ) {
+    npmToken = true;
+    reach.push({
+      line: job.line,
+      what: 'it is passed to a reusable workflow, whose steps the check does not read'
+    });
+  }
+  if (job.containerEnvRefs.some(isNpmTokenRef)) {
+    npmToken = true;
+    reach.push({
+      line: job.line,
+      what: 'it is set in `container.env` or `services.*.env`, so everything in that container reads it'
+    });
+  }
 
   /**
    * The text-level test over any string a job hands to something that may run it. A word between
@@ -860,14 +897,19 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
   const noteText = ({
     text,
     baseDirs,
-    lookup
+    lookup,
+    dry = false
   }: {
     text: string;
     baseDirs: string[];
     lookup: boolean;
+    /** The parser already read this text's publish as a dry run, so the text-level hit is the same command. */
+    dry?: boolean;
   }): void => {
     const hits = textPublishHits(text);
-    if (hits.confirmed) publishes = true;
+    if (hits.confirmed) {
+      if (!dry) livePublish = true;
+    }
     if (hits.printed) printedPublish = true;
     for (const { tool, word } of hits.unknownWord) {
       const found =
@@ -879,8 +921,14 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
         continue;
       }
       for (const body of found.bodies) {
-        if (analyzeShell({ text: body }).publishes) publishes = true;
-        noteText({ text: body, baseDirs: [], lookup: false });
+        const inner = analyzeShell({ text: body });
+        if (inner.livePublishes) livePublish = true;
+        noteText({
+          text: body,
+          baseDirs: [],
+          lookup: false,
+          dry: inner.publishes && !inner.livePublishes
+        });
       }
     }
   };
@@ -898,28 +946,37 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     const facts = analyzeShell({
       text,
       baseDirs,
-      ...(actionPathVars === undefined ? {} : { actionPathVars })
+      ...(actionPathVars === undefined ? {} : { actionPathVars }),
+      publishingScript: (ref) =>
+        env.reader.lookup(ref).bodies.some((body) => analyzeShell({ text: body }).publishes)
     });
-    if (facts.publishes) publishes = true;
-    noteText({ text, baseDirs, lookup: true });
+    if (facts.livePublishes) livePublish = true;
+    noteText({ text, baseDirs, lookup: true, dry: facts.publishes && !facts.livePublishes });
     if (facts.tooDeep) tooDeep = true;
     if (facts.runsCode) runsCode = true;
+    if (facts.runsOtherCode) runsOtherCode = true;
     for (const ref of facts.scripts) {
       const found = env.reader.lookup(ref);
       if (!found.defined && ref.optional !== true) unresolved.add(ref.name);
       // One level only: the script body itself must hold an explicit publish command.
       for (const body of found.bodies) {
         const inner = analyzeShell({ text: body });
-        if (inner.publishes) publishes = true;
-        noteText({ text: body, baseDirs: [], lookup: false });
+        if (inner.livePublishes) livePublish = true;
+        noteText({
+          text: body,
+          baseDirs: [],
+          lookup: false,
+          dry: inner.publishes && !inner.livePublishes
+        });
         if (inner.tooDeep) tooDeep = true;
       }
     }
   };
 
   const readInput = (value: string, baseDirs: string[]): void => {
-    if (analyzeShell({ text: value, baseDirs }).publishes) publishes = true;
-    noteText({ text: value, baseDirs, lookup: true });
+    const facts = analyzeShell({ text: value, baseDirs });
+    if (facts.livePublishes) livePublish = true;
+    noteText({ text: value, baseDirs, lookup: true, dry: facts.publishes && !facts.livePublishes });
   };
 
   for (const step of job.steps) {
@@ -934,16 +991,33 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
         Object.entries(step.with).some(([key, expression]) => isNpmTokenRef({ key, expression })) ||
         mentionsNpmSecret(step.run)
       ) {
-        const what = stepTokenReach({ text: step.run, baseDirs });
+        const what = stepTokenReach({
+          text: step.run,
+          baseDirs,
+          ...(step.shell === undefined ? {} : { shell: step.shell })
+        });
         if (what !== undefined)
           reach.push({ line: step.line, what: `step at line ${step.line} ${what}` });
       }
     }
+    // An action step that is not a readable local action runs code the check cannot see (and
+    // `actions/setup-node` exports its `NODE_AUTH_TOKEN` to every later step), so a token it receives is a reach.
+    if (
+      step.uses !== undefined &&
+      !step.uses.local &&
+      (step.envSecretRefs.some(isNpmTokenRef) ||
+        Object.entries(step.with).some(([key, expression]) => isNpmTokenRef({ key, expression })))
+    )
+      reach.push({
+        line: step.line,
+        what: `step at line ${step.line} hands it to the action \`${step.uses.raw}\`, whose code the check does not read`
+      });
     if (step.envSecretRefs.some(isNpmTokenRef)) npmToken = true;
     if (Object.entries(step.with).some(([key, expression]) => isNpmTokenRef({ key, expression })))
       npmToken = true;
-    if (isChangesetsAction(step.uses?.raw) && changesetsPublishesPackages(step.with))
-      publishes = true;
+    if (isChangesetsAction(step.uses?.raw) && changesetsPublishesPackages(step.with)) {
+      livePublish = true;
+    }
     // A string handed to an action as an input can be a command the action runs (a retry wrapper's `command`).
     if (step.uses !== undefined)
       for (const value of Object.values(step.with)) readInput(value, baseDirs);
@@ -961,8 +1035,9 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
         env.calleeContext &&
         posix.normalize(step.uses.path.replace(/^\.\//, '')) ===
           `${CALLEE_CHECKOUT_PREFIX}${CALLEE_PUBLISH_ACTION}`
-      )
-        publishes = true;
+      ) {
+        livePublish = true;
+      }
       // Only an action that does not come from the repository under review has its own
       // directory outside what the change can alter; in a reviewed repository the
       // action's directory is repository code like any other.
@@ -975,11 +1050,17 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
         .map(([key]) => key);
       for (const inner of read.steps) {
         // The token reaches an action step through the calling step's `env`, or by naming the input that carries it.
-        if (
-          inner.run !== undefined &&
-          (outerEnvToken || tokenInputs.some((name) => referencesInput({ step: inner, name })))
-        ) {
-          const what = stepTokenReach({ text: inner.run, baseDirs: [] });
+        if (outerEnvToken || tokenInputs.some((name) => referencesInput({ step: inner, name }))) {
+          const what =
+            inner.run !== undefined
+              ? stepTokenReach({
+                  text: inner.run,
+                  baseDirs: [],
+                  ...(inner.shell === undefined ? {} : { shell: inner.shell })
+                })
+              : inner.uses !== undefined
+                ? `hands it to the action \`${inner.uses}\`, whose code the check does not read`
+                : undefined;
           if (what !== undefined)
             reach.push({
               line: step.line,
@@ -992,8 +1073,9 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
             baseDirs: [],
             ...(external ? { actionPathVars: inner.actionPathVars } : {})
           });
-        if (isChangesetsAction(inner.uses) && changesetsPublishesPackages(inner.with))
-          publishes = true;
+        if (isChangesetsAction(inner.uses) && changesetsPublishesPackages(inner.with)) {
+          livePublish = true;
+        }
         if (inner.uses !== undefined)
           for (const value of Object.values(inner.with)) readInput(value, []);
       }
@@ -1002,7 +1084,8 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
   // A publish the text names with an unknown word is, in a job with an npm token, still a publish for
   // the token rules; without one it is a possible publish for a person to confirm. Printed text
   // never classifies a job.
-  const confirmed = publishes || (wordPublish && npmToken);
+  // A dry run or preview is not a publish: a job whose only publish is one is not a publishing job.
+  const confirmed = livePublish || (wordPublish && npmToken);
   return {
     jobId: job.id,
     runText: runs.join('\n'),
@@ -1010,9 +1093,11 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     holdsIdToken: idToken,
     holdsNpmToken: npmToken,
     runsPublishCommand: confirmed,
+    runsLivePublish: livePublish || (wordPublish && npmToken),
     possiblePublish: (printedPublish || wordPublish) && !confirmed && idToken,
     commandTooDeep: tooDeep,
     runsRepositoryCode: runsCode,
+    runsOtherCode,
     npmTokenReach: npmToken ? reach : [],
     unreadableActions: unreadable,
     unresolvedScripts: [...unresolved]

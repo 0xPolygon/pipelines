@@ -62,8 +62,10 @@ suite('analyzeShell: what a token step may run', () => {
   test('an install is confined only without lifecycle scripts', () => {
     assert.equal(other('npm ci --ignore-scripts'), false);
     assert.equal(other('npm install --ignore-scripts'), false);
-    assert.equal(other('yarn install --ignore-scripts'), false);
-    assert.equal(other('yarn --ignore-scripts'), false);
+    // Yarn runs the repository's own release file on every command, so it is never confined.
+    assert.equal(other('yarn install --ignore-scripts'), true);
+    assert.equal(other('yarn --ignore-scripts'), true);
+    assert.equal(other('bun install --ignore-scripts'), true);
     assert.equal(other('npm_config_ignore_scripts=true npm ci'), false);
     assert.equal(other('npm ci'), true);
     assert.equal(other('yarn'), true);
@@ -308,12 +310,257 @@ suite('npm-token-unconfined waiver and scan facts', () => {
     assert.deepEqual(confined?.npmTokenReach, []);
   });
 
-  test('a token on a third-party action step is not a reach, and a job with no token has none', () => {
+  test('a job with no token has no reach, and a GitHub token on an action step is not an npm token', () => {
     const files = {
       [WF]: job({
-        steps: `      - uses: actions/setup-node@0000000000000000000000000000000000000000\n        with:\n          token: ${TOKEN}\n      - run: pnpm run build\n`
+        steps: `      - uses: actions/setup-node@0000000000000000000000000000000000000000\n        with:\n          token: \${{ secrets.GITHUB_TOKEN }}\n      - run: pnpm run build\n`
       })
     };
     assert.deepEqual(errorIds(run(files)), []);
+  });
+});
+
+/** One workflow job, one step; reports the error ids the checker gives it. */
+const verdict = ({ steps, extra = '' }: { steps: string; extra?: string }): string[] =>
+  errorIds(run({ [WF]: job({ steps, extra }) }));
+const LEAK = ['publisher/npm-token-unconfined'];
+const stepEnv = (command: string): string =>
+  `      - run: |\n          ${command}\n        env:\n          NODE_AUTH_TOKEN: ${TOKEN}\n`;
+
+suite('B1: a token on any action step that is not a readable local action is a reach', () => {
+  const uses = (action: string, withText = ''): string =>
+    `      - uses: ${action}\n${withText}        env:\n          NODE_AUTH_TOKEN: ${TOKEN}\n`;
+
+  test('setup-node, pnpm/action-setup, a docker image and a build action all leak', () => {
+    const pin = '@0000000000000000000000000000000000000000';
+    for (const step of [
+      uses(
+        `actions/setup-node${pin}`,
+        '        with:\n          registry-url: https://registry.npmjs.org\n'
+      ),
+      uses(`pnpm/action-setup${pin}`, '        with:\n          run_install: true\n'),
+      uses('docker://ghcr.io/example-org/builder:1'),
+      uses(`example-org/build-everything${pin}`)
+    ])
+      assert.deepEqual(verdict({ steps: step }), LEAK, step);
+  });
+
+  test('a token handed to an action through with leaks, including a docker build secret', () => {
+    const steps = `      - uses: docker/build-push-action@0000000000000000000000000000000000000000\n        with:\n          secrets: npm_token=${TOKEN}\n`;
+    assert.deepEqual(verdict({ steps }), LEAK);
+  });
+
+  test('an inner action of a local action leaks when it receives the token input', () => {
+    const files = {
+      [WF]: job({
+        steps: `      - uses: ./.github/actions/setup\n        with:\n          npm-token: ${TOKEN}\n`
+      }),
+      '.github/actions/setup/action.yml':
+        'name: setup\ninputs:\n  npm-token:\n    required: false\nruns:\n  using: composite\n  steps:\n    - uses: example-org/tool@0000000000000000000000000000000000000000\n      with:\n        token: ${{ inputs.npm-token }}\n'
+    };
+    assert.deepEqual(errorIds(run(files)), LEAK);
+  });
+});
+
+suite('B2: confinement is an allowlist', () => {
+  test('build, test and container tools the denylist never knew all leak', () => {
+    for (const command of [
+      'turbo build',
+      'jest',
+      'tsc',
+      'vitest run',
+      'docker build --build-arg NPM_TOKEN=$NODE_AUTH_TOKEN .',
+      'docker run -e NODE_AUTH_TOKEN builder-image',
+      'docker compose up --build',
+      'pip install -r requirements.txt',
+      'env FOO=1 turbo build',
+      'time turbo build',
+      'sudo turbo build',
+      'exec turbo build',
+      'command turbo build',
+      'ls packages | xargs turbo build',
+      'nix develop -c turbo build',
+      'sh -c "turbo build"',
+      'CI=1 turbo build',
+      '( turbo build )',
+      'if turbo build; then echo ok; fi',
+      'turbo build || true',
+      '$BUILD_CMD',
+      '"$BUILD_CMD" --all',
+      '${{ inputs.build_command }}',
+      'pnpm install --ignore-scripts --ignore-pnpmfile && turbo build',
+      'git submodule update --init',
+      'python3.12 x.py',
+      'pwsh -Command Invoke-Build',
+      'fish -c build',
+      'pnpm exec some-tool',
+      'nx build',
+      'changeset version',
+      'lerna run build',
+      'make'
+    ])
+      assert.deepEqual(verdict({ steps: stepEnv(command) }), LEAK, command);
+  });
+
+  test('a registry runner is a reach too (it also draws its own finding)', () => {
+    assert.ok(verdict({ steps: stepEnv('npx some-tool') }).includes(LEAK[0] ?? ''));
+  });
+
+  test('a function whose body builds leaks, and a call to an inert function does not', () => {
+    const body = (command: string): string =>
+      `      - run: |\n          step() {\n            ${command}\n          }\n          step\n        env:\n          NODE_AUTH_TOKEN: ${TOKEN}\n`;
+    assert.deepEqual(verdict({ steps: body('turbo build') }), LEAK);
+    assert.deepEqual(verdict({ steps: body('echo hi') }), []);
+  });
+
+  test('a case arm that builds leaks, and its pattern words are not commands', () => {
+    const arm = (command: string): string =>
+      `      - run: |\n          case "$X" in\n            a|b) ${command} ;;\n            *) exit 1 ;;\n          esac\n        env:\n          NODE_AUTH_TOKEN: ${TOKEN}\n`;
+    assert.deepEqual(verdict({ steps: arm('turbo build') }), LEAK);
+    assert.deepEqual(verdict({ steps: arm('echo hi') }), []);
+  });
+
+  test('a confined install and the inert list stay confined', () => {
+    for (const command of [
+      'npm ci --ignore-scripts',
+      'pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile',
+      'echo hi',
+      'test -f package.json && echo ok',
+      'export FOO=1'
+    ])
+      assert.deepEqual(verdict({ steps: stepEnv(command) }), [], command);
+  });
+
+  test('a shell other than bash or sh leaks, and so does a path-prefixed package manager', () => {
+    for (const shell of ['python', 'pwsh'])
+      assert.deepEqual(
+        verdict({
+          steps: `      - shell: ${shell}\n        run: echo hi\n        env:\n          NODE_AUTH_TOKEN: ${TOKEN}\n`
+        }),
+        LEAK,
+        shell
+      );
+    for (const command of [
+      './tools/npm ci --ignore-scripts',
+      './node_modules/.bin/pnpm install --ignore-scripts --ignore-pnpmfile'
+    ])
+      assert.deepEqual(verdict({ steps: stepEnv(command) }), LEAK, command);
+  });
+
+  test('a global install runs the package scripts, so it leaks', () => {
+    for (const command of ['npm install -g some-tool', 'pnpm add -g some-tool', 'npm i -g .'])
+      assert.deepEqual(verdict({ steps: stepEnv(command) }), LEAK, command);
+  });
+});
+
+suite('B3: an expression before the command does not hide the command', () => {
+  test('the command is read after `NAME=${{ ... }}`', () => {
+    for (const command of [
+      'NPM_TOKEN=${{ secrets.NPM_TOKEN }} pnpm build',
+      'NPM_TOKEN=${{ secrets.NPM_TOKEN }} pnpm install',
+      'NPM_TOKEN=${{ secrets.NPM_TOKEN }} node build.js'
+    ])
+      assert.deepEqual(verdict({ steps: `      - run: ${command}\n` }), LEAK, command);
+  });
+
+  test('the same form before an install and a publish is the never-waivable finding', () => {
+    const steps =
+      '      - run: NODE_AUTH_TOKEN=${{ secrets.NPM_TOKEN }} pnpm install\n      - run: NODE_AUTH_TOKEN=${{ secrets.NPM_TOKEN }} npm publish\n';
+    const text = `${PUSH}jobs:\n  release:\n    runs-on: ubuntu-latest\n    environment: npm-publish\n    permissions:\n      contents: read\n    steps:\n${steps}`;
+    assert.deepEqual(errorIds(run({ [WF]: text })), ['publisher/token-with-code']);
+  });
+
+  test('the parser sees the command after the expression', () => {
+    const facts = analyzeShell({ text: 'NPM_TOKEN=${{ secrets.NPM_TOKEN }} npm publish' });
+    assert.equal(facts.publishes, true);
+  });
+});
+
+suite('B4: a dry-run publish does not hide a reachable token', () => {
+  const publishJob = (command: string): string =>
+    `${PUSH}jobs:\n  release:\n    runs-on: ubuntu-latest\n    environment: npm-publish\n    permissions:\n      contents: read\n    env:\n      NODE_AUTH_TOKEN: ${TOKEN}\n    steps:\n      - run: bash build.sh\n      - run: ${command}\n`;
+
+  test('npm and pnpm dry runs leave the unconfined finding', () => {
+    for (const command of ['npm publish --dry-run', 'pnpm publish --dry-run --no-git-checks'])
+      assert.ok(errorIds(run({ [WF]: publishJob(command) })).includes(LEAK[0] ?? ''), command);
+  });
+
+  test('a dry-run-only job is not publishing for the strong form: only the unconfined finding fires', () => {
+    assert.deepEqual(errorIds(run({ [WF]: publishJob('npm publish --dry-run') })), LEAK);
+  });
+
+  test('a live publish with an unknown command is the never-waivable finding', () => {
+    assert.ok(
+      errorIds(run({ [WF]: publishJob('npm publish') })).includes('publisher/token-with-code')
+    );
+  });
+
+  test('a live publish is judged by the never-waivable rules, as before', () => {
+    assert.ok(!errorIds(run({ [WF]: publishJob('npm publish') })).includes(LEAK[0] ?? ''));
+  });
+
+  test('the parser tells a dry run from a live publish', () => {
+    assert.equal(analyzeShell({ text: 'npm publish --dry-run' }).livePublishes, false);
+    assert.equal(analyzeShell({ text: 'npm publish --dry-run' }).publishes, true);
+    assert.equal(analyzeShell({ text: 'npm publish' }).livePublishes, true);
+  });
+});
+
+suite('B5: writes that carry the token to later steps are reaches', () => {
+  test('every shared-file and state write leaks', () => {
+    for (const command of [
+      'echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" >> "$NPM_CONFIG_USERCONFIG"',
+      'echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" > packages/app/.npmrc',
+      'echo "npmAuthToken: ${NODE_AUTH_TOKEN}" >> .yarnrc.yml',
+      'echo "$NODE_AUTH_TOKEN" > token.txt',
+      'printenv NODE_AUTH_TOKEN > /tmp/t',
+      'echo "token=${NODE_AUTH_TOKEN}" >> "$GITHUB_OUTPUT"',
+      'sed -i "s/__TOKEN__/${NODE_AUTH_TOKEN}/" .npmrc',
+      'cp t ~/.npmrc',
+      'mv t .npmrc',
+      'echo x | tee -- ~/.npmrc',
+      'echo x | dd of=.npmrc',
+      'npm config set //registry.npmjs.org/:_authToken "$NODE_AUTH_TOKEN"',
+      'npm config set k v --location=project',
+      'npm --location=project config set k v',
+      'npm config set k v --userconfig .npmrc'
+    ])
+      assert.deepEqual(verdict({ steps: stepEnv(command) }), LEAK, command);
+  });
+
+  test('a temporary file the step removes is private; one it leaves behind is not', () => {
+    const tmp = (tail: string): string =>
+      `      - run: |\n          rc="$(mktemp)"\n          printf x > "$rc"\n          NPM_CONFIG_USERCONFIG="$rc" pnpm install --ignore-scripts --ignore-pnpmfile\n${tail}        env:\n          NODE_AUTH_TOKEN: ${TOKEN}\n`;
+    assert.deepEqual(verdict({ steps: tmp('          rm -f "$rc"\n') }), []);
+    assert.deepEqual(verdict({ steps: tmp('') }), LEAK);
+  });
+
+  test('a file under RUNNER_TEMP that the step removes with a trap is private too', () => {
+    const steps = `      - run: |\n          npmrc="\${RUNNER_TEMP}/rc"\n          trap 'rm -f "\${npmrc}"' EXIT\n          (umask 077; : > "\${npmrc}")\n          read -r -a names <<< "a b"\n          printf x > "\${npmrc}"\n          NPM_CONFIG_USERCONFIG="\${npmrc}" pnpm install --ignore-scripts --ignore-pnpmfile\n        env:\n          NODE_AUTH_TOKEN: ${TOKEN}\n`;
+    assert.deepEqual(verdict({ steps }), []);
+  });
+});
+
+suite('H1 and H2: a token handed to a callee or a container is a reach', () => {
+  test('a reusable workflow that receives the token as a secret', () => {
+    const text = `${PUSH}jobs:\n  build:\n    uses: example-org/workflows/.github/workflows/build.yml@0000000000000000000000000000000000000000\n    secrets:\n      NPM_TOKEN: ${TOKEN}\n`;
+    assert.deepEqual(errorIds(run({ [WF]: text })), LEAK);
+  });
+
+  test('container.env and services env', () => {
+    assert.deepEqual(
+      verdict({
+        steps: '      - run: pnpm build\n',
+        extra: `    container:\n      image: node:24\n      env:\n        NODE_AUTH_TOKEN: ${TOKEN}\n`
+      }),
+      LEAK
+    );
+    assert.deepEqual(
+      verdict({
+        steps: '      - run: pnpm build\n',
+        extra: `    services:\n      db:\n        image: postgres\n        env:\n          NPM_TOKEN: ${TOKEN}\n`
+      }),
+      LEAK
+    );
   });
 });
