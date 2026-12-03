@@ -163,7 +163,8 @@ check('no job requests id-token other than write', Object.values(jobs).every((j)
 const expectedIf = {
   version: "inputs.snapshot_tag == ''",
   build: "inputs.snapshot_tag == '' && needs.version.outputs.has_changesets == 'false'",
-  publish: "inputs.snapshot_tag == '' && needs.build.outputs.has_tarballs == 'true'",
+  publish:
+    "${{ !cancelled() && inputs.snapshot_tag == '' && needs.build.result == 'success' && needs.build.outputs.has_tarballs == 'true' && ((needs.version.outputs.cli_major == '3' && needs.collect-tags.result == 'success') || (needs.version.outputs.cli_major == '2' && needs.collect-tags.result == 'skipped')) }}",
   'collect-tags':
     "inputs.snapshot_tag == '' && needs.version.outputs.has_changesets == 'false' && needs.version.outputs.cli_major == '3'",
   finalize:
@@ -173,10 +174,45 @@ const expectedIf = {
 for (const [name, want] of Object.entries(expectedIf)) {
   check(`${name} if: is exactly the expected condition`, norm(jobs[name]?.if) === want, norm(jobs[name]?.if));
 }
-const expectedNeeds = { version: [], build: ['version'], 'collect-tags': ['version', 'build'], publish: ['version', 'build'], finalize: ['version', 'build', 'collect-tags', 'publish'], snapshot: [] };
+const expectedNeeds = { version: [], build: ['version'], 'collect-tags': ['version', 'build'], publish: ['version', 'build', 'collect-tags'], finalize: ['version', 'build', 'collect-tags', 'publish'], snapshot: [] };
 for (const [name, want] of Object.entries(expectedNeeds)) {
   const have = [].concat(jobs[name]?.needs ?? []);
   check(`${name} needs: [${want.join(', ')}]`, json(have) === json(want), json(have));
+}
+
+// publish holds id-token and is irreversible: it must wait for collect-tags,
+// use !cancelled() (never always()), and on 3.x accept only a successful
+// collect-tags. The truth table evaluates the exact expression shape.
+const pubIf = norm(jobs.publish?.if).replace(/^\$\{\{\s*/, '').replace(/\s*\}\}$/, '');
+check('publish if: uses !cancelled() and not always()', pubIf.includes('!cancelled()') && !pubIf.includes('always()'), pubIf);
+const evalPublishIf = (expr, ctx) => {
+  const p = expr.replace(/^!cancelled\(\)\s*&&\s*/, '');
+  const atoms = {
+    "inputs.snapshot_tag == ''": ctx.snapshot === '',
+    "needs.build.result == 'success'": ctx.build === 'success',
+    "needs.build.outputs.has_tarballs == 'true'": ctx.tarballs === 'true',
+    "needs.version.outputs.cli_major == '3'": ctx.major === '3',
+    "needs.version.outputs.cli_major == '2'": ctx.major === '2',
+    "needs.collect-tags.result == 'success'": ctx.collect === 'success',
+    "needs.collect-tags.result == 'skipped'": ctx.collect === 'skipped'
+  };
+  let js = p;
+  for (const [a, v] of Object.entries(atoms)) js = js.split(a).join(String(v));
+  if (!/^[truefalse&|() ]+$/.test(js)) throw new Error(`unrecognised term in publish if: ${js}`);
+  return Function(`return (${js})`)();
+};
+try {
+  const rows = [];
+  for (const major of ['2', '3']) {
+    for (const collect of ['success', 'skipped', 'failure', 'cancelled']) {
+      if (evalPublishIf(pubIf, { snapshot: '', build: 'success', tarballs: 'true', major, collect })) rows.push(`${major}/${collect}`);
+    }
+  }
+  check('publish if: true only for (3, success) and (2, skipped)', json(rows.sort()) === json(['2/skipped', '3/success']), rows.join(', '));
+  check("publish if: on 3.x a skipped collect-tags does not satisfy it", !evalPublishIf(pubIf, { snapshot: '', build: 'success', tarballs: 'true', major: '3', collect: 'skipped' }));
+  check('publish if: a build that did not succeed never satisfies it', ['2', '3'].every((major) => ['failure', 'cancelled', 'skipped'].every((build) => !evalPublishIf(pubIf, { snapshot: '', build, tarballs: 'true', major, collect: major === '3' ? 'success' : 'skipped' }))));
+} catch (e) {
+  check('publish if: truth table evaluates', false, String(e.message));
 }
 
 // finalize (tag + GitHub Release) must be unreachable once publish failed,
@@ -338,6 +374,10 @@ const identityEnv = {
 check('collect-tags has no app token, no secret, no id-token, and no env except the git identity on the tag step', !/create-github-app-token|secrets\.|id-token|app-token/.test(json(jobs['collect-tags'])) && !('env' in (jobs['collect-tags'] ?? {})) && ct.every((st, i) => i === ctColl || !('env' in st)), json(ct.map((st) => st.env)));
 check('collect-tags gives the tag step, and only that step, a git committer and author identity (`changeset git-tag` makes annotated tags, which git refuses without one)', json(Object.entries(ct[ctColl]?.env ?? {}).sort()) === json(Object.entries(identityEnv).sort()) && (json(wf).match(/GIT_(AUTHOR|COMMITTER)_(NAME|EMAIL)/g) ?? []).length === 4 && !('env' in wf) && !/user\.(name|email)/.test(json(wf)), json(ct[ctColl]?.env));
 check('collect-tags installs frozen with --ignore-scripts, then runs the detector, then the collect step, then uploads one artifact', ctInst >= 0 && norm(ct[ctInst]?.run) === 'pnpm install --frozen-lockfile --ignore-scripts' && ctDet > ctInst && ctColl > ctDet && ctUp > ctColl && norm(ct[ctColl]?.if) === "steps.cli.outputs.major == '3'" && ct[ctColl]?.id === 'tag-collect' && ct.filter((st) => stepUses(st) === 'actions/upload-artifact').length === 1 && /tag-collect\.outputs\.tags-file/.test(ct[ctUp]?.with?.path ?? ''), json([ctInst, ctDet, ctColl, ctUp]));
+const ctMajor = ct.map((st, i) => ({ st, i })).filter(({ st }) => stepUses(st)?.endsWith('/check-cli-major'));
+check('collect-tags has exactly one unconditional check-cli-major step, after the detector and before the tag step, comparing the detector major with the version job output', ctMajor.length === 1 && !('if' in ctMajor[0].st) && ct[ctDet]?.id === 'cli' && ctMajor[0].i > ctDet && ctMajor[0].i < ctColl && ct[ctColl]?.id === 'tag-collect' && json(ctMajor[0].st.with) === json({ major: '${{ steps.cli.outputs.major }}', expected: '${{ needs.version.outputs.cli_major }}' }), json(ctMajor.map(({ i, st }) => [i, st.if, st.with])));
+const ctSparse = String(ct.find((st) => stepUses(st) === 'actions/checkout' && st.with?.path === '.pipelines')?.with?.['sparse-checkout'] ?? '').split('\n').map((l) => l.trim());
+check('collect-tags: the .pipelines sparse checkout lists check-cli-major', ctSparse.includes('.github/actions/check-cli-major'), json(ctSparse));
 check('collect-tags runs no changeset command of its own', !ct.some((st) => /changeset/.test(st.run ?? '')));
 const finalCollect = fin.filter((st) => stepUses(st)?.endsWith('/tag-and-release')).length;
 check('finalize runs no collect step and no changeset git-tag call', finalCollect === 0 && !/git-tag/.test(json(fin)) && !fin.some((st) => /changeset (git-)?tag/.test(String(st.run ?? ''))), json(fin.filter((st) => /git-tag/.test(json(st))).length));
@@ -416,6 +456,7 @@ const ctWant = [
   'run:pnpm install --frozen-lockfile --ignore-scripts if:',
   'actions/checkout if:',
   './.pipelines/.github/actions/check-changesets-cli if:',
+  './.pipelines/.github/actions/check-cli-major if:',
   "./.pipelines/.github/actions/tag-and-release if:steps.cli.outputs.major == '3'",
   "actions/upload-artifact if:steps.cli.outputs.major == '3'"
 ];

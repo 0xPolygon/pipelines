@@ -16,6 +16,13 @@ export function main({ env = process.env, log = console.log } = {}) {
     );
     return 1;
   }
+  const expected = env.EXPECTED_MAJOR ?? '';
+  if (expected !== '' && expected !== major) {
+    log(
+      `::error title=@changesets/cli major mismatch::The detected @changesets/cli major is '${major}' but '${expected}' was expected.`
+    );
+    return 1;
+  }
   log(`@changesets/cli major ${major}`);
   return 0;
 }
