@@ -66,7 +66,8 @@ check "id-token: write only in: $EXPECTED_ID_TOKEN_JOBS" $? "got: $actual_idt"
 # --- Every job has its own permissions block ---
 missing=""
 for j in $(job_names); do
-  job_block "$j" | grep -qE '^    permissions:' || missing="$missing $j"
+  block="$(job_block "$j")"
+  grep -qE '^    permissions:' <<<"$block" || missing="$missing $j"
 done
 [ -z "$missing" ]
 check "every job declares permissions:" $? "missing:$missing"
@@ -74,10 +75,12 @@ check "every job declares permissions:" $? "missing:$missing"
 # --- Release guard placement ---
 bad=""
 for j in $GUARDED_JOBS; do
-  job_block "$j" | grep -qE 'uses: \./.*release-guard' || bad="$bad $j(missing)"
+  block="$(job_block "$j")"
+  grep -qE 'uses: \./.*release-guard' <<<"$block" || bad="$bad $j(missing)"
 done
 for j in $UNGUARDED_JOBS; do
-  ! job_block "$j" | grep -qE 'release-guard' || bad="$bad $j(present)"
+  block="$(job_block "$j")"
+  ! grep -qE 'release-guard' <<<"$block" || bad="$bad $j(present)"
 done
 [ -z "$bad" ]
 check "release-guard in [$GUARDED_JOBS], not in [$UNGUARDED_JOBS]" $? "$bad"
@@ -324,8 +327,13 @@ check('finalize detects @changesets/cli before changesets/action, on the 2.x arm
 const conc = jobs.publish?.concurrency;
 check('publish concurrency: group per repository and ref', conc?.group === 'npm-publish-${{ github.repository }}-${{ github.ref }}', json(conc));
 check('publish concurrency: cancel-in-progress false and queue max', conc?.['cancel-in-progress'] === false && conc?.queue === 'max', json(conc));
-const concElsewhere = ['version', 'build', 'finalize', 'snapshot'].filter((n) => 'concurrency' in (jobs[n] ?? {}));
-check('no concurrency on version, build, finalize or snapshot', concElsewhere.length === 0, concElsewhere.join(' '));
+const concElsewhere = ['build', 'finalize', 'snapshot'].filter((n) => 'concurrency' in (jobs[n] ?? {}));
+check('no concurrency on build, finalize or snapshot', concElsewhere.length === 0, concElsewhere.join(' '));
+// The version job is serialized in its own group: sharing the publish group
+// would park it behind a publish approval.
+const vconc = jobs.version?.concurrency;
+check('version concurrency: own group per repository and ref', vconc?.group === 'npm-release-version-${{ github.repository }}-${{ github.ref }}', json(vconc));
+check('version concurrency: cancel-in-progress false and queue max', vconc?.['cancel-in-progress'] === false && vconc?.queue === 'max', json(vconc));
 check('no workflow-level concurrency', !('concurrency' in wf), json(wf.concurrency));
 
 // Latest Release: recorded before changesets/action, corrected after it.
@@ -509,6 +517,7 @@ const vwant = [
   'actions/checkout',
   './.pipelines/.github/actions/check-changesets-cli',
   './.pipelines/.github/actions/check-cli-major',
+  './.pipelines/.github/actions/check-release-head',
   'run:rm -rf .pipelines',
   'actions/create-github-app-token',
   'changesets/action',
@@ -516,6 +525,16 @@ const vwant = [
 ];
 const vhave = vsteps.map(vsig);
 check('version steps are exactly the allowlist, in order', json(vhave) === json(vwant), json(vhave));
+// A superseded run must not write the release PR or mint the token to do it.
+const vhead = vsteps.findIndex((st) => stepUses(st)?.endsWith('/check-release-head'));
+const vtoken = vsteps.findIndex((st) => stepUses(st) === 'actions/create-github-app-token');
+const notSuperseded = "steps.head.outputs.superseded != 'true'";
+const vchk = vsteps.findIndex((st) => stepUses(st)?.endsWith('/check-cli-major'));
+const vpair = vsteps.findIndex((st, i) => i > vhead && norm(st.run ?? '') === 'rm -rf .pipelines');
+check('version job: the head check runs after the install and CLI checks, and only the checkout removal sits between it and the token mint', vhead > vchk && vchk >= 0 && vpair === vhead + 1 && vtoken === vpair + 1, `cli-major ${vchk} head ${vhead} rm ${vpair} token ${vtoken}`);
+check('version job: the head check is given the job token, not an app secret', vsteps[vhead]?.with?.token === '${{ github.token }}' && json(vsteps[vhead]?.with) === json({ token: '${{ github.token }}' }), json(vsteps[vhead]?.with));
+check('version job: head check has id head and runs unconditionally', vsteps[vhead]?.id === 'head' && !('if' in (vsteps[vhead] ?? {})));
+check('version job: token minting and both changesets/action arms are skipped in a superseded run', norm(vsteps[vtoken]?.if) === notSuperseded && norm(vsteps[vact]?.if) === `steps.cli.outputs.major == '2' && ${notSuperseded}` && norm(vsteps[vact3]?.if) === `steps.cli.outputs.major == '3' && ${notSuperseded}`, json([vsteps[vtoken]?.if, vsteps[vact]?.if, vsteps[vact3]?.if]));
 // The allowlist does not look at a step's shell, env or with values, or at
 // job-level defaults, so the literal hook is also counted over the parsed
 // jobs (comments and the input's description are not occurrences).
@@ -540,8 +559,8 @@ check('version job: changesets/action inputs are only title commit commitMode ve
 const V1_SHA = 'a45c4d594aa4e2c509dc14a9f2b3b67ba3780d0d';
 const vacts = vsteps.filter((st) => stepUses(st) === 'changesets/action');
 check('version job: exactly two changesets/action steps, the 2.x arm first', vacts.length === 2 && vact >= 0 && vact3 > vact, json(vacts.map((st) => st.uses)));
-check('version job: the 2.x step is pinned to v1.9.0, runs only on major 2 and keeps id changesets', vsteps[vact]?.uses === `changesets/action@${V1_SHA}` && norm(vsteps[vact]?.if) === "steps.cli.outputs.major == '2'" && vsteps[vact]?.id === 'changesets', json([vsteps[vact]?.uses, vsteps[vact]?.if, vsteps[vact]?.id]));
-check('version job: the 3.x step is a v2 pin, runs only on major 3 and has id changesets3', /^changesets\/action@[0-9a-f]{40}$/.test(String(vsteps[vact3]?.uses)) && vsteps[vact3]?.uses !== vsteps[vact]?.uses && norm(vsteps[vact3]?.if) === "steps.cli.outputs.major == '3'" && vsteps[vact3]?.id === 'changesets3', json([vsteps[vact3]?.uses, vsteps[vact3]?.if, vsteps[vact3]?.id]));
+check('version job: the 2.x step is pinned to v1.9.0, runs only on major 2 and keeps id changesets', vsteps[vact]?.uses === `changesets/action@${V1_SHA}` && norm(vsteps[vact]?.if) === `steps.cli.outputs.major == '2' && ${notSuperseded}` && vsteps[vact]?.id === 'changesets', json([vsteps[vact]?.uses, vsteps[vact]?.if, vsteps[vact]?.id]));
+check('version job: the 3.x step is a v2 pin, runs only on major 3 and has id changesets3', /^changesets\/action@[0-9a-f]{40}$/.test(String(vsteps[vact3]?.uses)) && vsteps[vact3]?.uses !== vsteps[vact]?.uses && norm(vsteps[vact3]?.if) === `steps.cli.outputs.major == '3' && ${notSuperseded}` && vsteps[vact3]?.id === 'changesets3', json([vsteps[vact3]?.uses, vsteps[vact3]?.if, vsteps[vact3]?.id]));
 check('version job: 3.x version step has no env', isMap(vsteps[vact3]) && !('env' in vsteps[vact3]), json(vsteps[vact3]?.env));
 const v3_keys = Object.keys(vsteps[vact3]?.with ?? {}).sort().join(' ');
 check('version job: 3.x version step inputs are exactly the seven expected', v3_keys === 'commit-message create-github-releases github-token pr-title publish-script push-git-tags version-script', v3_keys);

@@ -68,6 +68,7 @@ system state automatically.
 | `actions/workspace-patterns` | Shared module (not a step): evaluates `pnpm-workspace.yaml` as data (settings-only file or no file = root only; block or one-line list; `!` exclusions; `dir/*`, `dir/**`, `*` inside a segment such as `pos-*` or `packages/app-*`, literal paths; each shown to match `pnpm ls -r` exactly: a wildcard never matches a dot-prefixed directory, and `dir/**` includes `dir`) and throws on any other pattern shape, including mid-path `**`, `?`, `[..]`, `{..}` and extglobs; used by `check-changesets-cli` (version job, before a release PR) and `validate-tags` (finalize, 3.x only; spawns no process). The 2.x end-state check lists packages with `pnpm ls` and the ignore-pnpmfile option, so it never depends on a layout shape | No — dependency-free Node script |
 | `actions/tag-and-release` | `@changesets/cli` 3.x: run `changeset git-tag` with no token in the `collect-tags` job, validate the resulting tags file with plain Node, then push the tags and create a GitHub Release for each in `finalize`; holds no publish credential | No — dependency-free Node script |
 | `actions/check-version-script` | When the version hook is enabled, fail unless the root `package.json` defines `ci:version` | No — dependency-free Node script |
+| `actions/check-release-head` | Report whether a release run with changesets pending has been replaced by a newer push to its branch, so it leaves the release PR alone | No — dependency-free Node script |
 | `actions/release-guard` | Fail unless the run is a push to the repository's default branch | No — dependency-free Node script |
 | `actions/check-release-tags` | Confirm the end state of a release run, read through the GitHub REST API: every package in `manifest.json` and every created tag has its git tag and, where a changelog applies, a GitHub Release. Created tags come from the `publishedPackages` output of `changesets/action` on 2.x (private packages included, validated strictly, never read from a local clone: `changeset tag` creates annotated tags that git refuses without a committer identity, and the CLI reports the tag either way) and from the tags file on 3.x; each must be on the remote at the run's commit. On `@changesets/cli` 3.x also every expected tag, and a package published in the run must be tagged at the run's commit | No — dependency-free Node script |
 | `actions/check-cli-major` | Fail unless the detected `@changesets/cli` major is exactly 2 or 3 (and, when given an `expected` major, equal to it), so an empty or unexpected detector output cannot select no arm | No — dependency-free Node script |
@@ -261,7 +262,12 @@ skips `publish` and is tagged by `finalize` without any approval.
   left awaiting approval holds the repository's publish queue: approve or
   reject the oldest pending one first, or later publishes wait behind it. The
   `version` job and
-  releases with nothing public to publish never wait on it. Runs on different
+  releases with nothing public to publish never wait on it. The `version` job
+  has its own group, so release PR updates also run one at a time; a run that
+  a newer push has replaced leaves the release PR to the newer run, which
+  assumes that run writes it: if it does not run or fails first, the release PR
+  stays stale until the next push (no publish is affected), so re-run the run
+  for the newest commit. Runs on different
   refs are not serialized, and the registry's package document can lag a
   fresh publish, so a publish that starts immediately after another may still
   read a stale `latest`.
