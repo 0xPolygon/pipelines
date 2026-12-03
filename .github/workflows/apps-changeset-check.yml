@@ -3,16 +3,15 @@ name: Changeset check
 on:
   workflow_call:
 
-permissions: {}
+permissions:
+  contents: read
+  pull-requests: write
 
 jobs:
   check:
     name: Require changeset
     if: "!startsWith(github.head_ref, 'changeset-release')"
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:

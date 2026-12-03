@@ -60,6 +60,14 @@ runs:
       with:
         ref: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
 
+    - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061 # v4.2.0
+
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      with:
+        node-version-file: .nvmrc
+        check-latest: true
+        cache: pnpm
+
     - name: Resolve service, version and Dockerfile
       id: resolve
       shell: bash
@@ -76,40 +84,26 @@ runs:
         VERSION="${REF##*@}"
         IMAGE_NAME="${SERVICE#@*/}"
 
-        # Resolve without pnpm or setup-node: a library tag (no Dockerfile)
-        # must skip before any step that registers a cache post step, or the
-        # run fails at cleanup with "Path Validation Error" on a cache that
-        # was never populated. Match on the package.json "name" field, which
-        # is what `pnpm --filter` selects on. The runner's node is enough.
-        # .claude is excluded because agent worktrees live under it and carry
-        # a same-name copy of every package. Two real packages sharing a name
-        # fail the step: building whichever find returns first would ship an
-        # arbitrary one of them.
-        MATCHES=$(find "${GITHUB_WORKSPACE}" -name package.json \
-          -not -path '*/node_modules/*' -not -path '*/.git/*' \
-          -not -path '*/.claude/*' -print0 \
-          | SERVICE="${SERVICE}" xargs -0 node -e \
-          "const fs=require('fs');for(const f of process.argv.slice(1)){try{if(JSON.parse(fs.readFileSync(f,'utf8')).name===process.env.SERVICE){console.log(f)}}catch{}}" \
-          | sort)
+        # Read the package directory from a file, not stdout: pnpm 11's
+        # pre-run dependency check (verifyDepsBeforeRun) prints its install
+        # summary to stdout before `exec` runs, which corrupts a captured
+        # path and silently skips the build.
+        PKG_DIR_FILE="$(mktemp)"
+        PKG_DIR_FILE="$PKG_DIR_FILE" pnpm --filter "${SERVICE}" exec -- node -e \
+          "require('fs').writeFileSync(process.env.PKG_DIR_FILE, process.cwd())" \
+          >/dev/null 2>&1 || true
+        PKG_DIR=$(cat "$PKG_DIR_FILE" 2>/dev/null || echo "")
 
-        if [ -z "$MATCHES" ]; then
-          echo "::notice::package ${SERVICE} not found in workspace: nothing to build"
+        if [ -z "$PKG_DIR" ] || [ ! -f "${PKG_DIR}/package.json" ]; then
+          echo "Package ${SERVICE} not found in workspace — skipping"
           echo "should_build=false" >> "$GITHUB_OUTPUT"
           exit 0
         fi
 
-        MATCH_COUNT=$(printf '%s\n' "$MATCHES" | wc -l)
-        if [ "$MATCH_COUNT" -gt 1 ]; then
-          echo "::error::package ${SERVICE} is named by ${MATCH_COUNT} package.json files, expected one: $(printf '%s\n' "$MATCHES" | paste -sd ' ' -)"
-          exit 1
-        fi
-
-        PKG_DIR=$(dirname "$MATCHES")
-
         # The trigger file's tag pattern is the opt-in for deployment.
         # Skip only when no Dockerfile exists in the package directory.
         if [ ! -f "${PKG_DIR}/Dockerfile" ]; then
-          echo "::notice::no Dockerfile for ${SERVICE}: nothing to build"
+          echo "No Dockerfile found for ${SERVICE} — skipping"
           echo "should_build=false" >> "$GITHUB_OUTPUT"
           exit 0
         fi
@@ -128,16 +122,6 @@ runs:
         echo "dockerfile_path=${DOCKERFILE}" >> "$GITHUB_OUTPUT"
         echo "checkout_ref=${REF}" >> "$GITHUB_OUTPUT"
         echo "should_build=true" >> "$GITHUB_OUTPUT"
-
-    - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061 # v4.2.0
-      if: ${{ steps.resolve.outputs.should_build == 'true' }}
-
-    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-      if: ${{ steps.resolve.outputs.should_build == 'true' }}
-      with:
-        node-version-file: .nvmrc
-        check-latest: true
-        cache: pnpm
 
     - uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
       if: ${{ steps.resolve.outputs.should_build == 'true' }}

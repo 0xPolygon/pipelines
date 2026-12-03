@@ -3,7 +3,8 @@ name: Codegen drift check
 on:
   workflow_call:
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   drift-check:
@@ -12,8 +13,6 @@ jobs:
     # entries; nothing in them can drift codegen.
     if: "!startsWith(github.head_ref, 'changeset-release/')"
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
