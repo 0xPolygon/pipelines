@@ -93,6 +93,108 @@ else
   done <"$WORK/parsed.out"
 fi
 
+# Resolution fixtures: run the resolve step's own script (extracted from the
+# action, so the test cannot drift from what CI executes) against throwaway
+# workspaces. These pin the lookup contract: .claude and node_modules copies
+# are invisible, one real match resolves, several real matches fail loudly.
+node - "$YAML_DIR" "$ACTION" >"$WORK/resolve.sh" 2>"$WORK/resolve-extract.err" <<'NODE'
+const [yamlDir, actionPath] = process.argv.slice(2);
+const YAML = require(yamlDir);
+const steps = YAML.parse(require('node:fs').readFileSync(actionPath, 'utf8'))?.runs?.steps ?? [];
+const run = steps.find((s) => s.id === 'resolve')?.run;
+if (typeof run !== 'string') process.exit(1);
+process.stdout.write(run);
+NODE
+if [ $? -ne 0 ]; then
+  fail "resolve script extracted for fixtures ($(head -3 "$WORK/resolve-extract.err" | tr '\n' ';'))"
+else
+  mk_pkg() { mkdir -p "$1" && printf '{"name":"%s"}\n' "$2" >"$1/package.json"; }
+
+  # Runs the resolve script as the composite action's `shell: bash` does
+  # (-eo pipefail) with the tag in TAG_INPUT. Sets RESOLVE_STATUS,
+  # RESOLVE_STDOUT and RESOLVE_OUTPUTS (the $GITHUB_OUTPUT file contents).
+  run_resolve() {
+    local ws="$1" tag="$2"
+    : >"$WORK/gh-output"
+    RESOLVE_STDOUT="$(TAG_INPUT="$tag" GITHUB_WORKSPACE="$ws" GITHUB_OUTPUT="$WORK/gh-output" \
+      bash -eo pipefail "$WORK/resolve.sh" 2>&1)"
+    RESOLVE_STATUS=$?
+    RESOLVE_OUTPUTS="$(cat "$WORK/gh-output")"
+  }
+
+  case_n=0
+  new_ws() { case_n=$((case_n + 1)); WS="$WORK/fx$case_n"; mkdir -p "$WS"; }
+
+  # (i) one match, nested, resolves to its Dockerfile.
+  new_ws
+  mk_pkg "$WS/pkgs/svc" svc
+  : >"$WS/pkgs/svc/Dockerfile"
+  run_resolve "$WS" svc@1.0.0
+  if [ "$RESOLVE_STATUS" -eq 0 ] \
+    && grep -qx 'dockerfile_path=pkgs/svc/Dockerfile' <<<"$RESOLVE_OUTPUTS" \
+    && grep -qx 'should_build=true' <<<"$RESOLVE_OUTPUTS"; then
+    pass "resolve: a single match resolves to its nested Dockerfile"
+  else
+    fail "resolve: a single match resolves to its nested Dockerfile (status $RESOLVE_STATUS: $RESOLVE_OUTPUTS)"
+  fi
+
+  # (ii) two matches fail, and the error names both paths.
+  new_ws
+  mk_pkg "$WS/pkgs/a" svc
+  mk_pkg "$WS/pkgs/b" svc
+  : >"$WS/pkgs/a/Dockerfile"
+  : >"$WS/pkgs/b/Dockerfile"
+  run_resolve "$WS" svc@1.0.0
+  error_line="$(grep '^::error::' <<<"$RESOLVE_STDOUT" || true)"
+  if [ "$RESOLVE_STATUS" -ne 0 ] \
+    && [ "$(grep -c '^::error::' <<<"$RESOLVE_STDOUT")" -eq 1 ] \
+    && grep -qF "$WS/pkgs/a/package.json" <<<"$error_line" \
+    && grep -qF "$WS/pkgs/b/package.json" <<<"$error_line"; then
+    pass "resolve: two matches fail with one ::error:: line naming both paths"
+  else
+    fail "resolve: two matches fail with one ::error:: line naming both paths (status $RESOLVE_STATUS: $RESOLVE_STDOUT)"
+  fi
+
+  # (iii) a match only under node_modules is ignored: green skip.
+  new_ws
+  mk_pkg "$WS/node_modules/svc" svc
+  : >"$WS/node_modules/svc/Dockerfile"
+  run_resolve "$WS" svc@1.0.0
+  if [ "$RESOLVE_STATUS" -eq 0 ] && grep -qx 'should_build=false' <<<"$RESOLVE_OUTPUTS" \
+    && ! grep -q 'should_build=true' <<<"$RESOLVE_OUTPUTS"; then
+    pass "resolve: a match only under node_modules is ignored (green skip)"
+  else
+    fail "resolve: a match only under node_modules is ignored (status $RESOLVE_STATUS: $RESOLVE_OUTPUTS)"
+  fi
+
+  # (iv) a match only under .claude is ignored: green skip.
+  new_ws
+  mk_pkg "$WS/.claude/worktrees/w/pkgs/svc" svc
+  : >"$WS/.claude/worktrees/w/pkgs/svc/Dockerfile"
+  run_resolve "$WS" svc@1.0.0
+  if [ "$RESOLVE_STATUS" -eq 0 ] && grep -qx 'should_build=false' <<<"$RESOLVE_OUTPUTS" \
+    && ! grep -q 'should_build=true' <<<"$RESOLVE_OUTPUTS"; then
+    pass "resolve: a match only under .claude is ignored (green skip)"
+  else
+    fail "resolve: a match only under .claude is ignored (status $RESOLVE_STATUS: $RESOLVE_OUTPUTS)"
+  fi
+
+  # (v) a same-name copy under .claude beside a real package resolves to the real one.
+  new_ws
+  mk_pkg "$WS/pkgs/svc" svc
+  : >"$WS/pkgs/svc/Dockerfile"
+  mk_pkg "$WS/.claude/worktrees/w/pkgs/svc" svc
+  : >"$WS/.claude/worktrees/w/pkgs/svc/Dockerfile"
+  run_resolve "$WS" svc@1.0.0
+  if [ "$RESOLVE_STATUS" -eq 0 ] \
+    && grep -qx 'dockerfile_path=pkgs/svc/Dockerfile' <<<"$RESOLVE_OUTPUTS" \
+    && grep -qx 'should_build=true' <<<"$RESOLVE_OUTPUTS"; then
+    pass "resolve: a .claude copy beside the real package resolves to the real one"
+  else
+    fail "resolve: a .claude copy beside the real package resolves to the real one (status $RESOLVE_STATUS: $RESOLVE_STDOUT $RESOLVE_OUTPUTS)"
+  fi
+fi
+
 echo ""
 echo "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

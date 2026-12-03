@@ -81,17 +81,30 @@ runs:
         # run fails at cleanup with "Path Validation Error" on a cache that
         # was never populated. Match on the package.json "name" field, which
         # is what `pnpm --filter` selects on. The runner's node is enough.
-        PKG_DIR=$(find "${GITHUB_WORKSPACE}" -name package.json \
-          -not -path '*/node_modules/*' -not -path '*/.git/*' -print0 \
+        # .claude is excluded because agent worktrees live under it and carry
+        # a same-name copy of every package. Two real packages sharing a name
+        # fail the step: building whichever find returns first would ship an
+        # arbitrary one of them.
+        MATCHES=$(find "${GITHUB_WORKSPACE}" -name package.json \
+          -not -path '*/node_modules/*' -not -path '*/.git/*' \
+          -not -path '*/.claude/*' -print0 \
           | SERVICE="${SERVICE}" xargs -0 node -e \
-          "const fs=require('fs');for(const f of process.argv.slice(1)){try{if(JSON.parse(fs.readFileSync(f,'utf8')).name===process.env.SERVICE){console.log(require('path').dirname(f));break}}catch{}}" \
-          || true)
+          "const fs=require('fs');for(const f of process.argv.slice(1)){try{if(JSON.parse(fs.readFileSync(f,'utf8')).name===process.env.SERVICE){console.log(f)}}catch{}}" \
+          | sort || true)
 
-        if [ -z "$PKG_DIR" ] || [ ! -f "${PKG_DIR}/package.json" ]; then
+        if [ -z "$MATCHES" ]; then
           echo "::notice::package ${SERVICE} not found in workspace: nothing to build"
           echo "should_build=false" >> "$GITHUB_OUTPUT"
           exit 0
         fi
+
+        MATCH_COUNT=$(printf '%s\n' "$MATCHES" | wc -l)
+        if [ "$MATCH_COUNT" -gt 1 ]; then
+          echo "::error::package ${SERVICE} is named by ${MATCH_COUNT} package.json files, expected one: $(printf '%s\n' "$MATCHES" | paste -sd ' ' -)"
+          exit 1
+        fi
+
+        PKG_DIR=$(dirname "$MATCHES")
 
         # The trigger file's tag pattern is the opt-in for deployment.
         # Skip only when no Dockerfile exists in the package directory.
