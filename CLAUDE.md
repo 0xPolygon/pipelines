@@ -56,9 +56,10 @@ Apps Team workflows follow a two-file pattern in consuming repositories:
 
 ### `apps-<name>.yml` (this repo — logic)
 
-Contains the actual job steps. Always `on: workflow_call`. Declares
-`permissions: {}` at the workflow level and scopes on each job, and declares all required `secrets:`
-in the `workflow_call` block so callers pass them explicitly.
+Contains the actual job steps. Always `on: workflow_call`. New and edited
+`apps-<name>.yml` workflows declare `permissions: {}` at the workflow level and
+grant per job; convert any you touch. Declare all required `secrets:` in the
+`workflow_call` block so callers pass them explicitly.
 
 ### `<name>-trigger.yml` (consuming repo — event)
 
