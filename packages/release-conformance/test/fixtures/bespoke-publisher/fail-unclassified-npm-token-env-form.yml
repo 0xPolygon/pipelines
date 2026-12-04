@@ -1,0 +1,14 @@
+name: npm token confined by the environment form of ignore-scripts
+on:
+  push:
+    branches: [main]
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - run: npm_config_ignore_scripts=true npm ci
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}

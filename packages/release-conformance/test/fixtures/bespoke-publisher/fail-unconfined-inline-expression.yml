@@ -1,0 +1,12 @@
+name: npm token written before the command as an inline expression
+on:
+  push:
+    branches: [main]
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - run: NPM_TOKEN=${{ secrets.NPM_TOKEN }} pnpm build

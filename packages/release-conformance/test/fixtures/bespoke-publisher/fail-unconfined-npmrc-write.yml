@@ -1,0 +1,13 @@
+name: npm token written to the user npmrc
+on:
+  push:
+    branches: [main]
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - run: echo "//registry.npmjs.org/:_authToken=${{ secrets.NPM_TOKEN }}" > ~/.npmrc
+      - run: pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile

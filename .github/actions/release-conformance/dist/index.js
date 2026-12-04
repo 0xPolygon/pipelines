@@ -8692,6 +8692,7 @@ const WAIVABLE_RULE_IDS = [
     'publisher/publishing-dispatch',
     'publisher/unreadable-local-action',
     'publisher/possible-publish',
+    'publisher/npm-token-unconfined',
     'runner/registry-fetch'
 ];
 /**
@@ -9384,7 +9385,11 @@ const stripVersion = (word) => {
 };
 const noFacts = () => ({
     publishes: false,
+    livePublishes: false,
+    fileWrites: [],
     runsCode: false,
+    runsOther: false,
+    runsOtherCode: false,
     scripts: [],
     registryRunners: [],
     runnerSites: []
@@ -9392,8 +9397,15 @@ const noFacts = () => ({
 const merge = (into, from) => {
     if (from.publishes)
         into.publishes = true;
+    if (from.livePublishes)
+        into.livePublishes = true;
+    into.fileWrites.push(...from.fileWrites);
     if (from.runsCode)
         into.runsCode = true;
+    if (from.runsOther)
+        into.runsOther = true;
+    if (from.runsOtherCode)
+        into.runsOtherCode = true;
     if (from.tooDeep)
         into.tooDeep = true;
     into.scripts.push(...from.scripts);
@@ -9644,6 +9656,7 @@ const DOCKER_VALUE_FLAGS = new Set([
 ]);
 /** Commands that take their command as a quoted string argument (or run a shell on one), so each quoted string is read as shell text. */
 const STRING_RUNNERS = new Set([
+    'trap',
     'bash',
     'sh',
     'zsh',
@@ -9763,9 +9776,15 @@ const IGNORE_SCRIPTS_OFF_VALUE = /^["']?(?:false|0|no)["']?$/i;
 /** A value built by the shell (`$X`, a substitution) is not known to be `true`. */
 const isShellBuilt = (word) => /[$`(]/.test(word);
 const IGNORE_SCRIPTS_FLAG = /^--ignore-scripts(?:=(?:true|1))?$/;
+/**
+ * pnpm reads `.pnpmfile.cjs` at install time and runs it, even with `--ignore-scripts`; only
+ * `--ignore-pnpmfile` stops that, so an install is confined for pnpm only when it carries both.
+ */
+const IGNORE_PNPMFILE_FLAG = /^--ignore-pnpmfile(?:=(?:true|1))?$/;
+const IGNORE_PNPMFILE_OVERRIDE_FLAG = /^(?:--no-ignore-pnpmfile|--ignore-pnpmfile=(?!(?:true|1)$).*|--config\.ignore-pnpmfile.*)$/;
 /** Any later word that can switch the setting back on, so an install that also says so is read. */
 const IGNORE_SCRIPTS_OVERRIDE_ENV = /^npm_config_ignore_scripts=/i;
-const IGNORE_SCRIPTS_OVERRIDE_FLAG = /^(?:--no-ignore-scripts|--ignore-scripts=(?!(?:true|1)$).*)$/;
+const IGNORE_SCRIPTS_OVERRIDE_FLAG = /^(?:--no-ignore-scripts|--ignore-scripts=(?!(?:true|1)$).*|--config\.ignore-scripts.*)$/;
 /**
  * Words with `--ignore-scripts` placed after a package manager's name, for a command that carried
  * `npm_config_ignore_scripts=true` in its environment: the install then reads no lifecycle script.
@@ -9776,13 +9795,15 @@ const withIgnoreScripts = ({ words, overridden }) => {
         ? [first, '--ignore-scripts', ...(overridden ? ['--no-ignore-scripts'] : []), ...rest]
         : words;
 };
+/**
+ * Splits on whitespace, but keeps a `${{ ... }}` expression inside one word, so
+ * `NPM_TOKEN=${{ secrets.NPM_TOKEN }} pnpm build` is an assignment followed by the command, not a command
+ * named `secrets.NPM_TOKEN`.
+ */
+const splitWords = (text) => text.match(/(?:\$\{\{[\s\S]*?\}\}|\S)+/g) ?? [];
 /** Words of one command with leading shell keywords, variable assignments and wrappers removed. */
 const commandWords = (segment) => {
-    const raw = segment
-        .trim()
-        .replace(/^[({]+\s*/, '')
-        .split(/\s+/)
-        .filter((token) => token !== '');
+    const raw = splitWords(segment.trim().replace(/^[({]+\s*/, ''));
     let index = 0;
     let ignoreScripts = false;
     let overridden = false;
@@ -9790,6 +9811,11 @@ const commandWords = (segment) => {
         const token = raw[index] ?? '';
         if (SHELL_KEYWORDS.has(token)) {
             index += 1;
+            continue;
+        }
+        // `function name { body; }` on one line: the keyword and name are dropped and the body is read as a command.
+        if (token === 'function' && index + 1 < raw.length) {
+            index += 2;
             continue;
         }
         if (shell_commands_ASSIGNMENT.test(token)) {
@@ -9808,7 +9834,11 @@ const commandWords = (segment) => {
 const basename = (word) => word.replace(/^.*\//, '');
 const tooDeepFacts = () => ({
     publishes: true,
+    livePublishes: true,
+    fileWrites: [],
     runsCode: true,
+    runsOther: true,
+    runsOtherCode: false,
     scripts: [],
     registryRunners: [],
     runnerSites: [],
@@ -9901,43 +9931,176 @@ const findExecCommand = (rest) => {
     const at = rest.findIndex((token) => ['-exec', '-execdir', '-ok', '-okdir'].includes(token));
     return at < 0 ? [] : rest.slice(at + 1);
 };
+/**
+ * Release tools that publish a package when run with no subcommand: `semantic-release`, `release-it`
+ * and `np`. Matched as the command word only (after any path and `@version` are dropped), never as an
+ * argument or a substring, so `npm`, `np-helper` and `echo np` are not publishes.
+ */
+const PUBLISH_BINARIES = new Set(['semantic-release', 'release-it', 'np']);
+/** Flags that make one of those tools plan or preview without publishing. */
+const DRY_RUN_FLAGS = new Set(['--dry-run', '-d', '--preview']);
+/**
+ * Confinement is an allowlist: in a step that holds the npm token, a command is harmless only when it
+ * is a confined install or one of these, and every other word (an unknown tool, a variable, a path, a
+ * wrapper around either) may run repository or third-party code. Each entry only prints, tests,
+ * sets shell state or removes or creates a file, and runs nothing of the repository's:
+ * - `echo`, `printf`, `cat`: print text (a file write is caught from the redirection, not the command);
+ * - `test`, `[`, `[[`, `true`, `false`, `:`: conditions that run nothing;
+ * - `export`, `unset`, `set`, `local`, `declare`, `readonly`, `shift`, `return`, `exit`: shell state;
+ * - `trap`: registers a handler; quoted handler text is read as commands of its own, and an unquoted
+ *   handler is inert only when it is `-` or a function the same text defines;
+ * - `mktemp`, `mkdir`, `rm`, `chmod`: create, remove or mark a file;
+ * - `read`, `umask`: read a line into variables, set the file-creation mask;
+ * - `case`, `esac`, `for`, `in`, `select`, `fi`, `done`, `then`, `else`, `elif`, `do`,
+ *   `while`, `until`, `}`, `{`, `;;`: shell syntax, whose bodies are read as commands of their own.
+ * A function the same text defines is also inert at its call site, because its body is read.
+ */
+const INERT_COMMANDS = new Set([
+    'echo',
+    'printf',
+    'cat',
+    'test',
+    '[',
+    '[[',
+    'true',
+    'false',
+    ':',
+    'export',
+    'unset',
+    'set',
+    'local',
+    'declare',
+    'readonly',
+    'shift',
+    'return',
+    'exit',
+    'trap',
+    'read',
+    'umask',
+    'mktemp',
+    'mkdir',
+    'rm',
+    'chmod',
+    'case',
+    'esac',
+    'for',
+    'in',
+    'select',
+    'fi',
+    'done',
+    'then',
+    'else',
+    'elif',
+    'do',
+    'while',
+    'until',
+    '}',
+    '{',
+    ';;'
+]);
+/** Wrappers that run nothing when no command follows them (`env` prints, `xargs` runs `echo`). */
+const WRAPPERS_INERT_ALONE = new Set([
+    'env',
+    'time',
+    'nohup',
+    'exec',
+    'command',
+    'nice',
+    'ionice',
+    'timeout',
+    'setsid',
+    'stdbuf',
+    'xargs',
+    'sudo',
+    'doas'
+]);
+/**
+ * True when the words leave a dry-run flag switched on at the end: the last of several dry-run flags wins,
+ * `--dry-run false` (or `0`, `no`, or a value the shell builds) and `--dry-run=<not true>` switch it off, and
+ * `--no-dry-run` does too. Mirrors how `--ignore-scripts` is read.
+ */
+const isDryRun = ({ words, flags = new Set(['--dry-run']) }) => {
+    let dry = false;
+    for (let index = 0; index < words.length; index += 1) {
+        const token = words[index] ?? '';
+        // Fail closed: npm reads `--no-` prefixes case-insensitively, expands unique abbreviations and splits
+        // `--flag=value`, so a flag word is a dry run only in the exact spellings below; any other flag that
+        // names `dry`, or starts `--no-d`, switches it off.
+        if (flags.has(token)) {
+            const next = words[index + 1] ?? '';
+            dry = !(IGNORE_SCRIPTS_OFF_VALUE.test(next) || isShellBuilt(next));
+        }
+        else if (/^--dry-run=["']?(?:true|1)["']?$/.test(token))
+            dry = true;
+        else if (token.startsWith('-') && (/dry/i.test(token) || /^--no-d/i.test(token)))
+            dry = false;
+    }
+    return dry;
+};
 const classify = ({ words, dirs, depth = 0 }) => {
     if (depth > MAX_DEPTH)
         return tooDeepFacts();
     const [first = '', ...rest] = words;
     const name = stripVersion(basename(first));
     const inner = (next) => next.length === 0 ? noFacts() : classify({ words: next, dirs, depth: depth + 1 });
-    if (PACKAGE_MANAGERS.has(name))
-        return classifyManager({ manager: name, rest, dirs, depth });
+    /** A command that always runs something: its own facts, with `runsOther` forced on. */
+    const alwaysRuns = (next) => ({ ...inner(next), runsOther: true });
+    if (PACKAGE_MANAGERS.has(name)) {
+        const facts = classifyManager({ manager: name, rest, dirs, depth });
+        // A path-prefixed manager (`./tools/npm`) is repository code that only carries the manager's name.
+        return first.includes('/') ? { ...facts, runsOther: true } : facts;
+    }
     if (BINARY_RUNNERS.has(name))
         return classifyExec({ rest, dirs, depth, runner: name });
     if (name === 'changeset' || name === 'changesets' || CHANGESETS_CLI.test(first)) {
-        return { ...noFacts(), publishes: isPublishWord(firstWord(rest) ?? '') };
+        const publishes = isPublishWord(firstWord(rest) ?? '');
+        return { ...noFacts(), publishes, livePublishes: publishes, runsOther: true };
+    }
+    if (PUBLISH_BINARIES.has(name)) {
+        // A dry run or preview publishes nothing; any other form does.
+        const dry = isDryRun({ words: rest, flags: DRY_RUN_FLAGS });
+        return { ...noFacts(), publishes: !dry, livePublishes: !dry, runsOther: true };
     }
     if (DASH_DASH_WRAPPERS.has(name))
-        return inner(afterDashDash(rest));
+        return alwaysRuns(afterDashDash(rest));
     if (name === 'docker' || name === 'podman')
-        return inner(dockerCommand(rest));
+        return alwaysRuns(dockerCommand(rest));
     if (name === 'su' || name === 'script' || name === 'nix')
-        return inner(afterCommandFlag(rest));
+        return alwaysRuns(afterCommandFlag(rest));
+    if (name === 'command' && (rest[0] === '-v' || rest[0] === '-V'))
+        return noFacts();
     if (WRAPPER_VALUE_FLAGS.has(name) || name === 'corepack') {
-        return inner(wrappedCommand({ name, rest }));
+        const next = wrappedCommand({ name, rest });
+        return next.length === 0
+            ? { ...noFacts(), runsOther: !WRAPPERS_INERT_ALONE.has(name) }
+            : inner(next);
     }
-    if (SHELL_NAMES.has(name))
-        return inner(shellCommandString(rest));
+    if (SHELL_NAMES.has(name)) {
+        const command = shellCommandString(rest);
+        // `bash script.sh` runs a file the check cannot read; `bash -c "<text>"` is read as that text.
+        return command.length === 0 ? { ...noFacts(), runsOther: true } : inner(command);
+    }
     if (name === 'find')
         return inner(findExecCommand(rest));
     if (name === 'nx') {
         // Nx's documented publish form is `nx release publish`; its flags are skipped to reach the words.
         const [verb, action] = rest.filter((token) => !token.startsWith('-'));
-        return { ...noFacts(), publishes: verb === 'release' && action === 'publish' };
+        const publishes = verb === 'release' && action === 'publish';
+        return {
+            ...noFacts(),
+            publishes,
+            livePublishes: publishes && !isDryRun({ words: rest }),
+            runsOther: true
+        };
     }
     if (name === 'node') {
-        return { ...noFacts(), runsCode: !runsOwnActionScript(rest) && !onlyReportsVersion(rest) };
+        const runs = !runsOwnActionScript(rest) && !onlyReportsVersion(rest);
+        return { ...noFacts(), runsCode: runs, runsOther: runs };
     }
     if (name === 'make')
-        return { ...noFacts(), runsCode: true };
-    return noFacts();
+        return { ...noFacts(), runsCode: true, runsOther: true };
+    // Anything else is code until proven inert: an unknown tool, a path, a variable or an expression.
+    return { ...noFacts(), runsOther: first.includes('/') || !INERT_COMMANDS.has(first) };
 };
 /**
  * Stands in for a composite action's own directory in its shell text, so a
@@ -9961,6 +10124,8 @@ const TEST_SUBCOMMANDS = new Set(['test', 't', 'install-test', 'it']);
  * `rebuild` runs the install lifecycle scripts of every workspace package, like an install, and does not
  * honour the `--ignore-scripts` of an earlier install: `npm install --ignore-scripts && npm rebuild` runs them.
  */
+/** The installs that add dependencies and nothing else; `install-test` also runs the tests. */
+const CONFINED_INSTALLS = new Set(['install', 'i', 'ci', 'add']);
 const REBUILD_SUBCOMMANDS = new Set(['rebuild', 'rb']);
 const firstWord = (tokens) => tokens.find((t) => !t.startsWith('-'));
 /** `<runner> [flags] <command ...>`: runs another command, which is repository code unless it only publishes. */
@@ -9979,24 +10144,38 @@ const classifyExec = ({ rest, dirs, depth, runner }) => {
     }
     const inner = rest.slice(index);
     if (inner.length === 0)
-        return { ...noFacts(), runsCode: true, registryRunners: own };
+        return { ...noFacts(), runsCode: true, runsOther: true, registryRunners: own };
     const facts = classify({ words: inner, dirs, depth: depth + 1 });
     return {
         publishes: facts.publishes,
+        livePublishes: facts.livePublishes,
+        fileWrites: [],
         runsCode: !facts.publishes || facts.tooDeep === true,
+        runsOther: true,
+        runsOtherCode: false,
         scripts: facts.scripts,
         registryRunners: [...own, ...facts.registryRunners],
         runnerSites: [],
         ...(facts.tooDeep ? { tooDeep: true } : {})
     };
 };
-const classifyManager = ({ manager, rest, dirs, depth }) => {
-    const facts = noFacts();
+const classifyManager = (params) => {
+    const facts = classifyManagerWords(params);
+    return {
+        ...facts,
+        livePublishes: facts.publishes && !isDryRun({ words: params.rest })
+    };
+};
+const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
+    // Every package-manager command may run code; only a confined install (and `config get`) clears it below.
+    const facts = { ...noFacts(), runsOther: true };
     const flagDirs = [];
     let wide = false;
     const words = [];
     let global = false;
     let ignoreScripts = false;
+    let ignorePnpmfile = false;
+    let pnpmfileOverridden = false;
     let overridden = false;
     let subIndex = -1;
     for (let index = 0; index < rest.length; index += 1) {
@@ -10009,8 +10188,17 @@ const classifyManager = ({ manager, rest, dirs, depth }) => {
                 ignoreScripts = true;
             if (IGNORE_SCRIPTS_OVERRIDE_FLAG.test(token))
                 overridden = true;
+            if (IGNORE_PNPMFILE_FLAG.test(token))
+                ignorePnpmfile = true;
+            if (IGNORE_PNPMFILE_OVERRIDE_FLAG.test(token))
+                pnpmfileOverridden = true;
             // `--ignore-scripts false` as two words turns the flag off in npm and pnpm; a value that is not a
             // plain word (`$X`, a substitution) is not known to be `true`, so it is read too.
+            if (token === '--ignore-pnpmfile') {
+                const next = rest[index + 1] ?? '';
+                if (IGNORE_SCRIPTS_OFF_VALUE.test(next) || isShellBuilt(next))
+                    pnpmfileOverridden = true;
+            }
             if (token === '--ignore-scripts') {
                 const next = rest[index + 1] ?? '';
                 if (IGNORE_SCRIPTS_OFF_VALUE.test(next) || isShellBuilt(next))
@@ -10027,6 +10215,9 @@ const classifyManager = ({ manager, rest, dirs, depth }) => {
                 flagDirs.push(value);
             continue;
         }
+        // A function's forwarded arguments (`pnpm "$@" install`) are the caller's flags, not a subcommand.
+        if (/^["']?\$[@*]["']?$/.test(token))
+            continue;
         if (words.length === 0)
             subIndex = index;
         words.push(token);
@@ -10041,6 +10232,8 @@ const classifyManager = ({ manager, rest, dirs, depth }) => {
     if (sub === undefined) {
         // A bare `yarn` installs dependencies, and with them runs the lifecycle scripts of every workspace package.
         facts.runsCode = manager === 'yarn';
+        // Yarn runs the repository's own `yarnPath` release and plugins on every command, so it is never confined.
+        facts.runsOther = true;
         if (manager === 'yarn' && !ignoreScripts)
             for (const name of ['install', 'prepare'])
                 facts.scripts.push({ name, optional: true, dirs: where, wide: true });
@@ -10048,6 +10241,11 @@ const classifyManager = ({ manager, rest, dirs, depth }) => {
     }
     if (sub === 'foreach' || sub === 'workspaces')
         wide = true;
+    // `npm config get` and `list` only read settings; any other form (`set`, in any flag order) can write the token to a file.
+    if (sub === 'config' && (manager === 'npm' || manager === 'pnpm')) {
+        facts.runsOther = !['get', 'list', 'ls'].includes(second ?? '');
+        return facts;
+    }
     if (isPublish(sub)) {
         facts.publishes = true;
         return facts;
@@ -10091,10 +10289,17 @@ const classifyManager = ({ manager, rest, dirs, depth }) => {
     if (sub === 'global')
         return facts;
     if (CODE_SUBCOMMANDS.has(sub) || CODE_SCRIPTS.test(sub)) {
-        // A global install puts a tool on the machine; it does not install the repository's dependencies.
+        // A global install runs the installed package's own lifecycle scripts, so the token can reach code
+        // (`runsOther` stays on); it installs none of the repository's dependencies, so `runsCode` stays off.
         if (INSTALL_SUBCOMMANDS.has(sub) && global)
             return facts;
         facts.runsCode = true;
+        // An install that reads neither lifecycle scripts nor (for pnpm) the pnpmfile cannot reach the token.
+        // Only npm and pnpm are known to honour that; any other manager is never confined.
+        if (CONFINED_INSTALLS.has(sub) &&
+            ignoreScripts &&
+            (manager === 'npm' || (manager === 'pnpm' && ignorePnpmfile && !pnpmfileOverridden)))
+            facts.runsOther = false;
         const hooks = [
             ...(TEST_SUBCOMMANDS.has(sub) ? ['test'] : []),
             // `--ignore-scripts` (or its environment form) means the install runs no lifecycle script at all.
@@ -10354,13 +10559,173 @@ const takesCommandStrings = (segment) => {
     }
     return false;
 };
+const HARMLESS_REDIRECT_TARGET = /^\$\{?GITHUB_STEP_SUMMARY\}?$|^\/dev\/(?:null|stderr|stdout)$/;
+/**
+ * The files an unquoted `>`, `>>`, `>|` or `&>` in the command writes to, other than `/dev/null`,
+ * stderr, stdout or the step summary. A descriptor copy (`2>&1`) and a process substitution (`>(`) are not files.
+ */
+const redirectTargets = (segment) => {
+    const targets = [];
+    let quote = '';
+    for (let at = 0; at < segment.length; at += 1) {
+        const char = segment[at] ?? '';
+        if (quote !== '') {
+            if (char === '\\' && quote === '"')
+                at += 1;
+            else if (char === quote)
+                quote = '';
+            continue;
+        }
+        if (char === '\\')
+            at += 1;
+        else if (char === '"' || char === "'")
+            quote = char;
+        else if (char === '>') {
+            let end = at + 1;
+            if (segment[end] === '>' || segment[end] === '|')
+                end += 1;
+            if (segment[end] === '(') {
+                at = end;
+                continue;
+            }
+            if (segment[end] === '&') {
+                // `>&2` and `>&-` copy or close a descriptor; `>& file` and `>&file` write stdout and stderr to a file.
+                let probe = end + 1;
+                while (segment[probe] === ' ' || segment[probe] === '\t')
+                    probe += 1;
+                let word = '';
+                while (probe < segment.length && !/\s/.test(segment[probe] ?? ''))
+                    word += segment[probe++];
+                if (/^(?:\d+-?|-)$/.test(word)) {
+                    at = end;
+                    continue;
+                }
+                end += 1;
+            }
+            while (segment[end] === ' ' || segment[end] === '\t')
+                end += 1;
+            let target = '';
+            while (end < segment.length && !/\s/.test(segment[end] ?? ''))
+                target += segment[end++];
+            if (!HARMLESS_REDIRECT_TARGET.test(unquote(target)))
+                targets.push(unquote(target));
+            at = end;
+        }
+    }
+    return targets;
+};
+/** Names a text defines as shell functions (`name() {`, `function name`), which are inert where called: their bodies are read as commands. */
+const definedFunctions = (text) => {
+    const names = new Set();
+    const patterns = [
+        /(?:^|[\n;&|{(])[ \t]*(?:function[ \t]+)?([A-Za-z_][\w:.-]*)[ \t]*\([ \t]*\)/g,
+        /(?:^|[\n;&|{(])[ \t]*function[ \t]+([A-Za-z_][\w:.-]*)/g
+    ];
+    for (const pattern of patterns)
+        for (const match of text.matchAll(pattern)) {
+            const name = match[1] ?? '';
+            if (!PACKAGE_MANAGERS.has(name) && !BINARY_RUNNERS.has(name))
+                names.add(name);
+        }
+    return names;
+};
+/** Words that may stand before `trap` without changing that it is the command: wrappers, keywords, `!` and a brace or paren. */
+const TRAP_PREFIX = new Set([
+    'command',
+    'builtin',
+    'time',
+    'exec',
+    'env',
+    'nohup',
+    '!',
+    '{',
+    '(',
+    ...SHELL_KEYWORDS
+]);
+/**
+ * True when a command is a `trap` whose handler may run code the check does not read. `trap` is found
+ * through quoting, a backslash, and wrappers; the handler is inert only when it is `-`, an empty string,
+ * a function the text defines, or one whole quoted literal with no substitution or variable (its text is
+ * read as commands elsewhere). Anything else fails closed.
+ */
+const trapHandlerIsRisky = ({ segment, functions }) => {
+    const raw = splitWords(segment.trim());
+    const bare = (word) => word.replace(/["'\\]/g, '');
+    let at = 0;
+    while (at < raw.length) {
+        const word = raw[at] ?? '';
+        // A `trap` glued to an opening parenthesis or brace (`(trap`) is still the command; the glued form
+        // then fails the exact-spelling test below.
+        if (bare(word).replace(/^[({]+/, '') === 'trap')
+            break;
+        if (!(shell_commands_ASSIGNMENT.test(word) || TRAP_PREFIX.has(bare(word)) || /^[({]/.test(word)))
+            return false;
+        at += 1;
+    }
+    if (at >= raw.length)
+        return false;
+    // A `trap` written with quotes or a backslash is not seen by the readers of quoted command strings.
+    if (raw[at] !== 'trap')
+        return true;
+    // The handler is the next shell word, which may hold spaces inside quotes.
+    const readWord = (from) => {
+        let out = '';
+        let quote = '';
+        let i = from;
+        while (i < rest.length && /\s/.test(rest[i] ?? ''))
+            i += 1;
+        for (; i < rest.length; i += 1) {
+            const ch = rest[i] ?? '';
+            if (quote === '' && /\s/.test(ch))
+                break;
+            if (quote === '' && (ch === '"' || ch === "'"))
+                quote = ch;
+            else if (quote === ch)
+                quote = '';
+            else if (ch === '\\' && quote !== "'") {
+                out += ch + (rest[i + 1] ?? '');
+                i += 1;
+                continue;
+            }
+            out += ch;
+        }
+        return out;
+    };
+    const rest = raw.slice(at + 1).join(' ');
+    let handler = readWord(0);
+    if (handler === '--')
+        handler = readWord(rest.indexOf('--') + 2);
+    if (handler === '' || handler === '-' || handler === '-p' || handler === '-l')
+        return false;
+    if (functions.has(handler))
+        return false;
+    return !(/^'[^']*'$/.test(handler) || /^"[^"$`\\]*"$/.test(handler));
+};
+const CASE_OPEN = /(?:^|[;&|\s])case\s.*\sin(?:\s|$)/;
+const CASE_CLOSE = /(?:^|[;\s])esac\b/;
+const CASE_PATTERN = /^[ \t]*\(?[\w.*?[\]"'$@:/=-]+(?:[ \t]*\|[ \t]*[\w.*?[\]"'$@:/=-]+)*\)[ \t]*/;
+/** Drops the `pattern)` label of each `case` arm, so a pattern word is not read as a command. Only inside `case ... esac`. */
+const stripCasePatterns = (text) => {
+    let depth = 0;
+    return text
+        .split('\n')
+        .map((line) => {
+        const labelled = depth > 0 ? line.replace(CASE_PATTERN, '') : line;
+        if (CASE_OPEN.test(line))
+            depth += 1;
+        if (CASE_CLOSE.test(line))
+            depth = Math.max(0, depth - 1);
+        return labelled;
+    })
+        .join('\n');
+};
 /**
  * Reads normalized shell text command by command. `baseDirs` are the directories
  * the step already runs in (its `working-directory`); a `cd` earlier in the same
  * text adds to them. `prose` is for a text that is mostly a sentence (a pull-request body): its
  * backticks mark code rather than run it.
  */
-const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, prose = false, depth = 0 }) => {
+const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, prose = false, depth = 0, publishingScript }) => {
     if (depth > MAX_DEPTH)
         return tooDeepFacts();
     const facts = noFacts();
@@ -10372,7 +10737,9 @@ const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, pros
         for (const name of names)
             source = source.replace(new RegExp(`\\$(?:\\{${name}\\}|${name}(?![A-Za-z0-9_]))`, 'g'), ACTION_PATH_MARK);
     }
-    for (const segment of splitSegments({ text: normalizeShell(source), prose })) {
+    const normalized = stripCasePatterns(normalizeShell(source));
+    const functions = definedFunctions(normalized);
+    for (const segment of splitSegments({ text: normalized, prose })) {
         const words = commandWords(segment);
         if (words.length === 0)
             continue;
@@ -10381,7 +10748,20 @@ const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, pros
             continue;
         }
         const dirs = [...(cwd === undefined ? [] : [cwd]), ...baseDirs];
+        const head = (words[0] ?? '').replace(/\(\)?$/, '');
+        if (functions.has(head))
+            continue;
         const found = classify({ words, dirs });
+        if (trapHandlerIsRisky({ segment, functions }))
+            found.runsOther = true;
+        found.runsOtherCode =
+            found.runsOther &&
+                !found.publishes &&
+                !(publishingScript !== undefined &&
+                    found.scripts.length > 0 &&
+                    found.scripts.every(publishingScript));
+        if (!PACKAGE_MANAGERS.has(stripVersion(basename(head))))
+            found.fileWrites.push(...redirectTargets(segment));
         merge(facts, found);
         for (const runner of found.registryRunners)
             facts.runnerSites.push({ runner, segment });
@@ -10416,8 +10796,10 @@ const toStringList = (value) => {
 const toStringMap = (value) => {
     const out = {};
     if (isRecord(value)) {
+        // A list or mapping input (`run_install: [- args: ...]`) is kept as JSON text so it is not read as empty.
         for (const [key, entry] of Object.entries(value))
-            out[key] = toText(entry);
+            out[key] =
+                typeof entry === 'object' && entry !== null ? JSON.stringify(entry) : toText(entry);
     }
     return out;
 };
@@ -10506,6 +10888,19 @@ const envSecretRefs = (env) => {
                 refs.push({ key, expression });
         }
     }
+    return refs;
+};
+/** Secret references in `container.env` and each `services.<id>.env`, which every step's container or sidecar reads. */
+const containerEnvRefs = (job) => {
+    const refs = [];
+    const container = job['container'];
+    if (isRecord(container))
+        refs.push(...envSecretRefs(container['env']));
+    const services = job['services'];
+    if (isRecord(services))
+        for (const service of Object.values(services))
+            if (isRecord(service))
+                refs.push(...envSecretRefs(service['env']));
     return refs;
 };
 const parseEnvironment = (value) => {
@@ -10605,6 +11000,8 @@ const parseSteps = ({ raw, lines, jobId }) => {
             model.uses = uses;
         if (typeof step['run'] === 'string')
             model.run = step['run'];
+        if (typeof step['shell'] === 'string')
+            model.shell = step['shell'];
         const dir = literalWorkingDirectory(step['working-directory']);
         if (dir !== undefined)
             model.workingDirectory = dir;
@@ -10640,6 +11037,7 @@ const parseJobs = ({ raw, topLevel, topLevelEnv, topLevelDirectory, lines }) => 
             withTypes: toTypeMap(job['with']),
             // Workflow-level `env` reaches every job, so its secret references are held by each of them.
             envSecretRefs: [...topLevelEnv, ...envSecretRefs(job['env'])],
+            containerEnvRefs: containerEnvRefs(job),
             steps: parseSteps({ raw: job['steps'], lines, jobId: id })
         };
         if (typeof job['uses'] === 'string')
@@ -11400,17 +11798,20 @@ const readLocalAction = ({ root, path, calleeContext }) => {
                 !Array.isArray(runs.steps))
                 return { ok: false, reason: 'it is not a composite action, so its code is not read' };
             const steps = runs.steps.map((step) => {
-                const out = { local: false, with: {}, actionPathVars: [] };
+                const out = { local: false, with: {}, env: {}, actionPathVars: [] };
                 if (typeof step !== 'object' || step === null)
                     return out;
                 if ('run' in step && typeof step.run === 'string')
                     out.run = step.run;
+                if ('shell' in step && typeof step.shell === 'string')
+                    out.shell = step.shell;
                 if ('uses' in step && typeof step.uses === 'string') {
                     out.uses = step.uses;
                     out.local = step.uses.startsWith('./');
                 }
                 if ('env' in step && typeof step.env === 'object' && step.env !== null) {
                     for (const [key, value] of Object.entries(step.env)) {
+                        out.env[key] = String(value);
                         if (/github\.action_path|GITHUB_ACTION_PATH/.test(String(value)))
                             out.actionPathVars.push(key);
                     }
@@ -11436,22 +11837,126 @@ const readLocalAction = ({ root, path, calleeContext }) => {
     }
     return { ok: false, reason: 'no `action.yml` was found there' };
 };
+/** Actions that run no repository code and are not given the token to run anything, matched exactly (owner/repo, any ref). */
+const INERT_ACTIONS = new Set([
+    'actions/checkout',
+    'actions/setup-node',
+    'pnpm/action-setup',
+    'actions/upload-artifact',
+    'actions/download-artifact'
+]);
+/** True for a `with:` value that switches an install on (`run_install: true`, or a list of install settings); an expression counts as on. */
+const truthyInput = (value) => value !== undefined && !['', 'false', 'null', '0', 'no'].includes(value.trim().toLowerCase());
+/** `pnpm/action-setup` with `run_install` runs `pnpm install` itself, and with it every lifecycle script. */
+const installsThroughAction = ({ uses, with: withInputs }) => uses !== undefined &&
+    /^pnpm\/action-setup(?:\/[^@]*)?(?:@|$)/i.test(uses.trim()) &&
+    truthyInput(withInputs['run_install']);
+/** A `uses:` value that is code beside a publishing token: anything but an exact match on the list above. */
+const usesIsCode = (raw) => {
+    const match = /^([^/@\s]+\/[^/@\s]+)(?:@\S*)?$/.exec(raw.trim());
+    return match === null || !INERT_ACTIONS.has((match[1] ?? '').toLowerCase());
+};
+/**
+ * True when `pnpm/action-setup`'s `run_install` runs an install that may run lifecycle scripts: anything
+ * truthy, unless it is a list in which every entry carries both `--ignore-scripts` and `--ignore-pnpmfile` in its `args`. An expression
+ * or text that does not parse fails closed.
+ */
+const installRunsScripts = (value) => {
+    if (!truthyInput(value) || value === undefined)
+        return false;
+    if (value.includes('${{'))
+        return true;
+    let parsed;
+    try {
+        parsed = (0,dist/* parse */.qg)(value);
+    }
+    catch {
+        return true;
+    }
+    if (!Array.isArray(parsed) || parsed.length === 0)
+        return true;
+    return !parsed.every((entry) => {
+        const args = entry?.args;
+        const list = Array.isArray(args) ? args : typeof args === 'string' ? args.split(/\s+/) : [];
+        const has = (flag) => list.some((arg) => typeof arg === 'string' && flag.test(arg));
+        // `.pnpmfile.cjs` is repository code pnpm runs at install, so scripts off alone is not inert.
+        return has(/^--ignore-scripts(?:=(?:true|1))?$/) && has(/^--ignore-pnpmfile(?:=(?:true|1))?$/);
+    });
+};
+/** The `with:` inputs of `changesets/action` that hold commands it runs. */
+const CHANGESETS_COMMAND_INPUTS = ['publish', 'publish-script', 'version'];
+/**
+ * Whether an action step is code beside a publishing token. `pnpm/action-setup` is code when its install
+ * may run scripts; `changesets/action` with a `publish` input is the recognised publish step, so it is not
+ * code by itself, but the commands it is given are classified like a `run:` line (`commandsRunCode`); any
+ * other use of it is code.
+ */
+const actionStepIsCode = ({ raw, withInputs, commandsRunCode }) => {
+    if (installsThroughAction({ uses: raw, with: withInputs }))
+        return installRunsScripts(withInputs['run_install']);
+    if (isChangesetsAction(raw) && changesetsPublishesPackages(withInputs))
+        return CHANGESETS_COMMAND_INPUTS.some((key) => {
+            const text = withInputs[key];
+            return text !== undefined && text.trim() !== '' && commandsRunCode(text);
+        });
+    return usesIsCode(raw);
+};
 const isChangesetsAction = (uses) => uses !== undefined && /^changesets\/action@/i.test(uses);
 const changesetsPublishesPackages = (withInputs) => {
     const command = withInputs['publish'] ?? withInputs['publish-script'] ?? '';
     return command.trim() !== '' && !isTagOnly(command);
 };
+/** A write to a file every later step reads: `$GITHUB_ENV` and `$GITHUB_OUTPUT`. */
+const STEP_STATE_WRITE = /\bGITHUB_(?:ENV|OUTPUT)\b/;
+/** Only `bash` and `sh` are read as shell; any other `shell:` (python, pwsh, a custom template) runs text the check cannot parse. */
+const READABLE_SHELL = /^(?:bash|sh)(?:\s|$)/;
+/**
+ * How a step that holds the npm token lets code reach it, or undefined when it does not. Confinement is
+ * an allowlist: the step must run only installs that run no lifecycle script (and, for pnpm, no
+ * `.pnpmfile.cjs`) and a few inert commands, and must write the token to no file, to `$GITHUB_ENV` or to
+ * `$GITHUB_OUTPUT`. Any redirection to a file counts, including to a temporary file: it fails closed.
+ */
+const stepTokenReach = ({ text, baseDirs, shell }) => {
+    if (shell !== undefined && !READABLE_SHELL.test(shell.trim()))
+        return `runs under \`shell: ${shell}\`, which the check cannot read, so it may hand it to any code`;
+    const clean = normalizeShell(text);
+    if (STEP_STATE_WRITE.test(clean))
+        return 'writes to `$GITHUB_ENV` or `$GITHUB_OUTPUT`, which later steps read';
+    const facts = shell_commands_analyzeShell({ text, baseDirs });
+    if (facts.runsOther)
+        return 'hands it to a command that is not an install run with `--ignore-scripts` (and `--ignore-pnpmfile` for pnpm) or a known-inert command';
+    if (facts.fileWrites.length > 0) {
+        // A file the step creates with `mktemp` (or under `$RUNNER_TEMP`) and removes in the same text is private to it.
+        const temp = [
+            ...clean.matchAll(/\b([A-Za-z_]\w*)=["']?(?:\$\(\s*mktemp\b|\$\{?RUNNER_TEMP\b)/g)
+        ].map((m) => m[1] ?? '');
+        const target = (name) => new RegExp(`^\\$(?:${name}\\b|\\{${name}\\})$`);
+        const removed = (name) => new RegExp(`\\brm\\s+(?:-\\S+\\s+)*["']?\\$\\{?${name}\\b`).test(clean);
+        const stray = facts.fileWrites.filter((file) => !temp.some((name) => target(name).test(file) && removed(name)));
+        if (stray.length > 0)
+            return 'redirects output to a file other than a temporary one it removes, where later steps can read the token';
+    }
+    return undefined;
+};
+const referencesInput = ({ step, name }) => {
+    const escaped = name.replace(/[^A-Za-z0-9_-]/g, '');
+    const pattern = new RegExp(`\\binputs\\s*(?:\\.\\s*${escaped}\\b|\\[\\s*['"]${escaped}['"]\\s*\\])|toJSON\\s*\\(\\s*inputs\\s*\\)`);
+    return [step.run ?? '', ...Object.values(step.env), ...Object.values(step.with)].some((text) => pattern.test(text));
+};
 const scanJob = ({ job, env }) => {
     const runs = [];
-    let publishes = false;
+    /** A publish that is not only a dry run; text that names a publish with no dry-run flag counts as live. */
+    let livePublish = false;
     /** Text that only names a publish (printed, or a word that may be a script): a person confirms it. */
     let printedPublish = false;
     let wordPublish = false;
     let tooDeep = false;
     let runsCode = false;
+    let runsOtherCode = false;
     let idToken = false;
     let npmToken = false;
     const unreadable = [];
+    const reach = [];
     const unresolved = new Set();
     const eff = job.effectivePermissions;
     if (eff.all === 'write-all' || eff.scopes['id-token'] === 'write')
@@ -11460,15 +11965,36 @@ const scanJob = ({ job, env }) => {
         npmToken = true;
     if (Object.entries(job.withValues).some(([key, expression]) => isNpmTokenRef({ key, expression })))
         npmToken = true;
+    if (job.envSecretRefs.some(isNpmTokenRef))
+        reach.push({
+            line: job.line,
+            what: 'it is set in the job or workflow `env`, so every step reads it'
+        });
+    if (Object.entries(job.secrets.values).some(([key, expression]) => isNpmTokenRef({ key, expression }))) {
+        npmToken = true;
+        reach.push({
+            line: job.line,
+            what: 'it is passed to a reusable workflow, whose steps the check does not read'
+        });
+    }
+    if (job.containerEnvRefs.some(isNpmTokenRef)) {
+        npmToken = true;
+        reach.push({
+            line: job.line,
+            what: 'it is set in `container.env` or `services.*.env`, so everything in that container reads it'
+        });
+    }
     /**
      * The text-level test over any string a job hands to something that may run it. A word between
      * `pnpm`/`yarn`/`bun` and `publish` that names a package script is decided by that script's body,
      * one level down; any other word leaves a possible publish.
      */
-    const noteText = ({ text, baseDirs, lookup }) => {
+    const noteText = ({ text, baseDirs, lookup, dry = false }) => {
         const hits = textPublishHits(text);
-        if (hits.confirmed)
-            publishes = true;
+        if (hits.confirmed) {
+            if (!dry)
+                livePublish = true;
+        }
         if (hits.printed)
             printedPublish = true;
         for (const { tool, word } of hits.unknownWord) {
@@ -11480,26 +12006,47 @@ const scanJob = ({ job, env }) => {
                 continue;
             }
             for (const body of found.bodies) {
-                if (shell_commands_analyzeShell({ text: body }).publishes)
-                    publishes = true;
-                noteText({ text: body, baseDirs: [], lookup: false });
+                const inner = shell_commands_analyzeShell({ text: body });
+                if (inner.livePublishes)
+                    livePublish = true;
+                noteText({
+                    text: body,
+                    baseDirs: [],
+                    lookup: false,
+                    dry: inner.publishes && !inner.livePublishes
+                });
             }
         }
     };
+    // A script is "the publish" only when every body of that name is nothing but a publish (plus inert
+    // commands); a nested script name or any other command in the body is other code and fails closed.
+    const publishingScript = (ref) => {
+        const { bodies } = env.reader.lookup(ref);
+        return (bodies.length > 0 &&
+            bodies.every((body) => {
+                const inner = shell_commands_analyzeShell({ text: body });
+                return inner.publishes && !inner.runsOtherCode;
+            }));
+    };
+    /** Whether a command an action is given runs other code, judged as a `run:` line is. */
+    const commandsRunCode = (text) => shell_commands_analyzeShell({ text, publishingScript }).runsOtherCode;
     const readShell = ({ text, baseDirs, actionPathVars }) => {
         runs.push(normalizeShell(text));
         const facts = shell_commands_analyzeShell({
             text,
             baseDirs,
-            ...(actionPathVars === undefined ? {} : { actionPathVars })
+            ...(actionPathVars === undefined ? {} : { actionPathVars }),
+            publishingScript
         });
-        if (facts.publishes)
-            publishes = true;
-        noteText({ text, baseDirs, lookup: true });
+        if (facts.livePublishes)
+            livePublish = true;
+        noteText({ text, baseDirs, lookup: true, dry: facts.publishes && !facts.livePublishes });
         if (facts.tooDeep)
             tooDeep = true;
         if (facts.runsCode)
             runsCode = true;
+        if (facts.runsOtherCode)
+            runsOtherCode = true;
         for (const ref of facts.scripts) {
             const found = env.reader.lookup(ref);
             if (!found.defined && ref.optional !== true)
@@ -11507,18 +12054,24 @@ const scanJob = ({ job, env }) => {
             // One level only: the script body itself must hold an explicit publish command.
             for (const body of found.bodies) {
                 const inner = shell_commands_analyzeShell({ text: body });
-                if (inner.publishes)
-                    publishes = true;
-                noteText({ text: body, baseDirs: [], lookup: false });
+                if (inner.livePublishes)
+                    livePublish = true;
+                noteText({
+                    text: body,
+                    baseDirs: [],
+                    lookup: false,
+                    dry: inner.publishes && !inner.livePublishes
+                });
                 if (inner.tooDeep)
                     tooDeep = true;
             }
         }
     };
     const readInput = (value, baseDirs) => {
-        if (shell_commands_analyzeShell({ text: value, baseDirs }).publishes)
-            publishes = true;
-        noteText({ text: value, baseDirs, lookup: true });
+        const facts = shell_commands_analyzeShell({ text: value, baseDirs });
+        if (facts.livePublishes)
+            livePublish = true;
+        noteText({ text: value, baseDirs, lookup: true, dry: facts.publishes && !facts.livePublishes });
     };
     for (const step of job.steps) {
         const dir = step.workingDirectory ?? job.workingDirectory;
@@ -11528,13 +12081,39 @@ const scanJob = ({ job, env }) => {
             // A token written straight into a command (for example an `.npmrc` line) is still a credential.
             if (mentionsNpmSecret(step.run))
                 npmToken = true;
+            if (step.envSecretRefs.some(isNpmTokenRef) ||
+                Object.entries(step.with).some(([key, expression]) => isNpmTokenRef({ key, expression })) ||
+                mentionsNpmSecret(step.run)) {
+                const what = stepTokenReach({
+                    text: step.run,
+                    baseDirs,
+                    ...(step.shell === undefined ? {} : { shell: step.shell })
+                });
+                if (what !== undefined)
+                    reach.push({ line: step.line, what: `step at line ${step.line} ${what}` });
+            }
         }
+        // An action step that is not a readable local action runs code the check cannot see (and
+        // `actions/setup-node` exports its `NODE_AUTH_TOKEN` to every later step), so a token it receives is a reach.
+        if (step.uses !== undefined &&
+            !step.uses.local &&
+            (step.envSecretRefs.some(isNpmTokenRef) ||
+                Object.entries(step.with).some(([key, expression]) => isNpmTokenRef({ key, expression }))))
+            reach.push({
+                line: step.line,
+                what: `step at line ${step.line} hands it to the action \`${step.uses.raw}\`, whose code the check does not read`
+            });
+        if (step.uses !== undefined &&
+            !step.uses.local &&
+            actionStepIsCode({ raw: step.uses.raw, withInputs: step.with, commandsRunCode }))
+            runsOtherCode = true;
         if (step.envSecretRefs.some(isNpmTokenRef))
             npmToken = true;
         if (Object.entries(step.with).some(([key, expression]) => isNpmTokenRef({ key, expression })))
             npmToken = true;
-        if (isChangesetsAction(step.uses?.raw) && changesetsPublishesPackages(step.with))
-            publishes = true;
+        if (isChangesetsAction(step.uses?.raw) && changesetsPublishesPackages(step.with)) {
+            livePublish = true;
+        }
         // A string handed to an action as an input can be a command the action runs (a retry wrapper's `command`).
         if (step.uses !== undefined)
             for (const value of Object.values(step.with))
@@ -11551,22 +12130,49 @@ const scanJob = ({ job, env }) => {
             }
             if (env.calleeContext &&
                 external_node_path_namespaceObject.posix.normalize(step.uses.path.replace(/^\.\//, '')) ===
-                    `${CALLEE_CHECKOUT_PREFIX}${CALLEE_PUBLISH_ACTION}`)
-                publishes = true;
+                    `${CALLEE_CHECKOUT_PREFIX}${CALLEE_PUBLISH_ACTION}`) {
+                livePublish = true;
+            }
             // Only an action that does not come from the repository under review has its own
             // directory outside what the change can alter; in a reviewed repository the
             // action's directory is repository code like any other.
             const external = env.calleeContext &&
                 external_node_path_namespaceObject.posix.normalize(step.uses.path.replace(/^\.\//, '')).startsWith(CALLEE_CHECKOUT_PREFIX);
+            const outerEnvToken = step.envSecretRefs.some(isNpmTokenRef);
+            const tokenInputs = Object.entries(step.with)
+                .filter(([key, expression]) => isNpmTokenRef({ key, expression }))
+                .map(([key]) => key);
             for (const inner of read.steps) {
+                // The token reaches an action step through the calling step's `env`, or by naming the input that carries it.
+                if (outerEnvToken || tokenInputs.some((name) => referencesInput({ step: inner, name }))) {
+                    const what = inner.run !== undefined
+                        ? stepTokenReach({
+                            text: inner.run,
+                            baseDirs: [],
+                            ...(inner.shell === undefined ? {} : { shell: inner.shell })
+                        })
+                        : inner.uses !== undefined
+                            ? `hands it to the action \`${inner.uses}\`, whose code the check does not read`
+                            : undefined;
+                    if (what !== undefined)
+                        reach.push({
+                            line: step.line,
+                            what: `a step of the local action \`${step.uses.raw}\` (used at line ${step.line}) ${what}`
+                        });
+                }
                 if (inner.run !== undefined)
                     readShell({
                         text: inner.run,
                         baseDirs: [],
                         ...(external ? { actionPathVars: inner.actionPathVars } : {})
                     });
-                if (isChangesetsAction(inner.uses) && changesetsPublishesPackages(inner.with))
-                    publishes = true;
+                if (isChangesetsAction(inner.uses) && changesetsPublishesPackages(inner.with)) {
+                    livePublish = true;
+                }
+                if (inner.uses !== undefined &&
+                    !inner.local &&
+                    actionStepIsCode({ raw: inner.uses, withInputs: inner.with, commandsRunCode }))
+                    runsOtherCode = true;
                 if (inner.uses !== undefined)
                     for (const value of Object.values(inner.with))
                         readInput(value, []);
@@ -11576,7 +12182,8 @@ const scanJob = ({ job, env }) => {
     // A publish the text names with an unknown word is, in a job with an npm token, still a publish for
     // the token rules; without one it is a possible publish for a person to confirm. Printed text
     // never classifies a job.
-    const confirmed = publishes || (wordPublish && npmToken);
+    // A dry run or preview is not a publish: a job whose only publish is one is not a publishing job.
+    const confirmed = livePublish || (wordPublish && npmToken);
     return {
         jobId: job.id,
         runText: runs.join('\n'),
@@ -11584,9 +12191,12 @@ const scanJob = ({ job, env }) => {
         holdsIdToken: idToken,
         holdsNpmToken: npmToken,
         runsPublishCommand: confirmed,
+        runsLivePublish: livePublish || (wordPublish && npmToken),
         possiblePublish: (printedPublish || wordPublish) && !confirmed && idToken,
         commandTooDeep: tooDeep,
         runsRepositoryCode: runsCode,
+        runsOtherCode,
+        npmTokenReach: npmToken ? reach : [],
         unreadableActions: unreadable,
         unresolvedScripts: [...unresolved]
     };
@@ -11719,7 +12329,9 @@ const PUBLISHER_WAIVABLE_RULES = (/* unused pure expression or super */ null && 
     // Waivable for now; move it to the never-waivable list if a publishing dispatch is ever disallowed outright.
     'publisher/publishing-dispatch',
     'publisher/unreadable-local-action',
-    'publisher/possible-publish'
+    'publisher/possible-publish',
+    // Waivable: whether the token can publish is not visible from the repository, so a code owner confirms its scope.
+    'publisher/npm-token-unconfined'
 ]));
 /**
  * Rules no marker may waive: the publishing credential in a job that runs
@@ -11735,6 +12347,7 @@ const UNCLASSIFIED_ID_TOKEN_RULE = 'publisher/unclassified-id-token';
 const POSSIBLE_PUBLISH_RULE = 'publisher/possible-publish';
 const UNREADABLE_LOCAL_ACTION_RULE = 'publisher/unreadable-local-action';
 const UNCLASSIFIED_NPM_TOKEN_RULE = 'publisher/unclassified-npm-token';
+const NPM_TOKEN_UNCONFINED_RULE = 'publisher/npm-token-unconfined';
 const finding = ({ ruleId, model, line, message, severity = 'error' }) => ({ ruleId, file: model.file, line, message, severity });
 /** True when the shell text installs dependencies, runs a build, test or lint script, or runs a repository tool. */
 const runsRepositoryCode = (runText) => analyzeShell({ text: runText }).runsCode;
@@ -11766,7 +12379,10 @@ const splitFindings = (params) => {
         }));
     }
     for (const { job, info } of publishingJobs(scan)) {
-        if (info.runsRepositoryCode) {
+        // A long-lived npm token is judged by the same allowlist as confinement: any command the allowlist
+        // does not clear counts as repository code, besides the publish command itself.
+        if (info.runsRepositoryCode ||
+            (info.holdsNpmToken && info.runsLivePublish && info.runsOtherCode)) {
             // The token and the OIDC credential each have their own never-waivable id, so a marker for
             // another condition (the permissions rules, say) can never silence either.
             const idToken = holdsIdToken(job);
@@ -11774,7 +12390,7 @@ const splitFindings = (params) => {
                 ruleId: idToken ? 'publisher/id-token-with-code' : 'publisher/token-with-code',
                 model,
                 line: job.line,
-                message: `Job \`${job.id}\` holds the publishing credential and must not run a dependency install, build, test or lint command; run those in an earlier job and pass the result as an artifact.${info.commandTooDeep ? ' A command in it nests wrappers more deeply than the check reads, so it is treated as one that runs code.' : ''}`
+                message: `Job \`${job.id}\` publishes with ${idToken ? 'the `id-token: write` credential' : 'a long-lived npm token'} and must not also run a dependency install, build, test or lint command; run those in an earlier job and pass the result as an artifact.${info.commandTooDeep ? ' A command in it nests wrappers more deeply than the check reads, so it is treated as one that runs code.' : ''}`
             }));
         }
         if (job.defaultTokenPermissions) {
@@ -11973,7 +12589,20 @@ const unclassifiedNotices = ({ params, jobs }) => jobs
             message: `Job \`${job.id}\` holds \`id-token: write\` but is not recognised as a release job; confirm it does not publish a package.${unresolvedNote(info)}`
         }));
     }
-    if (info?.holdsNpmToken) {
+    if (info?.holdsNpmToken && info.npmTokenReach.length > 0) {
+        const shown = info.npmTokenReach
+            .slice(0, 3)
+            .map(({ what }) => what)
+            .join('; ');
+        const more = info.npmTokenReach.length > 3 ? `; and ${info.npmTokenReach.length - 3} more` : '';
+        out.push(finding({
+            ruleId: NPM_TOKEN_UNCONFINED_RULE,
+            model: params.model,
+            line: job.line,
+            message: `Job \`${job.id}\` holds an npm token that code in the job can reach: ${shown}${more}. The check cannot see whether the token can publish. Pass it only to an install run with \`--ignore-scripts\` (and \`--ignore-pnpmfile\` for pnpm), or add a code-owner-reviewed \`release-conformance-exception\` marker for \`${NPM_TOKEN_UNCONFINED_RULE}\` whose reason names who confirmed the token's scope and where.${unresolvedNote(info)}`
+        }));
+    }
+    else if (info?.holdsNpmToken) {
         out.push(finding({
             ruleId: UNCLASSIFIED_NPM_TOKEN_RULE,
             model: params.model,
@@ -12010,7 +12639,11 @@ const checkUnclassifiedJobs = (params) => [
     ...unclassifiedNotices({ params, jobs: params.model.jobs })
 ];
 const checkBespokePublisher = (params) => {
-    const publishing = new Set(publishingJobs(params.scan).map(({ job }) => job.id));
+    // A job that only runs a dry-run publish is still scanned for a reachable token: adding `--dry-run` to a
+    // leaking job must not remove the finding.
+    const publishing = new Set(publishingJobs(params.scan)
+        .filter(({ info }) => info.runsLivePublish)
+        .map(({ job }) => job.id));
     return [
         ...splitFindings(params),
         ...cacheFindings(params),
@@ -12097,12 +12730,6 @@ const isPinnedClaudeAction = (uses) => uses !== undefined &&
     uses.repo === 'claude-code-action' &&
     uses.path === '' &&
     /^[0-9a-f]{40}$/i.test(uses.ref);
-/** True for a `with:` value that switches an install on (`run_install: true`, or a list of install settings). */
-const truthyInput = (value) => value !== undefined && !['', 'false', 'null', '0', 'no'].includes(value.trim().toLowerCase());
-/** `pnpm/action-setup` with `run_install` runs `pnpm install` itself, and with it every lifecycle script. */
-const installsThroughAction = (step) => step.uses !== undefined &&
-    /^pnpm\/action-setup(?:\/|$)/i.test(`${step.uses.owner}/${step.uses.repo}${step.uses.path === '' ? '' : `/${step.uses.path}`}`) &&
-    truthyInput(step.with['run_install']);
 const GITHUB_TOKEN_ONLY = /^\$\{\{\s*(?:secrets\s*\.\s*GITHUB_TOKEN|github\s*\.\s*token)\s*\}\}$/i;
 /**
  * True when the text reads any secret other than the workflow's own `GITHUB_TOKEN`, by name or
@@ -12368,7 +12995,7 @@ const checkRegistryRunners = ({ scan, repository }) => {
                     prose: PROSE_KEY.test(key),
                     claudeArgs: key === 'claude_args' && isPinnedClaudeAction(step.uses)
                 }));
-            if (installsThroughAction(step))
+            if (installsThroughAction({ uses: step.uses?.raw, with: step.with }))
                 hits.push(...runnersIn({ text: 'pnpm install', baseDirs, reader, credential }));
         }
         return hits;

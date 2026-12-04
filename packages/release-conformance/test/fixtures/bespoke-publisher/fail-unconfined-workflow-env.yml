@@ -1,0 +1,14 @@
+name: npm token in workflow env reaches every job
+on:
+  push:
+    branches: [main]
+permissions: {}
+env:
+  NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - run: pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile

@@ -39,7 +39,10 @@ const toStringList = (value: unknown): string[] | undefined => {
 const toStringMap = (value: unknown): Record<string, string> => {
   const out: Record<string, string> = {};
   if (isRecord(value)) {
-    for (const [key, entry] of Object.entries(value)) out[key] = toText(entry);
+    // A list or mapping input (`run_install: [- args: ...]`) is kept as JSON text so it is not read as empty.
+    for (const [key, entry] of Object.entries(value))
+      out[key] =
+        typeof entry === 'object' && entry !== null ? JSON.stringify(entry) : toText(entry);
   }
   return out;
 };
@@ -149,6 +152,18 @@ const envSecretRefs = (env: unknown): EnvSecretRef[] => {
         refs.push({ key, expression });
     }
   }
+  return refs;
+};
+
+/** Secret references in `container.env` and each `services.<id>.env`, which every step's container or sidecar reads. */
+const containerEnvRefs = (job: Record<string, unknown>): EnvSecretRef[] => {
+  const refs: EnvSecretRef[] = [];
+  const container = job['container'];
+  if (isRecord(container)) refs.push(...envSecretRefs(container['env']));
+  const services = job['services'];
+  if (isRecord(services))
+    for (const service of Object.values(services))
+      if (isRecord(service)) refs.push(...envSecretRefs(service['env']));
   return refs;
 };
 
@@ -265,6 +280,7 @@ const parseSteps = ({
     };
     if (uses) model.uses = uses;
     if (typeof step['run'] === 'string') model.run = step['run'];
+    if (typeof step['shell'] === 'string') model.shell = step['shell'];
     const dir = literalWorkingDirectory(step['working-directory']);
     if (dir !== undefined) model.workingDirectory = dir;
     return model;
@@ -311,6 +327,7 @@ const parseJobs = ({
       withTypes: toTypeMap(job['with']),
       // Workflow-level `env` reaches every job, so its secret references are held by each of them.
       envSecretRefs: [...topLevelEnv, ...envSecretRefs(job['env'])],
+      containerEnvRefs: containerEnvRefs(job),
       steps: parseSteps({ raw: job['steps'], lines, jobId: id })
     };
     if (typeof job['uses'] === 'string') model.uses = parseUses(job['uses']);

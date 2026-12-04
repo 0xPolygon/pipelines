@@ -1,0 +1,15 @@
+name: token publisher through a release tool
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec semantic-release
