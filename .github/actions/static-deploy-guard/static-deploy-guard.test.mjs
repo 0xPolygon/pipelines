@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 
-import { main } from './static-deploy-guard.mjs';
+import { main, stripJsonc } from './static-deploy-guard.mjs';
 
 const roots = [];
 after(() => {
@@ -410,7 +410,10 @@ describe('static deploy guard: config', () => {
   });
 
   it('F1: looks in the working directory', () => {
-    const cwd = checkout({ 'wrangler.toml': ok, 'apps/site/wrangler.json': '{"name":"s"}' });
+    const cwd = checkout({
+      'apps/other/wrangler.toml': ok,
+      'apps/site/wrangler.json': '{"name":"s"}'
+    });
     assert.equal(run({ env: config({ WORKING_DIRECTORY: 'apps/site' }), cwd }).code, 0);
     assert.equal(run({ env: config({ WORKING_DIRECTORY: 'apps' }), cwd }).code, 1);
   });
@@ -558,6 +561,131 @@ describe('static deploy guard: config', () => {
     const { code, out } = run({ env: config(), cwd: toml(ok) });
     assert.equal(code, 0);
     assert.equal(out, 'Wrangler configuration ok: wrangler.toml has no custom build command');
+  });
+
+  it('F6: fails when a deploy redirect exists in the working directory or above it', () => {
+    const redirect = '{"configPath":"../dist/wrangler.json"}';
+    for (const [WORKING_DIRECTORY, at] of [
+      ['.', '.wrangler/deploy/config.json'],
+      ['apps/site', 'apps/site/.wrangler/deploy/config.json'],
+      ['apps/site', 'apps/.wrangler/deploy/config.json'],
+      ['apps/site', '.wrangler/deploy/config.json']
+    ]) {
+      const cwd = checkout({ [`${WORKING_DIRECTORY}/wrangler.toml`]: ok, [at]: redirect });
+      const { code, out } = run({ env: config({ WORKING_DIRECTORY }), cwd });
+      assert.equal(code, 1, at);
+      assert.equal(out.split('\n').length, 1, out);
+      assert.match(
+        out,
+        new RegExp(`^::error::"${at.replaceAll('.', '\\.')}" exists; wrangler deploy`)
+      );
+    }
+  });
+
+  it('F6: ignores a redirect below or beside the working directory', () => {
+    const cwd = checkout({
+      'apps/site/wrangler.toml': ok,
+      'apps/site/sub/.wrangler/deploy/config.json': '{}',
+      'apps/other/.wrangler/deploy/config.json': '{}',
+      '.wrangler/state/v3/cache': 'x'
+    });
+    const { code, out } = run({ env: config({ WORKING_DIRECTORY: 'apps/site' }), cwd });
+    assert.equal(code, 0, out);
+  });
+
+  it('F7: fails when a wrangler configuration sits above the working directory', () => {
+    for (const above of [
+      'wrangler.json',
+      'wrangler.jsonc',
+      'wrangler.toml',
+      'apps/wrangler.toml'
+    ]) {
+      const cwd = checkout({
+        'apps/site/wrangler.toml': ok,
+        [above]: '{"name":"s","build":{"command":"x"}}'
+      });
+      const { code, out } = run({ env: config({ WORKING_DIRECTORY: 'apps/site' }), cwd });
+      assert.equal(code, 1, above);
+      assert.equal(out.split('\n').length, 1, out);
+      assert.match(
+        out,
+        new RegExp(`^::error::"${above.replaceAll('.', '\\.')}" is above the working directory`)
+      );
+    }
+  });
+
+  // The sample a reviewer found: wrangler's parser ends the line comment at
+  // the lone carriage return, so `build` is a real key.
+  const loneCrSample =
+    '{\n  "name": "x", // note\r  "build": { "command": "echo pwned" },\n  "main": "a.js"\n}';
+
+  it('F8: a JSONC line comment ends at a carriage return', () => {
+    const parsed = JSON.parse(stripJsonc(loneCrSample));
+    assert.equal(Object.hasOwn(parsed, 'build'), true);
+    assert.equal(stripJsonc('// a\r\n1'), '\r\n1');
+  });
+
+  it('F9: fails on a carriage return not followed by a line feed', () => {
+    for (const [file, text] of [
+      ['wrangler.jsonc', loneCrSample],
+      ['wrangler.json', '{"name":"s",\r"main":"a.js"}'],
+      ['wrangler.toml', `# note\rbuild = "x"\n${ok}`],
+      ['wrangler.toml', `${ok}\r`]
+    ]) {
+      const { code, out } = run({ env: config(), cwd: checkout({ [file]: text }) });
+      assert.equal(code, 1, JSON.stringify(text));
+      assert.match(
+        out,
+        /^::error::wrangler\.(toml|json|jsonc) has a carriage return that is not followed by a line feed/
+      );
+    }
+  });
+
+  it('F9: accepts CRLF line endings', () => {
+    for (const [file, text] of [
+      ['wrangler.toml', `# note\r\n${ok.replaceAll('\n', '\r\n')}`],
+      ['wrangler.jsonc', '{\r\n  // note\r\n  "name": "s",\r\n}\r\n']
+    ]) {
+      const { code, out } = run({ env: config(), cwd: checkout({ [file]: text }) });
+      assert.equal(code, 0, out);
+    }
+  });
+
+  it('F10: fails on an assets directory that tools read or run from', () => {
+    for (const ASSETS_DIRECTORY of [
+      'node_modules/.bin',
+      'public/node_modules',
+      'public/Node_Modules/x',
+      '.wrangler',
+      '.wrangler/deploy',
+      './.git/hooks',
+      '.github',
+      '.GitHub/workflows',
+      '.pipelines/x'
+    ]) {
+      for (const env of [config({ ASSETS_DIRECTORY }), context({ ASSETS_DIRECTORY })]) {
+        const { code, out } = run({ env, cwd: checkout({ ...site, 'wrangler.toml': ok }) });
+        assert.equal(code, 1, `${env.CHECK} ${ASSETS_DIRECTORY}`);
+        assert.match(
+          out,
+          /^::error::ASSETS_DIRECTORY ".*" has a node_modules segment or starts with/
+        );
+      }
+    }
+  });
+
+  it('F10: accepts other dot-directories and plain build directories', () => {
+    for (const ASSETS_DIRECTORY of [
+      '.output/public',
+      'build/client',
+      'dist',
+      'public/.well-known'
+    ]) {
+      for (const env of [config({ ASSETS_DIRECTORY }), context({ ASSETS_DIRECTORY })]) {
+        const { code, out } = run({ env, cwd: checkout({ ...site, 'wrangler.toml': ok }) });
+        assert.equal(code, 0, `${env.CHECK} ${ASSETS_DIRECTORY}: ${out}`);
+      }
+    }
   });
 });
 

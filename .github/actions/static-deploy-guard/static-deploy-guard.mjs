@@ -8,8 +8,10 @@
 //              the file named by GITHUB_ENV. Values are never printed.
 //   config     fails when the wrangler configuration has a custom build
 //              command, which wrangler would run in the deploy step with the
-//              credential, and removes any committed copy of the assets
-//              directory so that only the downloaded artifact is deployed.
+//              credential, or when wrangler could read a configuration other
+//              than the one checked; and removes any committed copy of the
+//              assets directory so that only the downloaded artifact is
+//              deployed.
 //
 // It reads files and, in `config`, removes one directory. It executes nothing
 // from the repository. When a check is in doubt it fails: a deploy that did
@@ -38,6 +40,12 @@ const RESERVED_PREFIXES = [
 ];
 const RESERVED_NAMES = new Set(['PATH', 'HOME', 'SHELL', 'CI', 'BUILD_SCRIPT']);
 const WRANGLER_CONFIG_FILES = ['wrangler.toml', 'wrangler.json', 'wrangler.jsonc'];
+// `wrangler deploy` follows this file, in the working directory or any
+// directory above it, to a different configuration.
+const WRANGLER_REDIRECT_FILE = ['.wrangler', 'deploy', 'config.json'];
+// The artifact replaces the assets directory, so it must not be a place that
+// tools read configuration or code from.
+const REFUSED_ASSETS_ROOTS = new Set(['.wrangler', '.git', '.github', '.pipelines']);
 
 // Single-line rendering for values that appear in a log line, so an input can
 // never start a new line (and with it a workflow command).
@@ -67,6 +75,15 @@ function checkDirectories({ env, log, names }) {
     log(
       `::error::ASSETS_DIRECTORY ${show(assets)} is empty or is the working directory itself; ` +
         'it must name the directory the build writes.'
+    );
+    return false;
+  }
+  const assetSegments = segmentsOf(assets).map((s) => s.toLowerCase());
+  if (assetSegments.includes('node_modules') || REFUSED_ASSETS_ROOTS.has(assetSegments[0])) {
+    log(
+      `::error::ASSETS_DIRECTORY ${show(assets)} has a node_modules segment or starts with ` +
+        `${[...REFUSED_ASSETS_ROOTS].join(', ')}; the deployed artifact would replace files ` +
+        'that tools read or run. It must name the directory the build writes.'
     );
     return false;
   }
@@ -400,7 +417,9 @@ export function tomlKeyPaths(source) {
   }
 }
 
-// JSONC to JSON: removes comments and trailing commas outside strings.
+// JSONC to JSON: removes comments and trailing commas outside strings. A line
+// comment ends at a carriage return as well as a line feed, as in wrangler's
+// own parser.
 export function stripJsonc(source) {
   const text = source.startsWith('﻿') ? source.slice(1) : source;
   let noComments = '';
@@ -413,7 +432,7 @@ export function stripJsonc(source) {
       noComments += text.slice(i, j + 1);
       i = j + 1;
     } else if (c === '/' && text[i + 1] === '/') {
-      while (i < text.length && text[i] !== '\n') i += 1;
+      while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i += 1;
     } else if (c === '/' && text[i + 1] === '*') {
       const end = text.indexOf('*/', i + 2);
       if (end === -1) throw new Error('unterminated comment');
@@ -447,6 +466,9 @@ const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v)
 
 // Returns why the wrangler configuration is refused, or null.
 export function configProblem({ file, text }) {
+  // Parsers disagree on whether a lone carriage return ends a line (and with
+  // it a comment), and an editor or diff shows none, so it is refused.
+  if (/\r(?!\n)/.test(text)) return 'has a carriage return that is not followed by a line feed';
   if (file.endsWith('.toml')) {
     let paths;
     try {
@@ -496,6 +518,35 @@ export function checkConfig({ env, log, fs, cwd }) {
   if (!checkDirectories({ env, log, names: ['WORKING_DIRECTORY', 'ASSETS_DIRECTORY'] })) return 1;
   const workingDirectory = env.WORKING_DIRECTORY || '.';
   const assetsDirectory = env.ASSETS_DIRECTORY ?? '';
+
+  // wrangler looks for its configuration in the working directory and every
+  // directory above it, so the file checked below is the one it reads only
+  // when no other candidate exists between the working directory and the
+  // repository root.
+  const workingSegments = segmentsOf(workingDirectory);
+  for (let depth = workingSegments.length; depth >= 0; depth -= 1) {
+    const directory = workingSegments.slice(0, depth);
+    const redirect = [...directory, ...WRANGLER_REDIRECT_FILE];
+    if (fs.existsSync(join(cwd, ...redirect))) {
+      log(
+        `::error::${show(redirect.join('/'))} exists; wrangler deploy would use the ` +
+          'configuration it names instead of the one this check reads. Remove it from the repository.'
+      );
+      return 1;
+    }
+    if (depth === workingSegments.length) continue;
+    for (const name of WRANGLER_CONFIG_FILES) {
+      const above = [...directory, name].join('/');
+      if (fs.existsSync(join(cwd, above))) {
+        log(
+          `::error::${show(above)} is above the working directory ${show(workingDirectory)}; ` +
+            'wrangler may read it instead of the configuration this check reads. Keep the ' +
+            'wrangler configuration in the working directory only.'
+        );
+        return 1;
+      }
+    }
+  }
 
   const present = WRANGLER_CONFIG_FILES.filter((f) =>
     fs.existsSync(resolve(cwd, workingDirectory, f))
