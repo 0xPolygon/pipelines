@@ -11902,25 +11902,33 @@ const versionInputIsCode = (text) => text !== undefined &&
     !PLAIN_CHANGESETS_VERSION.test(text.replace(/[ \t]+/g, ' ').trim());
 /**
  * Whether an action step is code beside a publishing token. `pnpm/action-setup` is code when its install
- * may run scripts; `changesets/action` with a `publish` input is the recognised publish step, so it is not
- * code by itself, but the command in `publish` is classified like a `run:` line (`commandsRunCode`) and
- * `version` must be the plain default; any other use of it is code.
+ * may run scripts; `changesets/action` with a publish input is the recognised publish step, so it is not
+ * code by itself, but the command in the publish input is classified like a `run:` line (`commandsRunCode`)
+ * and the version input must be the plain default; any other use of it is code.
  */
 const actionStepIsCode = ({ raw, withInputs, commandsRunCode }) => {
     if (installsThroughAction({ uses: raw, with: withInputs }))
         return installRunsRepoCode(withInputs['run_install']);
     if (isChangesetsAction(raw) && changesetsPublishesPackages(withInputs)) {
-        const publish = withInputs['publish'];
-        return ((publish !== undefined && publish.trim() !== '' && commandsRunCode(publish)) ||
-            versionInputIsCode(withInputs['version']));
+        return (CHANGESETS_PUBLISH_INPUTS.some((key) => {
+            const publish = withInputs[key];
+            return publish !== undefined && publish.trim() !== '' && commandsRunCode(publish);
+        }) || CHANGESETS_VERSION_INPUTS.some((key) => versionInputIsCode(withInputs[key])));
     }
     return usesIsCode(raw);
 };
 const isChangesetsAction = (uses) => uses !== undefined && /^changesets\/action@/i.test(uses);
-const changesetsPublishesPackages = (withInputs) => {
-    const command = withInputs['publish'] ?? '';
+/**
+ * The two majors of `changesets/action` name the same inputs differently: v1 reads `publish` and `version`,
+ * v2 reads `publish-script` and `version-script`. Each pair is read as one input, so a workflow is judged the
+ * same whichever major it pins, and one that sets both names is judged on both.
+ */
+const CHANGESETS_PUBLISH_INPUTS = ['publish', 'publish-script'];
+const CHANGESETS_VERSION_INPUTS = ['version', 'version-script'];
+const changesetsPublishesPackages = (withInputs) => CHANGESETS_PUBLISH_INPUTS.some((key) => {
+    const command = withInputs[key] ?? '';
     return command.trim() !== '' && !isTagOnly(command);
-};
+});
 /** A write to a file every later step reads: `$GITHUB_ENV` and `$GITHUB_OUTPUT`. */
 const STEP_STATE_WRITE = /\bGITHUB_(?:ENV|OUTPUT)\b/;
 /** Only `bash` and `sh` are read as shell; any other `shell:` (python, pwsh, a custom template) runs text the check cannot parse. */
@@ -12122,11 +12130,11 @@ const scanJob = ({ job, env }) => {
             !step.uses.local &&
             actionStepIsCode({ raw: step.uses.raw, withInputs: step.with, commandsRunCode }))
             runsOtherCode = true;
-        // `pnpm/action-setup` installing through `run_install` is a dependency install like a `run:` line's.
+        // `pnpm/action-setup` installing through `run_install` is a dependency install like a `run:` line's. Beside
+        // a publish any install is code, whatever its flags; the flags only matter to a job that does not publish.
         if (step.uses !== undefined &&
             !step.uses.local &&
-            installsThroughAction({ uses: step.uses.raw, with: step.with }) &&
-            installRunsRepoCode(step.with['run_install']))
+            installsThroughAction({ uses: step.uses.raw, with: step.with }))
             runsCode = true;
         if (step.envSecretRefs.some(isNpmTokenRef))
             npmToken = true;
@@ -12196,8 +12204,7 @@ const scanJob = ({ job, env }) => {
                     runsOtherCode = true;
                 if (inner.uses !== undefined &&
                     !inner.local &&
-                    installsThroughAction({ uses: inner.uses, with: inner.with }) &&
-                    installRunsRepoCode(inner.with['run_install']))
+                    installsThroughAction({ uses: inner.uses, with: inner.with }))
                     runsCode = true;
                 if (inner.uses !== undefined)
                     for (const value of Object.values(inner.with))

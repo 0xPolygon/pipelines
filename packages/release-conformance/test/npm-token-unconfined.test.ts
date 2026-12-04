@@ -781,7 +781,7 @@ suite(
         );
     });
 
-    test('a real YAML list: fires without both flags, passes with both on every entry', () => {
+    test('a real YAML list beside a publish fires, whatever the flags on its entries', () => {
       const list = (entries: string): string => `        with:\n          run_install:\n${entries}`;
       const bare = '            - args: [--frozen-lockfile]\n';
       const scriptsOnly = '            - args: [--frozen-lockfile, --ignore-scripts]\n';
@@ -797,7 +797,10 @@ suite(
         codeFinding({ [WF]: publishing({ steps: setup(list(safe + scriptsOnly)) }) }),
         ['publisher/token-with-code']
       );
-      assert.deepEqual(codeFinding({ [WF]: publishing({ steps: setup(list(safe + safe)) }) }), []);
+      // Any install beside a publish is code, so both flags on every entry do not clear it.
+      assert.deepEqual(codeFinding({ [WF]: publishing({ steps: setup(list(safe + safe)) }) }), [
+        'publisher/token-with-code'
+      ]);
       assert.deepEqual(codeFinding({ [WF]: publishing({ steps: setup(list(safe + bare)) }) }), [
         'publisher/token-with-code'
       ]);
@@ -807,8 +810,10 @@ suite(
       `        with:\n          run_install: |\n            - args: [${args.join(', ')}]\n`;
     const BOTH = ['--frozen-lockfile', '--ignore-scripts', '--ignore-pnpmfile'];
 
-    test('the documented block form: passes with both flags, fires with --ignore-scripts only', () => {
-      assert.deepEqual(codeFinding({ [WF]: publishing({ steps: setup(block(...BOTH)) }) }), []);
+    test('the documented block form beside a publish fires with both flags and with --ignore-scripts only', () => {
+      assert.deepEqual(codeFinding({ [WF]: publishing({ steps: setup(block(...BOTH)) }) }), [
+        'publisher/token-with-code'
+      ]);
       assert.deepEqual(
         codeFinding({
           [WF]: publishing({ steps: setup(block('--frozen-lockfile', '--ignore-scripts')) })
@@ -958,18 +963,211 @@ suite(
         assert.equal(idTokenFinding(oidcSetup(inputs)), true, inputs);
     });
 
-    test('an OIDC job whose run_install carries both ignore flags has no id-token-with-code', () => {
-      assert.equal(idTokenFinding(oidcSetup(block(...BOTH))), false);
+    test('an OIDC job whose run_install carries both ignore flags is still id-token-with-code', () => {
+      assert.equal(idTokenFinding(oidcSetup(block(...BOTH))), true);
       assert.equal(idTokenFinding(oidcSetup('')), false);
+      assert.equal(
+        idTokenFinding(oidcSetup('        with:\n          run_install: false\n')),
+        false
+      );
     });
 
-    test('an OIDC job reaches the same verdict for run_install inside a local action', () => {
+    // Every spelling that confines an install in a job that does not publish; none of them clears a publishing job.
+    const FLAGS = ['--frozen-lockfile', '--ignore-scripts', '--ignore-pnpmfile'];
+    const confinedSpellings: Record<string, string> = {
+      list: block(...FLAGS),
+      'flags with =true': block('--ignore-scripts=true', '--ignore-pnpmfile=true'),
+      'flags with =1': block('--ignore-scripts=1', '--ignore-pnpmfile=1'),
+      'string args': `        with:\n          run_install: |\n            - args: "${FLAGS.join(' ')}"\n`,
+      JSON: `        with:\n          run_install: '[{"args":["--frozen-lockfile","--ignore-scripts","--ignore-pnpmfile"]}]'\n`,
+      recursive: `        with:\n          run_install: |\n            - recursive: true\n              args: [${FLAGS.join(', ')}]\n`,
+      'two entries': `        with:\n          run_install: |\n            - args: [${FLAGS.join(', ')}]\n            - args: [${FLAGS.join(', ')}]\n`,
+      'a real YAML list': `        with:\n          run_install:\n            - args: [${FLAGS.join(', ')}]\n`,
+      'upper-case override': block(...FLAGS, '--IGNORE-SCRIPTS=false'),
+      'upper-case no-': block(...FLAGS, '--NO-ignore-scripts'),
+      'single-dash no-': block(...FLAGS, '-no-ignore-scripts'),
+      'a filter before no-': block(...FLAGS, '--filter', '--no-ignore-scripts'),
+      'a second pnpmfile': block(...FLAGS, '--pnpmfile=other.cjs')
+    };
+    const localAction = (base: Record<string, string>, inputs: string): Record<string, string> => ({
+      ...base,
+      '.github/actions/prep/action.yml': `name: prep\nruns:\n  using: composite\n  steps:\n    - uses: pnpm/action-setup@${PIN}\n${inputs.replace(/^ {4}/gm, '  ')}`
+    });
+    const uses = '      - uses: ./.github/actions/prep\n      - run: npm publish\n';
+    const changesetsPublish = `      - uses: changesets/action@${PIN}\n        with:\n          publish: pnpm changeset publish\n`;
+
+    for (const [name, inputs] of Object.entries(confinedSpellings))
+      test(`run_install with both flags (${name}) fires beside a publish, in every kind of job`, () => {
+        // An npm token job, a step and a local action.
+        assert.deepEqual(codeFinding({ [WF]: publishing({ steps: setup(inputs) }) }), [
+          'publisher/token-with-code'
+        ]);
+        assert.deepEqual(codeFinding(localAction({ [WF]: publishing({ steps: uses }) }, inputs)), [
+          'publisher/token-with-code'
+        ]);
+        // An `id-token: write` job, a step, a local action and a changesets/action publish.
+        assert.equal(idTokenFinding(oidcSetup(inputs)), true);
+        assert.equal(idTokenFinding(localAction(oidc(uses), inputs)), true);
+        assert.equal(
+          idTokenFinding(
+            oidc(`      - uses: pnpm/action-setup@${PIN}\n${inputs}${changesetsPublish}`)
+          ),
+          true
+        );
+        assert.deepEqual(
+          codeFinding({
+            [WF]: publishing({
+              steps: `      - uses: pnpm/action-setup@${PIN}\n${inputs}${changesetsPublish}`
+            })
+          }),
+          ['publisher/token-with-code']
+        );
+      });
+
+    test('a run line and run_install agree: both flags do not clear an install beside a publish', () => {
+      const files = oidc(
+        '      - run: pnpm install --ignore-scripts --ignore-pnpmfile\n      - run: npm publish\n'
+      );
+      assert.equal(idTokenFinding(files), true);
+      assert.equal(idTokenFinding(oidcSetup(block(...BOTH))), true);
+      assert.deepEqual(
+        codeFinding({
+          [WF]: publishing({
+            steps:
+              '      - run: pnpm install --ignore-scripts --ignore-pnpmfile\n      - run: npm publish\n'
+          })
+        }),
+        ['publisher/token-with-code']
+      );
+    });
+
+    test('in a job that does not publish, both flags confine an install in either form', () => {
+      const run_ = verdict({
+        steps: stepEnv('pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile')
+      });
+      assert.deepEqual(run_, []);
+      const action = verdict({
+        steps: `      - uses: pnpm/action-setup@${PIN}\n${block(...BOTH)}${stepEnv('pnpm install --ignore-scripts --ignore-pnpmfile')}`
+      });
+      assert.deepEqual(action, []);
+      // One flag does not confine the install the token step runs.
+      assert.deepEqual(verdict({ steps: stepEnv('pnpm install --ignore-scripts') }), LEAK);
+    });
+
+    test('an OIDC job reaches the same verdict for run_install inside a local action, flags or not', () => {
       const local = (inputs: string): Record<string, string> => ({
         ...oidc('      - uses: ./.github/actions/prep\n      - run: npm publish\n'),
         '.github/actions/prep/action.yml': `name: prep\nruns:\n  using: composite\n  steps:\n    - uses: pnpm/action-setup@${PIN}\n${inputs.replace(/^ {4}/gm, '  ')}`
       });
       assert.equal(idTokenFinding(local('        with:\n          run_install: true\n')), true);
-      assert.equal(idTokenFinding(local(block(...BOTH))), false);
+      assert.equal(idTokenFinding(local(block(...BOTH))), true);
+    });
+
+    // `changesets/action` v1 names its inputs `publish` and `version`, v2 `publish-script` and `version-script`;
+    // every case below runs under both names.
+    const MAJORS: Array<{ publish: string; version: string }> = [
+      { publish: 'publish', version: 'version' },
+      { publish: 'publish-script', version: 'version-script' }
+    ];
+    const releaseScripts = {
+      'package.json': JSON.stringify({
+        scripts: {
+          'release-build': 'pnpm build && changeset publish',
+          'release-node': 'node scripts/release.js',
+          'release-direct': 'changeset publish'
+        }
+      })
+    };
+
+    test('changesets/action, either major: a plain publish command alone passes', () => {
+      for (const { publish } of MAJORS)
+        assert.deepEqual(
+          codeFinding(changesets(`          ${publish}: pnpm changeset publish\n`)),
+          [],
+          publish
+        );
+    });
+
+    test('changesets/action, either major: a publish script that does more than publish is token-with-code', () => {
+      for (const { publish } of MAJORS)
+        for (const script of ['release-build', 'release-node'])
+          assert.deepEqual(
+            errorIds(
+              run({
+                ...changesets(`          ${publish}: pnpm run ${script}\n`),
+                ...releaseScripts
+              })
+            ).filter((id) => /token/.test(id)),
+            ['publisher/token-with-code'],
+            `${publish}: ${script}`
+          );
+    });
+
+    test('changesets/action, either major: setting both names judges both', () => {
+      assert.deepEqual(
+        codeFinding({
+          ...changesets(
+            '          publish: pnpm changeset publish\n          publish-script: pnpm run release-build\n'
+          ),
+          ...releaseScripts
+        }),
+        ['publisher/token-with-code']
+      );
+    });
+
+    test('changesets/action, either major: a version command that is not plain is token-with-code', () => {
+      for (const { publish, version } of MAJORS) {
+        const withVersion = (text: string): string[] =>
+          codeFinding({
+            ...changesets(
+              `          ${publish}: pnpm changeset publish\n          ${version}: ${text}\n`
+            ),
+            ...releaseScripts
+          });
+        for (const plain of ['changeset version', 'pnpm exec changeset version'])
+          assert.deepEqual(withVersion(plain), [], `${version}: ${plain}`);
+        // A package manager word the matcher does not know, or another runner, is not the plain command.
+        for (const bad of [
+          'node scripts/version.js',
+          'pnpm run release-direct',
+          'pnpm dlx changeset version',
+          'pnpm foo changeset version',
+          'yarn changeset version',
+          'npm exec changeset version'
+        ])
+          assert.deepEqual(withVersion(bad), ['publisher/token-with-code'], `${version}: ${bad}`);
+      }
+    });
+
+    test('changesets/action, either major: in an OIDC job that installs, a publish script is id-token-with-code', () => {
+      for (const { publish } of MAJORS) {
+        const files = {
+          ...oidc(
+            `      - run: pnpm install --frozen-lockfile\n      - uses: changesets/action@${PIN}\n        with:\n          ${publish}: pnpm run release-build\n`
+          ),
+          ...releaseScripts
+        };
+        const result = run(files);
+        assert.ok(errorIds(result).includes('publisher/id-token-with-code'), publish);
+        assert.equal(noticeIds(result).includes('publisher/unclassified-id-token'), false, publish);
+        // The same job with a bare publish command and no install passes.
+        const clean = oidc(
+          `      - uses: changesets/action@${PIN}\n        with:\n          ${publish}: pnpm changeset publish\n`
+        );
+        assert.equal(idTokenFinding(clean), false, publish);
+      }
+    });
+
+    test('changesets/action, either major: run_install beside a publish script is id-token-with-code', () => {
+      for (const { publish } of MAJORS) {
+        const files = {
+          ...oidc(
+            `      - uses: pnpm/action-setup@${PIN}\n${block(...BOTH)}      - uses: changesets/action@${PIN}\n        with:\n          ${publish}: pnpm run release-build\n`
+          ),
+          ...releaseScripts
+        };
+        assert.equal(idTokenFinding(files), true, publish);
+      }
     });
 
     test('changesets/action with no inputs beside a publish run line is code', () => {
