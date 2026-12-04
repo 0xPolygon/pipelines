@@ -19,6 +19,11 @@
 #      pushes. (Also fires on claude[bot]'s "Changes needed:" comment
 #      reviews — its changes-requested fallback on PRs it authored itself;
 #      see the job's `if:` below.)
+#   Jobs 2 and 3 (the failing-checks path) are OFF unless the caller sets the
+#   fix_failing_checks input to true. While it is false neither job runs: no
+#   repository_dispatch, no agent run and no failure comment, so the workflow
+#   acts on review feedback only.
+#
 #   2. dispatch-failing-checks: something failed on a PR head commit. Two
 #      events feed it, because GitHub splits "a check failed" across them:
 #        - workflow_run (completed, conclusion failure): a GitHub Actions
@@ -155,6 +160,15 @@ on:
         type: string
         required: false
         default: ''
+      fix_failing_checks:
+        description: >
+          When false the workflow does not react to failing checks at all;
+          it only acts on review feedback. Set true to enable the
+          failing-checks fixer (the dispatch-failing-checks and
+          fix-failing-checks jobs).
+        type: boolean
+        required: false
+        default: false
     secrets:
       CLAUDE_API_KEY:
         required: true
@@ -1011,13 +1025,18 @@ jobs:
     # workflow_run: only react to the caller-named workflows (the caller's
     # `workflows:` filter) and only when they ran for a PR-ish ref. push
     # runs on the default branch resolve to no open PR and exit quietly.
+    # Off unless the caller sets fix_failing_checks: true; when false the job
+    # is skipped before any step, so nothing is dispatched or commented.
     if: >-
+      inputs.fix_failing_checks == true &&
       (
-        github.event_name == 'check_suite' &&
-        github.event.check_suite.conclusion == 'failure'
-      ) || (
-        github.event_name == 'workflow_run' &&
-        github.event.workflow_run.conclusion == 'failure'
+        (
+          github.event_name == 'check_suite' &&
+          github.event.check_suite.conclusion == 'failure'
+        ) || (
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.conclusion == 'failure'
+        )
       )
     runs-on: ubuntu-latest
     permissions:
@@ -1178,7 +1197,10 @@ jobs:
   # Job 3: The dispatch above arrived -> fix the failing checks
   # ------------------------------------------------------------------
   fix-failing-checks:
+    # Also gated on fix_failing_checks so a hand-sent repository_dispatch
+    # cannot reach the fixer while the path is off.
     if: >-
+      inputs.fix_failing_checks == true &&
       github.event_name == 'repository_dispatch' &&
       github.event.action == 'claude-autofix-failing-checks'
     runs-on: ubuntu-latest

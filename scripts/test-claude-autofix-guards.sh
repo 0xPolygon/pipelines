@@ -298,6 +298,27 @@ check "H1 trigger sets no allowed_bots and no '*' value" "0 0" \
 check "H1 no non-comment '*' default or fallback for allowed_bots in the workflow" 0 \
   "$(nc | cnt -E "allowed_bots.*default.*'\\*'|default: '\\*'")"
 
+echo "Failing-checks fixer is off by default"
+# The input's declaration lines (its key down to the next input or `secrets:`).
+check "F1 fix_failing_checks input has type boolean and default false" "boolean false" \
+  "$(nc | awk '/^      fix_failing_checks:/ { on = 1; next } on && /^      [a-z_]+:|^    secrets:/ { on = 0 } on && /^        type:/ { t = $2 } on && /^        default:/ { d = $2 } END { print t " " d }')"
+# The job-level `if:` of JOB, non-comment lines from `if:` to `runs-on:`.
+job_if() {
+  nc | awk -v job="$1" '
+    /^jobs:/ { injobs = 1 }
+    injobs && /^  [a-z][a-z-]*:[[:space:]]*$/ { cur = $1; sub(/:$/, "", cur); on = 0 }
+    cur == job && /^    if:/ { on = 1 }
+    cur == job && /^    runs-on:/ { on = 0 }
+    on { print }
+  '
+}
+check "F2 dispatch-failing-checks if: requires fix_failing_checks == true" 1 \
+  "$(job_if dispatch-failing-checks | cnt -F 'inputs.fix_failing_checks == true')"
+check "F3 fix-failing-checks if: requires fix_failing_checks == true" 1 \
+  "$(job_if fix-failing-checks | cnt -F 'inputs.fix_failing_checks == true')"
+check "F4 trigger does not set fix_failing_checks" 0 \
+  "$(nct | cnt 'fix_failing_checks')"
+
 SCRATCH="$(mktemp -d)"
 trap 'rm -rf "$SCRATCH"' EXIT
 
