@@ -57,11 +57,12 @@ jobs:
       # input entirely uses the default `.github/**`, so most repos need
       # no `with:` block at all. An explicit value REPLACES the default —
       # re-list `.github/**` alongside your own patterns to keep it. In
-      # THIS repo the workflows are the product, so only the autofix files
-      # themselves are off limits.
+      # THIS repo the workflows and composite actions are the product and
+      # run with credentials, so the bot may not edit any of them; the
+      # globs below also cover the autofix workflow and its trigger.
       denied_paths: |
-        .github/workflows/ai-platform-claude-autofix.yml
-        .github/workflows/ai-platform-claude-autofix-trigger.yml
+        .github/workflows/**
+        .github/actions/**
       # Bot actors allowed to trigger a run (reviewers on
       # pull_request_review, the pusher on check_suite / workflow_run). The default is
       # empty — no bot passes unless named — and this repo names none. Uncomment

@@ -445,6 +445,16 @@ done
 check "H1 fix-failing-checks: github-actions[bot] still passes with the empty default" true \
   "$(authz fix-failing-checks 'github-actions[bot]' '' '{}')"
 
+echo "Trigger path policy"
+# The trigger's denied_paths value: the non-comment lines under `denied_paths: |`.
+trigger_denied() {
+  nct | awk '/^      denied_paths: \|$/ { on = 1; next } on && /^        / { sub(/^ +/, ""); print; next } on { exit }'
+}
+check "H2 trigger denies workflow files (.github/workflows/**)" 1 \
+  "$(trigger_denied | cnt -Fx '.github/workflows/**')"
+check "H2 trigger denies composite action files (.github/actions/**)" 1 \
+  "$(trigger_denied | cnt -Fx '.github/actions/**')"
+
 echo
 echo "Passed: $PASS  Failed: $FAIL"
 [ "$FAIL" -eq 0 ]
