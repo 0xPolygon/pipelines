@@ -130,10 +130,11 @@ jobs:
 
       - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061 # v4.2.0
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           check-latest: true
+          package-manager-cache: false
 
       # Check out this workflow's own commit so the composite actions below run
       # from the same SHA as this workflow. A caller that pins this workflow
@@ -306,10 +307,11 @@ jobs:
 
       - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061 # v4.2.0
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           check-latest: true
+          package-manager-cache: false
 
       # Frozen and scriptless, as in the version job.
       - run: pnpm install --frozen-lockfile --ignore-scripts
@@ -380,10 +382,11 @@ jobs:
 
       - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061 # v4.2.0
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           check-latest: true
+          package-manager-cache: false
 
       - run: pnpm install --frozen-lockfile --ignore-scripts
 
@@ -485,11 +488,12 @@ jobs:
       # An exact Node version, so the bundled npm is the same on every run:
       # Node 24.22.3 ships npm 11.19.1, above the 11.5.1 that trusted
       # publishing requires (the publish action re-checks the version).
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24.22.3'
           check-latest: false
           registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
           # No node-auth-token — npm auth handled by OIDC
 
       # Only the publish action is needed from this workflow's own commit.
@@ -566,10 +570,11 @@ jobs:
       - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061 # v4.2.0
         if: needs.version.outputs.cli_major == '2'
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           check-latest: true
+          package-manager-cache: false
 
       # Only the 2.x arm installs: its changesets/action runs the repository's
       # own CLI. The 3.x arm runs no repository code in this job; its tags are
@@ -797,11 +802,12 @@ jobs:
 
       - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061 # v4.2.0
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
           check-latest: true
           registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
           # No node-auth-token — npm auth handled by OIDC trusted publishing
 
       # Frozen for the same reason as the release job. The install runs
