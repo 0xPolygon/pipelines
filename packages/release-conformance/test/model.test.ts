@@ -283,7 +283,8 @@ suite('canonical profile', () => {
     assert.deepEqual(profile.floor, {
       contents: 'write',
       'pull-requests': 'write',
-      'id-token': 'write'
+      'id-token': 'write',
+      attestations: 'write'
     });
     assert.deepEqual(Object.keys(profile.allowedEvents).sort(), ['push', 'workflow_dispatch']);
     assert.deepEqual(profile.allowedEvents['workflow_dispatch']?.inputs, ['snapshot_tag']);

@@ -124,10 +124,13 @@ suite('passing callers', () => {
     });
   }
 
-  test('a caller without the attestations scope passes the pr1 profile', () => {
+  // The attestation job is on main, so the live profile requires the scope too.
+  test('a caller without the attestations scope fails the live profile on the floor only', () => {
     assert.deepEqual(
-      runRule({ dir: callerDir, name: 'fail-floor-missing-attestations.yml', profile: pr1 }),
-      []
+      ruleIds(
+        runRule({ dir: callerDir, name: 'fail-floor-missing-attestations.yml', profile: pr1 })
+      ),
+      ['caller/permissions-floor']
     );
   });
 });
