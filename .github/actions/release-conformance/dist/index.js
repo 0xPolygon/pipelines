@@ -10654,7 +10654,9 @@ const trapHandlerIsRisky = ({ segment, functions }) => {
     let at = 0;
     while (at < raw.length) {
         const word = raw[at] ?? '';
-        if (bare(word) === 'trap')
+        // A `trap` glued to an opening parenthesis or brace (`(trap`) is still the command; the glued form
+        // then fails the exact-spelling test below.
+        if (bare(word).replace(/^[({]+/, '') === 'trap')
             break;
         if (!(shell_commands_ASSIGNMENT.test(word) || TRAP_PREFIX.has(bare(word)) || /^[({]/.test(word)))
             return false;
@@ -11856,7 +11858,7 @@ const usesIsCode = (raw) => {
 };
 /**
  * True when `pnpm/action-setup`'s `run_install` runs an install that may run lifecycle scripts: anything
- * truthy, unless it is a list in which every entry carries `--ignore-scripts` in its `args`. An expression
+ * truthy, unless it is a list in which every entry carries both `--ignore-scripts` and `--ignore-pnpmfile` in its `args`. An expression
  * or text that does not parse fails closed.
  */
 const installRunsScripts = (value) => {
@@ -11876,7 +11878,9 @@ const installRunsScripts = (value) => {
     return !parsed.every((entry) => {
         const args = entry?.args;
         const list = Array.isArray(args) ? args : typeof args === 'string' ? args.split(/\s+/) : [];
-        return list.some((arg) => typeof arg === 'string' && /^--ignore-scripts(?:=(?:true|1))?$/.test(arg));
+        const has = (flag) => list.some((arg) => typeof arg === 'string' && flag.test(arg));
+        // `.pnpmfile.cjs` is repository code pnpm runs at install, so scripts off alone is not inert.
+        return has(/^--ignore-scripts(?:=(?:true|1))?$/) && has(/^--ignore-pnpmfile(?:=(?:true|1))?$/);
     });
 };
 /** The `with:` inputs of `changesets/action` that hold commands it runs. */

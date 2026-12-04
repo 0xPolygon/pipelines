@@ -807,7 +807,7 @@ const usesIsCode = (raw: string): boolean => {
 
 /**
  * True when `pnpm/action-setup`'s `run_install` runs an install that may run lifecycle scripts: anything
- * truthy, unless it is a list in which every entry carries `--ignore-scripts` in its `args`. An expression
+ * truthy, unless it is a list in which every entry carries both `--ignore-scripts` and `--ignore-pnpmfile` in its `args`. An expression
  * or text that does not parse fails closed.
  */
 const installRunsScripts = (value: string | undefined): boolean => {
@@ -823,9 +823,10 @@ const installRunsScripts = (value: string | undefined): boolean => {
   return !parsed.every((entry: unknown) => {
     const args = (entry as { args?: unknown } | null)?.args;
     const list = Array.isArray(args) ? args : typeof args === 'string' ? args.split(/\s+/) : [];
-    return list.some(
-      (arg) => typeof arg === 'string' && /^--ignore-scripts(?:=(?:true|1))?$/.test(arg)
-    );
+    const has = (flag: RegExp): boolean =>
+      list.some((arg) => typeof arg === 'string' && flag.test(arg));
+    // `.pnpmfile.cjs` is repository code pnpm runs at install, so scripts off alone is not inert.
+    return has(/^--ignore-scripts(?:=(?:true|1))?$/) && has(/^--ignore-pnpmfile(?:=(?:true|1))?$/);
   });
 };
 

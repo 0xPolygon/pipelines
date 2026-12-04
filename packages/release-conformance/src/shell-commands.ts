@@ -1490,7 +1490,9 @@ const trapHandlerIsRisky = ({
   let at = 0;
   while (at < raw.length) {
     const word = raw[at] ?? '';
-    if (bare(word) === 'trap') break;
+    // A `trap` glued to an opening parenthesis or brace (`(trap`) is still the command; the glued form
+    // then fails the exact-spelling test below.
+    if (bare(word).replace(/^[({]+/, '') === 'trap') break;
     if (!(ASSIGNMENT.test(word) || TRAP_PREFIX.has(bare(word)) || /^[({]/.test(word))) return false;
     at += 1;
   }

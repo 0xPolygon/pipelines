@@ -757,13 +757,22 @@ suite(
         );
     });
 
-    test('a real YAML list: fires without --ignore-scripts, passes with it on every entry', () => {
+    test('a real YAML list: fires without both flags, passes with both on every entry', () => {
       const list = (entries: string): string => `        with:\n          run_install:\n${entries}`;
       const bare = '            - args: [--frozen-lockfile]\n';
-      const safe = '            - args: [--frozen-lockfile, --ignore-scripts]\n';
+      const scriptsOnly = '            - args: [--frozen-lockfile, --ignore-scripts]\n';
+      const safe = '            - args: [--frozen-lockfile, --ignore-scripts, --ignore-pnpmfile]\n';
       assert.deepEqual(codeFinding({ [WF]: publishing({ steps: setup(list(bare)) }) }), [
         'publisher/token-with-code'
       ]);
+      // .pnpmfile.cjs is repository code pnpm runs at install, so --ignore-scripts alone is not inert.
+      assert.deepEqual(codeFinding({ [WF]: publishing({ steps: setup(list(scriptsOnly)) }) }), [
+        'publisher/token-with-code'
+      ]);
+      assert.deepEqual(
+        codeFinding({ [WF]: publishing({ steps: setup(list(safe + scriptsOnly)) }) }),
+        ['publisher/token-with-code']
+      );
       assert.deepEqual(codeFinding({ [WF]: publishing({ steps: setup(list(safe + safe)) }) }), []);
       assert.deepEqual(codeFinding({ [WF]: publishing({ steps: setup(list(safe + bare)) }) }), [
         'publisher/token-with-code'
@@ -852,6 +861,29 @@ suite(
         '! trap ./x EXIT'
       ])
         assert.equal(other(text), true, text);
+    });
+
+    const glued = ['(trap ./x.sh EXIT; echo hi)', "(trap './x.sh' EXIT)"];
+
+    test('a trap glued to an opening parenthesis is read', () => {
+      for (const text of glued) assert.equal(other(text), true, text);
+    });
+
+    test('a glued trap in a non-publishing token step is a reach', () => {
+      for (const text of glued) assert.deepEqual(verdict({ steps: stepEnv(text) }), LEAK, text);
+    });
+
+    test('a glued trap in a token publishing job is token-with-code', () => {
+      for (const trap of glued)
+        assert.deepEqual(
+          codeFinding({
+            [WF]: publishing({
+              steps: `      - run: |\n          ${trap}\n          npm publish\n`
+            })
+          }),
+          ['publisher/token-with-code'],
+          trap
+        );
     });
 
     test('an inert trap handler stays inert', () => {
