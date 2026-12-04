@@ -625,7 +625,7 @@ describe('static deploy guard: config', () => {
     assert.equal(stripJsonc('// a\r\n1'), '\r\n1');
   });
 
-  it('F9: fails on a carriage return not followed by a line feed', () => {
+  it('F8: fails on a carriage return not followed by a line feed', () => {
     for (const [file, text] of [
       ['wrangler.jsonc', loneCrSample],
       ['wrangler.json', '{"name":"s",\r"main":"a.js"}'],
@@ -641,7 +641,7 @@ describe('static deploy guard: config', () => {
     }
   });
 
-  it('F9: accepts CRLF line endings', () => {
+  it('F8: accepts CRLF line endings', () => {
     for (const [file, text] of [
       ['wrangler.toml', `# note\r\n${ok.replaceAll('\n', '\r\n')}`],
       ['wrangler.jsonc', '{\r\n  // note\r\n  "name": "s",\r\n}\r\n']
@@ -651,7 +651,7 @@ describe('static deploy guard: config', () => {
     }
   });
 
-  it('F10: fails on an assets directory that tools read or run from', () => {
+  it('C8: fails on an assets directory that tools read or run from', () => {
     for (const ASSETS_DIRECTORY of [
       'node_modules/.bin',
       'public/node_modules',
@@ -674,7 +674,7 @@ describe('static deploy guard: config', () => {
     }
   });
 
-  it('F10: accepts other dot-directories and plain build directories', () => {
+  it('C8: accepts other dot-directories and plain build directories', () => {
     for (const ASSETS_DIRECTORY of [
       '.output/public',
       'build/client',

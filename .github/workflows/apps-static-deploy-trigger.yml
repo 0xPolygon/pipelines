@@ -1,8 +1,11 @@
 # Consumer form: 0xPolygon/pipelines/.github/workflows/apps-static-deploy.yml@main
 # In a consumer copy: replace `example-site` in the tag pattern with the name
 # of the package whose release deploys production (for a scoped package,
-# '@scope/name@[0-9]*'). Keep the `if:` line of the `deploy` job as it is: it
-# is always true outside 0xPolygon/pipelines, so it is inert in a consumer.
+# '@scope/name@[0-9]*'), and replace `main` under `branches:` with the
+# repository's default branch if it has another name. Public build-time
+# values go in a `build_env:` entry that you add under `with:`. Keep the `if:`
+# line of the `deploy` job as it is: it is always true outside
+# 0xPolygon/pipelines, so it is inert in a consumer.
 name: Static deploy Trigger
 
 on:

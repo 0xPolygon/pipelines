@@ -369,26 +369,44 @@ CLI, so a repository moves by changing its own dependencies and config.
 
 `apps-static-deploy.yml` builds a static site and deploys it with wrangler. Copy
 `apps-static-deploy-trigger.yml` to `.github/workflows/static-deploy-trigger.yml`, replace the local
-`./.github/...` reference with `0xPolygon/pipelines/.github/workflows/apps-static-deploy.yml@main` and set
-the tag pattern to your package name. Leave the `if:` line of the `deploy` job as it is: it only skips
-the run in this repository and is always true in yours.
+`./.github/...` reference with `0xPolygon/pipelines/.github/workflows/apps-static-deploy.yml@main`, set
+the tag pattern to your package name, and change `main` under `branches:` to your default branch if it
+has another name (staging never deploys otherwise). Leave the `if:` line of the `deploy` job as it is:
+it only skips the run in this repository and is always true in yours.
 
 - **When it deploys.** A push to the default branch deploys `staging`. The release tag
   `<package>@<version>` deploys `production`. A manual run deploys the environment you choose; a manual
   production run must be started from a release tag, which is also how you roll back.
 - **Environments.** Create a GitHub environment for each stage you deploy. The deploy job runs in it, so
   its reviewers and its allowed branches and tags apply before the credential is used. Limit
-  `production` to your release-tag pattern. The workflow does not create or configure environments.
-- **Secrets.** The trigger passes the Cloudflare account ID and API token by name. An environment secret
-  with the same name takes precedence over a repository or organization secret.
+  `production` to your release-tag pattern. That limit alone does not stop someone who can push a tag:
+  the workflow checks the tag's name against `package.json` at the tagged commit, not who made the tag
+  or which branch the commit is on. The real control is required reviewers on the `production`
+  environment together with a tag ruleset that restricts who can create tags matching the release
+  pattern; configure both. The workflow does not create or configure environments or rulesets.
+- **Secrets.** The trigger passes the Cloudflare account ID and API token to the workflow, where they
+  are named `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`. The names on the right-hand side in the
+  trigger (`CF_WORKER_ACCOUNT_ID`, `CF_WORKER_API_TOKEN`) are read in the calling job, which has no
+  environment, so they must exist as repository or organization secrets. An ENVIRONMENT secret named
+  `CLOUDFLARE_ACCOUNT_ID` or `CLOUDFLARE_API_TOKEN` takes precedence inside the deploy job. Environment
+  secrets are recommended: the value is then released only to the job that runs in that environment, and
+  never to the build job.
 - **wrangler.** `wrangler` must be a devDependency of the package in `working_directory`; the workflow
   runs it with `pnpm exec`. The wrangler configuration must not define a custom build command: the
-  workflow builds in its own job, and the deploy job fails if wrangler is configured to build.
+  workflow builds in its own job, and the deploy job fails if wrangler is configured to build. It also
+  fails when wrangler would read a file other than the one in `working_directory`: a `wrangler.json`,
+  `wrangler.jsonc` or `wrangler.toml` in a directory above it, or a committed
+  `.wrangler/deploy/config.json`.
+- **What runs beside the credential.** The deploy job runs no dependency install script and no build.
+  Files committed to your repository are still read there: the wrangler configuration, the package
+  manager's configuration (`.npmrc`, a `.pnpmfile.cjs`) and a `.env` file in `working_directory`. Review
+  changes to them as you review the workflow.
 - **Build-time values.** The build job receives no secret. Pass public build-time values (for example
-  `VITE_*`) as `build_env`, one `NAME=value` per line, from repository variables. They are visible in the
-  built site.
+  `VITE_*`) from repository variables: add a `build_env:` entry to the trigger's `with:` block, one
+  `NAME=value` per line (the canonical trigger has none). They are visible in the built site.
 - **What is deployed.** Only `assets_directory`, as built by the build job. A committed copy of that
-  directory is ignored.
+  directory is ignored. `assets_directory` may not contain a `node_modules` segment or start with
+  `.wrangler`, `.git`, `.github` or `.pipelines`.
 - **Inputs.** `environment` (required), `production_environment`, `wrangler_environment`,
   `working_directory`, `package_directory` (when the released package is not the directory that holds the
   wrangler configuration), `build_script`, `assets_directory`, `build_env`. The workflow file documents

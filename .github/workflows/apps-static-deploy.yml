@@ -159,9 +159,10 @@ jobs:
           retention-days: 7
 
   deploy:
-    # Holds the Cloudflare credential, so it runs no build, no install script
-    # and no cache restore. The only repository-controlled code that runs is
-    # wrangler and its dependencies, at the versions in the lockfile.
+    # Holds the Cloudflare credential, so it runs no dependency install script
+    # and no build, and restores no cache. It runs wrangler at the version in
+    # the lockfile. Files committed to the repository are still read here: the
+    # wrangler configuration and the package manager's own configuration.
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -211,9 +212,10 @@ jobs:
           build-script: ${{ inputs.build_script }}
 
       # Fails when the wrangler configuration has a custom build command:
-      # wrangler would run it in the deploy step, with the credential. Also
-      # removes any committed copy of the assets directory, so the deploy
-      # uploads the artifact and nothing else.
+      # wrangler would run it in the deploy step, with the credential. Fails
+      # too when wrangler would read a configuration file other than the one
+      # checked. Also removes any committed copy of the assets directory, so
+      # the deploy uploads the artifact and nothing else.
       - uses: ./.pipelines/.github/actions/static-deploy-guard
         with:
           check: config
