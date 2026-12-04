@@ -555,7 +555,7 @@ const IGNORE_SCRIPTS_FLAG = /^--ignore-scripts(?:=(?:true|1))?$/;
  */
 const IGNORE_PNPMFILE_FLAG = /^--ignore-pnpmfile(?:=(?:true|1))?$/;
 const IGNORE_PNPMFILE_OVERRIDE_FLAG =
-  /^(?:--no-ignore-pnpmfile|--ignore-pnpmfile=(?!(?:true|1)$).*|--config\.ignore-pnpmfile.*)$/;
+  /^(?:--no-ignore-pnpmfile|--ignore-pnpmfile=(?!(?:true|1)$).*|--config\.ignore-pnpmfile.*|--global-pnpmfile.*)$/;
 /** Any later word that can switch the setting back on, so an install that also says so is read. */
 const IGNORE_SCRIPTS_OVERRIDE_ENV = /^npm_config_ignore_scripts=/i;
 const IGNORE_SCRIPTS_OVERRIDE_FLAG =
@@ -814,7 +814,8 @@ const isDryRun = ({
 }): boolean => {
   let dry = false;
   for (let index = 0; index < words.length; index += 1) {
-    const token = words[index] ?? '';
+    // The shell removes a backslash before it passes a word on, so `\--no-dry-run` reaches npm as `--no-dry-run`.
+    const token = (words[index] ?? '').replace(/\\(.)/g, '$1');
     // Fail closed: npm reads `--no-` prefixes case-insensitively, expands unique abbreviations and splits
     // `--flag=value`, so a flag word is a dry run only in the exact spellings below; any other flag that
     // names `dry`, or starts `--no-d`, switches it off.
@@ -1161,6 +1162,15 @@ const classifyManagerWords = ({
   }
   return facts;
 };
+
+/**
+ * True when `pnpm install <args>` is a confined install: scripts and the pnpmfile are off and nothing
+ * later switches either back on. This is the same test a `run:` line gets, applied to the argument list
+ * of `pnpm/action-setup`'s `run_install`, so the two cannot disagree on an override spelling.
+ */
+export const pnpmInstallIsConfined = (args: string[]): boolean =>
+  !classifyManagerWords({ manager: 'pnpm', rest: ['install', ...args], dirs: [], depth: 0 })
+    .runsOther;
 
 /** A heredoc whose body has not been read yet: its delimiter, and whether the receiving command runs the body as a script. */
 interface PendingHeredoc {

@@ -32,6 +32,7 @@ import {
   registryRunner,
   stripVersion,
   normalizeShell,
+  pnpmInstallIsConfined,
   stripShellComments
 } from './shell-commands.ts';
 import {
@@ -806,11 +807,12 @@ const usesIsCode = (raw: string): boolean => {
 };
 
 /**
- * True when `pnpm/action-setup`'s `run_install` runs an install that may run lifecycle scripts: anything
- * truthy, unless it is a list in which every entry carries both `--ignore-scripts` and `--ignore-pnpmfile` in its `args`. An expression
- * or text that does not parse fails closed.
+ * True when `pnpm/action-setup`'s `run_install` runs an install that may run repository code (lifecycle
+ * scripts or `.pnpmfile.cjs`): anything truthy, unless it is a list in which every entry's `args` make a
+ * confined install, judged by the same test a `run:` line gets, overrides included. An expression or
+ * text that does not parse fails closed.
  */
-const installRunsScripts = (value: string | undefined): boolean => {
+const installRunsRepoCode = (value: string | undefined): boolean => {
   if (!truthyInput(value) || value === undefined) return false;
   if (value.includes('${{')) return true;
   let parsed: unknown;
@@ -823,21 +825,28 @@ const installRunsScripts = (value: string | undefined): boolean => {
   return !parsed.every((entry: unknown) => {
     const args = (entry as { args?: unknown } | null)?.args;
     const list = Array.isArray(args) ? args : typeof args === 'string' ? args.split(/\s+/) : [];
-    const has = (flag: RegExp): boolean =>
-      list.some((arg) => typeof arg === 'string' && flag.test(arg));
-    // `.pnpmfile.cjs` is repository code pnpm runs at install, so scripts off alone is not inert.
-    return has(/^--ignore-scripts(?:=(?:true|1))?$/) && has(/^--ignore-pnpmfile(?:=(?:true|1))?$/);
+    return pnpmInstallIsConfined(list.map(String));
   });
 };
 
-/** The `with:` inputs of `changesets/action` that hold commands it runs. */
-const CHANGESETS_COMMAND_INPUTS = ['publish', 'publish-script', 'version'];
+/**
+ * The only `version:` inputs of `changesets/action` that pass: each is what the action runs when the input
+ * is left out, so naming it adds nothing. Matched as text, never run; any other value (a repository script,
+ * chained commands) is code.
+ */
+const PLAIN_CHANGESETS_VERSION = /^(?:(?:pnpm(?: exec)?|npx) )?changeset version$/;
+
+/** Whether a `changesets/action` `version:` input is something other than the plain default command. */
+const versionInputIsCode = (text: string | undefined): boolean =>
+  text !== undefined &&
+  text.trim() !== '' &&
+  !PLAIN_CHANGESETS_VERSION.test(text.replace(/[ \t]+/g, ' ').trim());
 
 /**
  * Whether an action step is code beside a publishing token. `pnpm/action-setup` is code when its install
  * may run scripts; `changesets/action` with a `publish` input is the recognised publish step, so it is not
- * code by itself, but the commands it is given are classified like a `run:` line (`commandsRunCode`); any
- * other use of it is code.
+ * code by itself, but the command in `publish` is classified like a `run:` line (`commandsRunCode`) and
+ * `version` must be the plain default; any other use of it is code.
  */
 const actionStepIsCode = ({
   raw,
@@ -849,12 +858,14 @@ const actionStepIsCode = ({
   commandsRunCode: (text: string) => boolean;
 }): boolean => {
   if (installsThroughAction({ uses: raw, with: withInputs }))
-    return installRunsScripts(withInputs['run_install']);
-  if (isChangesetsAction(raw) && changesetsPublishesPackages(withInputs))
-    return CHANGESETS_COMMAND_INPUTS.some((key) => {
-      const text = withInputs[key];
-      return text !== undefined && text.trim() !== '' && commandsRunCode(text);
-    });
+    return installRunsRepoCode(withInputs['run_install']);
+  if (isChangesetsAction(raw) && changesetsPublishesPackages(withInputs)) {
+    const publish = withInputs['publish'];
+    return (
+      (publish !== undefined && publish.trim() !== '' && commandsRunCode(publish)) ||
+      versionInputIsCode(withInputs['version'])
+    );
+  }
   return usesIsCode(raw);
 };
 
@@ -862,7 +873,7 @@ const isChangesetsAction = (uses: string | undefined): boolean =>
   uses !== undefined && /^changesets\/action@/i.test(uses);
 
 const changesetsPublishesPackages = (withInputs: Record<string, string>): boolean => {
-  const command = withInputs['publish'] ?? withInputs['publish-script'] ?? '';
+  const command = withInputs['publish'] ?? '';
   return command.trim() !== '' && !isTagOnly(command);
 };
 
@@ -1119,6 +1130,14 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       actionStepIsCode({ raw: step.uses.raw, withInputs: step.with, commandsRunCode })
     )
       runsOtherCode = true;
+    // `pnpm/action-setup` installing through `run_install` is a dependency install like a `run:` line's.
+    if (
+      step.uses !== undefined &&
+      !step.uses.local &&
+      installsThroughAction({ uses: step.uses.raw, with: step.with }) &&
+      installRunsRepoCode(step.with['run_install'])
+    )
+      runsCode = true;
     if (step.envSecretRefs.some(isNpmTokenRef)) npmToken = true;
     if (Object.entries(step.with).some(([key, expression]) => isNpmTokenRef({ key, expression })))
       npmToken = true;
@@ -1189,6 +1208,13 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
           actionStepIsCode({ raw: inner.uses, withInputs: inner.with, commandsRunCode })
         )
           runsOtherCode = true;
+        if (
+          inner.uses !== undefined &&
+          !inner.local &&
+          installsThroughAction({ uses: inner.uses, with: inner.with }) &&
+          installRunsRepoCode(inner.with['run_install'])
+        )
+          runsCode = true;
         if (inner.uses !== undefined)
           for (const value of Object.values(inner.with)) readInput(value, []);
       }
