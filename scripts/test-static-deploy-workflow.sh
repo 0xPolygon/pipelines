@@ -4,12 +4,12 @@
 # build job or more than the one deploy step, a build or an install script in
 # the job that holds the credential, a cache, a registry runner, a wider token
 # scope, a missing environment, or an unpinned third-party action. The
-# workflow is held to fixed lists: its top-level keys, each job's keys, each
-# job's steps in order, the run steps in full, what every action step is told,
-# the runner of each job and the deploy concurrency. A key, step or input that
-# is not on a list fails, so a change to the workflow changes this file in the
-# same commit. Text checks strip comment lines before matching; structural
-# checks parse the files with the `yaml` devDependency.
+# workflow is held to fixed lists: its top-level keys, the inputs it declares,
+# each job's keys, each job's steps in order, the run steps in full, what every
+# action step is told, the runner of each job and the deploy concurrency. A
+# key, step or input that is not on a list fails, so a change to the workflow
+# changes this file in the same commit. Text checks strip comment lines before
+# matching; structural checks parse the files with the `yaml` devDependency.
 #
 # Usage: bash scripts/test-static-deploy-workflow.sh [workflow-file] [trigger-file]
 # Requires: bash, grep, node, and the repo's devDependencies installed
@@ -85,6 +85,11 @@ expect "each job runs on ubuntu-latest" '["ubuntu-latest","ubuntu-latest"]' 'out
 
 ! grep -n 'pull_request' "$WORK/deploy.yml" "$WORK/trigger.yml" >"$WORK/out"
 check "no pull request trigger in either file" $? "$(head -3 "$WORK/out" | tr '\n' ';')"
+
+# --- Inputs ---
+# What a caller may pass, and what it gets when it passes nothing. The default
+# of `production_environment` decides which deploys need a release tag.
+expect "the declared inputs are exactly the expected names, each with its required flag, type and default" '{"assets_directory":{"required":false,"type":"string","default":"dist"},"build_env":{"required":false,"type":"string","default":""},"build_script":{"required":false,"type":"string","default":"build"},"environment":{"required":true,"type":"string"},"package_directory":{"required":false,"type":"string","default":""},"production_environment":{"required":false,"type":"string","default":"production"},"working_directory":{"required":false,"type":"string","default":"."},"wrangler_environment":{"required":false,"type":"string","default":""}}' 'out(Object.fromEntries(Object.entries(w.on?.workflow_call?.inputs ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, { required: v?.required, type: v?.type, default: v?.default }])))'
 
 # --- Permissions ---
 expect "workflow top-level permissions is {}" '{}' 'out(w.permissions)'
