@@ -66,14 +66,21 @@
 # patterns (exact file paths or globs) the bot must never modify;
 # everything else is allowed. Defaults to .github/** so a bare caller's
 # bot can't rewrite its own guardrails — an explicit caller value REPLACES
-# the default. Enforced in two layers: the parsed list is injected into
-# Claude's prompt (advisory), and a post-run hard gate diffs what was
+# the default. Enforced in three layers (the hook is described last): the
+# parsed list is injected into Claude's prompt (advisory), and a post-run
+# hard gate diffs what was
 # actually pushed against the policy — on violation it reverts the branch
 # to its pre-run state (via an API commit, so branch protection requiring
 # verified commits is satisfied), comments on the PR, and applies the
 # kill-switch label. Entries with no glob characters match exactly one
 # repo-relative path. Invalid patterns fail closed: the run skips with a
-# PR comment instead of running unrestricted.
+# PR comment instead of running unrestricted. A third layer sits in front
+# of the hard gate: while the policy is enforced, a PreToolUse hook (written
+# by the workflow to the runner's temp directory, where the agent cannot
+# write) refuses the agent's commit and delete tools before they commit a
+# denied path, using the same matcher and policy file as the gate. Each
+# refusal fails the job and reaches the PR as the run-failed comment. With no
+# policy there is no hook.
 #
 # Security: the two Claude jobs run with a write token and repo secrets. They
 # refuse fork PRs and pull requests opened by dependency-update accounts,
@@ -521,14 +528,192 @@ jobs:
           git cat-file -e "${HEAD_SHA}^{commit}" || { echo "::error::the PR head commit is not in the checkout"; exit 1; }
           git remote set-url origin "file://$(git rev-parse --show-toplevel)"
 
+      # Prevention layer for denied_paths. The agent writes to the remote
+      # only through two tools, mcp__github_file_ops__commit_files and
+      # mcp__github_file_ops__delete_files. A PreToolUse hook refuses either
+      # call whose paths the policy denies, before anything is committed; the
+      # hard gate below stays as the backstop. The hook asks the same matcher
+      # script and policy file as the gate (one set of rules), and blocks on
+      # anything it cannot judge: unreadable input, an unknown input shape, a
+      # missing or empty policy, a matcher that is missing, changed or fails.
+      # Claude Code lets a call through when a hook fails in any way except by
+      # exiting 2, so the hook command turns every non-zero outcome into 2.
+      # The hook script, its settings and its denial log live in $RUNNER_TEMP,
+      # which the agent cannot write, and reach the agent action through its
+      # `settings` input (the action merges it into the user settings, the only
+      # settings source this job reads). Installed only when the policy is
+      # enforced; with no policy there is nothing to block and no hook.
+      - name: Install path policy hook
+        id: hook
+        if: steps.attempts.outputs.proceed == 'true' && steps.policy.outputs.enforce == 'true'
+        env:
+          SCRIPT_SHA: ${{ steps.policy.outputs.script_sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          # The values below are written into a shell command inside a JSON
+          # file, so only plain absolute paths and a hex hash are accepted.
+          case "$RUNNER_TEMP" in /*) ;; *) fail "RUNNER_TEMP is not an absolute path";; esac
+          case "$RUNNER_TEMP" in *[!A-Za-z0-9._/-]*) fail "RUNNER_TEMP holds characters the hook command cannot carry";; esac
+          case "$SCRIPT_SHA" in ''|*[!0-9a-f]*) fail "the policy matcher hash was not recorded";; esac
+          [ "${#SCRIPT_SHA}" -eq 64 ] || fail "the policy matcher hash was not recorded"
+          PY=$(command -v python3) || fail "no python interpreter found"
+          case "$PY" in /*) ;; *) fail "the python interpreter is not an absolute path";; esac
+          case "$PY" in *[!A-Za-z0-9._/-]*) fail "the python interpreter path holds characters the hook command cannot carry";; esac
+
+          cat > "$RUNNER_TEMP/autofix-path-hook.py" <<'PYEOF'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+
+          # argv[1]: directory holding pathpolicy.py, denied_paths.txt and the
+          # denial log. argv[2]: the sha256 the matcher script must still have.
+          # Reads the hook input (JSON) on stdin and exits 0 to let the call
+          # through. Every other outcome is a block (the hook command turns any
+          # non-zero exit into 2).
+
+          COMMIT = "mcp__github_file_ops__commit_files"
+          DELETE = "mcp__github_file_ops__delete_files"
+
+
+          class Deny(Exception):
+              def __init__(self, reason, paths=()):
+                  super().__init__(reason)
+                  self.reason = reason
+                  self.paths = list(paths)
+
+
+          def normalise(raw):
+              # The commit tool resolves each path against the repository root,
+              # so "a//b", "./a/b" and "a/./b" all name a/b; the gate sees git's
+              # repo-relative form. Collapse to that form, and refuse outright
+              # anything that could name a path outside it.
+              if not isinstance(raw, str):
+                  raise Deny("a path is not a string")
+              if "\0" in raw:
+                  raise Deny("a path contains a NUL byte")
+              if raw.startswith("/"):
+                  raise Deny(f"absolute path refused: {raw!r}")
+              parts = raw.split("/")
+              if ".." in parts:
+                  raise Deny(f"path with a '..' segment refused: {raw!r}")
+              kept = [p for p in parts if p not in ("", ".")]
+              if not kept:
+                  raise Deny(f"empty path refused: {raw!r}")
+              return "/".join(kept)
+
+
+          def sha256_of(path):
+              with open(path, "rb") as fh:
+                  return hashlib.sha256(fh.read()).hexdigest()
+
+
+          def decide(data, tmp, want):
+              name = data.get("tool_name")
+              if not isinstance(name, str):
+                  raise Deny("the hook input has no tool_name")
+              if name not in (COMMIT, DELETE):
+                  return
+              key = "files" if name == COMMIT else "paths"
+              tool_input = data.get("tool_input")
+              items = tool_input.get(key) if isinstance(tool_input, dict) else None
+              if not isinstance(items, list) or not items:
+                  raise Deny(f"tool_input.{key} is missing or empty")
+              paths = [normalise(p) for p in items]
+
+              matcher = os.path.join(tmp, "pathpolicy.py")
+              policy = os.path.join(tmp, "denied_paths.txt")
+              if not os.path.isfile(matcher):
+                  raise Deny("the policy matcher is missing")
+              if sha256_of(matcher) != want:
+                  raise Deny("the policy matcher was modified")
+              if not os.path.isfile(policy):
+                  raise Deny("the policy file is missing")
+              with open(policy) as fh:
+                  lines = [l.strip() for l in fh.read().splitlines()]
+              if not [l for l in lines if l and not l.startswith("#")]:
+                  raise Deny("the policy file holds no patterns")
+
+              # Same call the hard gate makes: NUL-delimited paths on stdin;
+              # exit 0 = none denied, 1 = violations on stdout, other = error.
+              stdin = b"".join(p.encode("utf-8", "surrogateescape") + b"\0" for p in paths)
+              proc = subprocess.run(
+                  [sys.executable, "-P", matcher, "check", policy],
+                  input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
+              )
+              if proc.returncode == 0:
+                  return
+              if proc.returncode == 1:
+                  hit = [l for l in proc.stdout.decode("utf-8", "replace").split("\n") if l]
+                  if hit:
+                      raise Deny("the paths are denied by the repository's denied_paths policy", hit)
+                  raise Deny("the policy matcher reported a violation without naming a path")
+              raise Deny(f"the policy matcher failed (exit {proc.returncode})")
+
+
+          def report(tmp, tool, reason, paths):
+              shown = f" (paths: {', '.join(paths)})" if paths else ""
+              message = (
+                  f"Blocked by the repository's autofix path policy: {reason}{shown}. "
+                  "Nothing was committed. Do not retry these paths. If the fix needs them, "
+                  "comment your diagnosis, apply the kill-switch label from your instructions, and stop.\n"
+              )
+              try:
+                  sys.stderr.buffer.write(message.encode("utf-8", "backslashreplace"))
+                  sys.stderr.flush()
+              except Exception:
+                  pass
+              # One JSON line per denial for the report step. '%' is escaped so
+              # a path cannot smuggle an Actions workflow-command escape into it.
+              try:
+                  line = json.dumps({"tool": tool, "reason": reason, "paths": paths})
+                  with open(os.path.join(tmp, "autofix-hook-denials.log"), "a") as fh:
+                      fh.write(line.replace("%", "\\u0025") + "\n")
+              except Exception:
+                  pass
+
+
+          if __name__ == "__main__":
+              tmp = sys.argv[1] if len(sys.argv) > 1 else "."
+              tool = None
+              code, reason, hit = 0, "", []
+              try:
+                  data = json.loads(sys.stdin.buffer.read())
+                  if not isinstance(data, dict):
+                      raise Deny("the hook input is not a JSON object")
+                  if isinstance(data.get("tool_name"), str):
+                      tool = data["tool_name"]
+                  decide(data, tmp, sys.argv[2])
+              except Deny as d:
+                  code, reason, hit = 2, d.reason, d.paths
+              except BaseException as e:
+                  code, reason = 2, f"the hook could not judge the call ({type(e).__name__})"
+              if code:
+                  report(tmp, tool, reason, hit)
+              sys.exit(code)
+          PYEOF
+          : > "$RUNNER_TEMP/autofix-hook-denials.log"
+
+          # python -P (safe path) like every other interpreter call here. The
+          # command ends by mapping any outcome but a clean exit 0 to exit 2.
+          HOOK_CMD="$PY -P $RUNNER_TEMP/autofix-path-hook.py $RUNNER_TEMP $SCRIPT_SHA; rc=\$?; [ \$rc -eq 0 ] || exit 2"
+          printf '{"permissions":{"blockWritesOutsideWorkingDirectories":true},"hooks":{"PreToolUse":[{"matcher":"%s","hooks":[{"type":"command","command":"%s","timeout":30}]}]}}\n' \
+            "mcp__github_file_ops__commit_files|mcp__github_file_ops__delete_files" "$HOOK_CMD" \
+            > "$RUNNER_TEMP/autofix-hook-settings.json"
+          echo "settings=$RUNNER_TEMP/autofix-hook-settings.json" >> "$GITHUB_OUTPUT"
+
       - name: Fix review feedback
-        # The trailing clause makes the gate coupling explicit: when the
+        # The trailing clauses make the gate coupling explicit: when the
         # policy is enforced, Claude must not run unless the pre-run head
-        # snapshot (which the hard gate diffs against) was recorded.
+        # snapshot (which the hard gate diffs against) was recorded and the
+        # path policy hook was installed.
         if: >-
           steps.attempts.outputs.proceed == 'true' &&
           steps.policy.outputs.valid == 'true' &&
-          (steps.policy.outputs.enforce != 'true' || steps.before.outcome == 'success')
+          (steps.policy.outputs.enforce != 'true' || steps.before.outcome == 'success') &&
+          (steps.policy.outputs.enforce != 'true' || steps.hook.outcome == 'success')
         uses: anthropics/claude-code-action@4845bacbb38b3c4b15d948f035349786f678e068 # v1.0.267
         env:
           # Commands the agent starts do not receive the model API credential.
@@ -536,8 +721,10 @@ jobs:
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1'
         with:
           anthropic_api_key: ${{ secrets.CLAUDE_API_KEY }}
-          # File tools cannot write outside the working directory.
-          settings: '{"permissions":{"blockWritesOutsideWorkingDirectories":true}}'
+          # File tools cannot write outside the working directory. When the
+          # path policy is enforced, the settings come from the file the hook
+          # step wrote (the same permission plus the hook).
+          settings: ${{ steps.hook.outputs.settings || '{"permissions":{"blockWritesOutsideWorkingDirectories":true}}' }}
           # Bot actor gate — see the allowed_bots input. Note that events
           # created with the default GITHUB_TOKEN (e.g. Codegenie without a
           # custom app token) never trigger workflow runs at all, regardless
@@ -761,6 +948,21 @@ jobs:
             fail_closed "Claude autofix modified files in its denied paths and the branch has been reverted to its pre-run state. Violating paths: $(echo "$VIOLATIONS" | tr '\n' ' '). Configured via the \`denied_paths\` input (default: \`.github/**\`). A human needs to take over; remove the \`$STOP_LABEL\` label to re-enable the bot."
           else
             fail_closed "Claude autofix modified files in its denied paths (violating paths: $(echo "$VIOLATIONS" | tr '\n' ' ')), but the pushed range contains commits not attributable to the bot, so nothing was reverted automatically. A human must clean up the branch. Remove the \`$STOP_LABEL\` label to re-enable the bot."
+          fi
+
+      # Surface what the path policy hook refused: one error line in the run
+      # log, and a failed job, which the notify step below turns into the PR
+      # comment. A missing denial log means the hook's own files are gone, which
+      # is also a failure.
+      - name: Report blocked writes
+        if: always() && steps.hook.outcome == 'success'
+        run: |
+          set -euo pipefail
+          LOG="$RUNNER_TEMP/autofix-hook-denials.log"
+          [ -f "$LOG" ] || { echo "::error::the path policy hook's denial log is missing"; exit 1; }
+          if [ -s "$LOG" ]; then
+            echo "::error::Claude autofix tried to write paths denied by denied_paths and the path policy hook blocked it: $(head -c 1500 "$LOG" | tr '\n' ' ')"
+            exit 1
           fi
 
       # If the action step above errors out (hits --max-turns, crashes, etc.)
@@ -1356,16 +1558,183 @@ jobs:
           echo "branch=$DEFAULT_BRANCH" >> "$GITHUB_OUTPUT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
+      # Prevention layer for denied_paths: a PreToolUse hook that refuses the
+      # agent's two remote-writing tools when a path is denied. Same step, same
+      # script and same fail-closed behaviour as in the fix-review-feedback
+      # job; see the note on the step of the same name there.
+      - name: Install path policy hook
+        id: hook
+        if: steps.attempts.outputs.proceed == 'true' && steps.policy.outputs.enforce == 'true'
+        env:
+          SCRIPT_SHA: ${{ steps.policy.outputs.script_sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          # The values below are written into a shell command inside a JSON
+          # file, so only plain absolute paths and a hex hash are accepted.
+          case "$RUNNER_TEMP" in /*) ;; *) fail "RUNNER_TEMP is not an absolute path";; esac
+          case "$RUNNER_TEMP" in *[!A-Za-z0-9._/-]*) fail "RUNNER_TEMP holds characters the hook command cannot carry";; esac
+          case "$SCRIPT_SHA" in ''|*[!0-9a-f]*) fail "the policy matcher hash was not recorded";; esac
+          [ "${#SCRIPT_SHA}" -eq 64 ] || fail "the policy matcher hash was not recorded"
+          PY=$(command -v python3) || fail "no python interpreter found"
+          case "$PY" in /*) ;; *) fail "the python interpreter is not an absolute path";; esac
+          case "$PY" in *[!A-Za-z0-9._/-]*) fail "the python interpreter path holds characters the hook command cannot carry";; esac
+
+          cat > "$RUNNER_TEMP/autofix-path-hook.py" <<'PYEOF'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+
+          # argv[1]: directory holding pathpolicy.py, denied_paths.txt and the
+          # denial log. argv[2]: the sha256 the matcher script must still have.
+          # Reads the hook input (JSON) on stdin and exits 0 to let the call
+          # through. Every other outcome is a block (the hook command turns any
+          # non-zero exit into 2).
+
+          COMMIT = "mcp__github_file_ops__commit_files"
+          DELETE = "mcp__github_file_ops__delete_files"
+
+
+          class Deny(Exception):
+              def __init__(self, reason, paths=()):
+                  super().__init__(reason)
+                  self.reason = reason
+                  self.paths = list(paths)
+
+
+          def normalise(raw):
+              # The commit tool resolves each path against the repository root,
+              # so "a//b", "./a/b" and "a/./b" all name a/b; the gate sees git's
+              # repo-relative form. Collapse to that form, and refuse outright
+              # anything that could name a path outside it.
+              if not isinstance(raw, str):
+                  raise Deny("a path is not a string")
+              if "\0" in raw:
+                  raise Deny("a path contains a NUL byte")
+              if raw.startswith("/"):
+                  raise Deny(f"absolute path refused: {raw!r}")
+              parts = raw.split("/")
+              if ".." in parts:
+                  raise Deny(f"path with a '..' segment refused: {raw!r}")
+              kept = [p for p in parts if p not in ("", ".")]
+              if not kept:
+                  raise Deny(f"empty path refused: {raw!r}")
+              return "/".join(kept)
+
+
+          def sha256_of(path):
+              with open(path, "rb") as fh:
+                  return hashlib.sha256(fh.read()).hexdigest()
+
+
+          def decide(data, tmp, want):
+              name = data.get("tool_name")
+              if not isinstance(name, str):
+                  raise Deny("the hook input has no tool_name")
+              if name not in (COMMIT, DELETE):
+                  return
+              key = "files" if name == COMMIT else "paths"
+              tool_input = data.get("tool_input")
+              items = tool_input.get(key) if isinstance(tool_input, dict) else None
+              if not isinstance(items, list) or not items:
+                  raise Deny(f"tool_input.{key} is missing or empty")
+              paths = [normalise(p) for p in items]
+
+              matcher = os.path.join(tmp, "pathpolicy.py")
+              policy = os.path.join(tmp, "denied_paths.txt")
+              if not os.path.isfile(matcher):
+                  raise Deny("the policy matcher is missing")
+              if sha256_of(matcher) != want:
+                  raise Deny("the policy matcher was modified")
+              if not os.path.isfile(policy):
+                  raise Deny("the policy file is missing")
+              with open(policy) as fh:
+                  lines = [l.strip() for l in fh.read().splitlines()]
+              if not [l for l in lines if l and not l.startswith("#")]:
+                  raise Deny("the policy file holds no patterns")
+
+              # Same call the hard gate makes: NUL-delimited paths on stdin;
+              # exit 0 = none denied, 1 = violations on stdout, other = error.
+              stdin = b"".join(p.encode("utf-8", "surrogateescape") + b"\0" for p in paths)
+              proc = subprocess.run(
+                  [sys.executable, "-P", matcher, "check", policy],
+                  input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
+              )
+              if proc.returncode == 0:
+                  return
+              if proc.returncode == 1:
+                  hit = [l for l in proc.stdout.decode("utf-8", "replace").split("\n") if l]
+                  if hit:
+                      raise Deny("the paths are denied by the repository's denied_paths policy", hit)
+                  raise Deny("the policy matcher reported a violation without naming a path")
+              raise Deny(f"the policy matcher failed (exit {proc.returncode})")
+
+
+          def report(tmp, tool, reason, paths):
+              shown = f" (paths: {', '.join(paths)})" if paths else ""
+              message = (
+                  f"Blocked by the repository's autofix path policy: {reason}{shown}. "
+                  "Nothing was committed. Do not retry these paths. If the fix needs them, "
+                  "comment your diagnosis, apply the kill-switch label from your instructions, and stop.\n"
+              )
+              try:
+                  sys.stderr.buffer.write(message.encode("utf-8", "backslashreplace"))
+                  sys.stderr.flush()
+              except Exception:
+                  pass
+              # One JSON line per denial for the report step. '%' is escaped so
+              # a path cannot smuggle an Actions workflow-command escape into it.
+              try:
+                  line = json.dumps({"tool": tool, "reason": reason, "paths": paths})
+                  with open(os.path.join(tmp, "autofix-hook-denials.log"), "a") as fh:
+                      fh.write(line.replace("%", "\\u0025") + "\n")
+              except Exception:
+                  pass
+
+
+          if __name__ == "__main__":
+              tmp = sys.argv[1] if len(sys.argv) > 1 else "."
+              tool = None
+              code, reason, hit = 0, "", []
+              try:
+                  data = json.loads(sys.stdin.buffer.read())
+                  if not isinstance(data, dict):
+                      raise Deny("the hook input is not a JSON object")
+                  if isinstance(data.get("tool_name"), str):
+                      tool = data["tool_name"]
+                  decide(data, tmp, sys.argv[2])
+              except Deny as d:
+                  code, reason, hit = 2, d.reason, d.paths
+              except BaseException as e:
+                  code, reason = 2, f"the hook could not judge the call ({type(e).__name__})"
+              if code:
+                  report(tmp, tool, reason, hit)
+              sys.exit(code)
+          PYEOF
+          : > "$RUNNER_TEMP/autofix-hook-denials.log"
+
+          # python -P (safe path) like every other interpreter call here. The
+          # command ends by mapping any outcome but a clean exit 0 to exit 2.
+          HOOK_CMD="$PY -P $RUNNER_TEMP/autofix-path-hook.py $RUNNER_TEMP $SCRIPT_SHA; rc=\$?; [ \$rc -eq 0 ] || exit 2"
+          printf '{"permissions":{"blockWritesOutsideWorkingDirectories":true},"hooks":{"PreToolUse":[{"matcher":"%s","hooks":[{"type":"command","command":"%s","timeout":30}]}]}}\n' \
+            "mcp__github_file_ops__commit_files|mcp__github_file_ops__delete_files" "$HOOK_CMD" \
+            > "$RUNNER_TEMP/autofix-hook-settings.json"
+          echo "settings=$RUNNER_TEMP/autofix-hook-settings.json" >> "$GITHUB_OUTPUT"
+
       - name: Fix failing checks
         # The trailing clauses make the gate coupling explicit: when the
         # policy is enforced, Claude must not run unless the pre-run head
-        # snapshot (which the hard gate diffs against) was recorded, and it
-        # never runs without the default branch snapshot.
+        # snapshot (which the hard gate diffs against) was recorded and the
+        # path policy hook was installed, and it never runs without the
+        # default branch snapshot.
         if: >-
           steps.attempts.outputs.proceed == 'true' &&
           steps.policy.outputs.valid == 'true' &&
           steps.default_before.outcome == 'success' &&
-          (steps.policy.outputs.enforce != 'true' || steps.before.outcome == 'success')
+          (steps.policy.outputs.enforce != 'true' || steps.before.outcome == 'success') &&
+          (steps.policy.outputs.enforce != 'true' || steps.hook.outcome == 'success')
         uses: anthropics/claude-code-action@4845bacbb38b3c4b15d948f035349786f678e068 # v1.0.267
         env:
           # Commands the agent starts do not receive the model API credential.
@@ -1377,8 +1746,10 @@ jobs:
           CLAUDE_BRANCH: ${{ steps.pr.outputs.head_ref }}
         with:
           anthropic_api_key: ${{ secrets.CLAUDE_API_KEY }}
-          # File tools cannot write outside the working directory.
-          settings: '{"permissions":{"blockWritesOutsideWorkingDirectories":true}}'
+          # File tools cannot write outside the working directory. When the
+          # path policy is enforced, the settings come from the file the hook
+          # step wrote (the same permission plus the hook).
+          settings: ${{ steps.hook.outputs.settings || '{"permissions":{"blockWritesOutsideWorkingDirectories":true}}' }}
           # No allowed_bots here: on repository_dispatch the action skips its
           # actor check entirely (src/entrypoints/prepare.ts only checks
           # entity and workflow_run contexts), so the input would be inert.
@@ -1617,6 +1988,18 @@ jobs:
             fail_closed "Claude autofix modified files in its denied paths and the branch has been reverted to its pre-run state. Violating paths: $(echo "$VIOLATIONS" | tr '\n' ' '). Configured via the \`denied_paths\` input (default: \`.github/**\`). A human needs to take over; remove the \`$STOP_LABEL\` label to re-enable the bot."
           else
             fail_closed "Claude autofix modified files in its denied paths (violating paths: $(echo "$VIOLATIONS" | tr '\n' ' ')), but the pushed range contains commits not attributable to the bot, so nothing was reverted automatically. A human must clean up the branch. Remove the \`$STOP_LABEL\` label to re-enable the bot."
+          fi
+
+      # See the note on the fix-review-feedback job's step of the same name.
+      - name: Report blocked writes
+        if: always() && steps.hook.outcome == 'success'
+        run: |
+          set -euo pipefail
+          LOG="$RUNNER_TEMP/autofix-hook-denials.log"
+          [ -f "$LOG" ] || { echo "::error::the path policy hook's denial log is missing"; exit 1; }
+          if [ -s "$LOG" ]; then
+            echo "::error::Claude autofix tried to write paths denied by denied_paths and the path policy hook blocked it: $(head -c 1500 "$LOG" | tr '\n' ' ')"
+            exit 1
           fi
 
       # Skipped when the hard gate already posted its own, more specific
