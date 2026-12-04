@@ -244,6 +244,22 @@ jobs:
               core.info(`PR author ${pr.user.login} is a dependency-update account. Skipping.`);
               return;
             }
+            // The agent action puts the branch name unencoded into API URLs,
+            // so only a plain name is accepted: letters, digits, '.', '_',
+            // '/', '-'; no leading '-' and no '..'. The name is read live;
+            // an API error or an empty answer is a refusal.
+            let headRef = '';
+            try {
+              const { data } = await github.rest.pulls.get({ ...context.repo, pull_number: pr.number });
+              headRef = String(data.head.ref || '');
+            } catch (err) {
+              core.warning(`Could not read the head branch of PR #${pr.number}: ${err.message}`);
+              return;
+            }
+            if (!/^[A-Za-z0-9._/-]+$/.test(headRef) || headRef.startsWith('-') || headRef.includes('..')) {
+              core.info(`Head branch of PR #${pr.number} is empty or uses characters outside [A-Za-z0-9._/-]. Skipping.`);
+              return;
+            }
             if (reviewer.type === 'Bot' || reviewer.login.endsWith('[bot]')) {
               const allowed = String(process.env.ALLOWED_BOTS || '').trim();
               if (allowed !== '*' && !list(allowed).includes(norm(reviewer.login))) {
@@ -980,6 +996,18 @@ jobs:
             echo "Fork PR; refusing to run autofix in a privileged context."
             exit 0
           fi
+          # The agent action puts the branch name unencoded into API URLs, so
+          # a name with a URL-significant character ('#', '?', '%') would
+          # make its commit tool address a different branch (the default
+          # branch for 'main#x'), and an empty name makes it fall back to the
+          # default branch. Only a plain name is accepted: letters, digits,
+          # '.', '_', '/', '-'; no leading '-' and no '..'.
+          HEAD_REF=$(echo "$PR_INFO" | jq -r '.headRefName')
+          case "$HEAD_REF" in
+            ''|-*|*..*|*[!A-Za-z0-9._/-]*)
+              echo "PR #$PR_NUMBER head branch name is empty or uses characters outside [A-Za-z0-9._/-]; refusing to run autofix."
+              exit 0;;
+          esac
           if echo "$PR_INFO" | jq -e --arg l "$STOP_LABEL" '.labels[] | select(.name == $l)' > /dev/null; then
             echo "Stop label present. Skipping."
             exit 0

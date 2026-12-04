@@ -385,7 +385,13 @@ const core = {
 };
 const github = {
   rest: {
-    pulls: { get: async () => ({ data: { user: { login: s.prAuthor || 'author' } } }) },
+    pulls: {
+      get: async () => {
+        if (s.headRef === 'error') throw new Error('boom');
+        const ref = s.headRef === undefined ? 'feature/ok-1.2_x' : s.headRef;
+        return { data: { user: { login: s.prAuthor || 'author' }, head: { ref } } };
+      }
+    },
     repos: {
       getCollaboratorPermissionLevel: async () => {
         if (s.perm === 'error') throw new Error('boom');
@@ -399,7 +405,7 @@ const context = {
   repo: { owner: 'o', repo: 'r' },
   actor: s.actor,
   payload: {
-    pull_request: { user: { login: s.prAuthor || 'author' } },
+    pull_request: { number: 7, user: { login: s.prAuthor || 'author' } },
     review: { user: { login: s.actor, type: s.actor.endsWith('[bot]') ? 'Bot' : 'User' } }
   }
 };
@@ -409,12 +415,19 @@ process.env.PR_NUMBER = '7';
 new AsyncFunction('github', 'core', 'context', body)(github, core, context)
   .then(() => console.log(proceed), () => console.log('error'));
 JSEOF
-# authz JOB ACTOR ALLOWED PERM_JSON -> true | false | error | missing
+# authz JOB ACTOR ALLOWED PERM_JSON [HEAD_REF] -> true | false | error | missing
+# HEAD_REF defaults to a normal branch name; the literal word error makes the
+# pull request lookup fail.
 authz() {
   authz_script "$1" > "$SCRATCH/authz-$1.js"
   [ -s "$SCRATCH/authz-$1.js" ] || { echo missing; return; }
-  node "$SCRATCH/run-authz.cjs" "$SCRATCH/authz-$1.js" \
-    "{\"actor\":\"$2\",\"allowed\":\"$3\",\"perm\":$4}"
+  local scenario
+  scenario=$(jq -cn --arg actor "$2" --arg allowed "$3" --argjson perm "$4" \
+    '{actor: $actor, allowed: $allowed, perm: $perm}')
+  if [ "$#" -ge 5 ]; then
+    scenario=$(printf '%s' "$scenario" | jq -c --arg ref "$5" '. + {headRef: $ref}')
+  fi
+  node "$SCRATCH/run-authz.cjs" "$SCRATCH/authz-$1.js" "$scenario"
 }
 for job in fix-review-feedback fix-failing-checks; do
   check "H1 $job: human with read access only is refused" false \
@@ -444,6 +457,27 @@ for job in fix-review-feedback fix-failing-checks; do
 done
 check "H1 fix-failing-checks: github-actions[bot] still passes with the empty default" true \
   "$(authz fix-failing-checks 'github-actions[bot]' '' '{}')"
+
+echo "Head branch name check, review job (extracted github-script, stubbed API)"
+# The tag-mode action puts the branch name unencoded into API URLs, so the
+# review job's requester step refuses names outside [A-Za-z0-9._/-].
+W='{"permission":"write","role_name":"write"}'
+check "D1 fix-review-feedback: ordinary branch name passes" true \
+  "$(authz fix-review-feedback alice '' "$W" 'feature/ok-1.2_x')"
+check "D1 fix-review-feedback: name with '#' is refused" false \
+  "$(authz fix-review-feedback alice '' "$W" 'main#x')"
+check "D1 fix-review-feedback: empty name is refused" false \
+  "$(authz fix-review-feedback alice '' "$W" '')"
+check "D1 fix-review-feedback: name with a leading '-' is refused" false \
+  "$(authz fix-review-feedback alice '' "$W" '-x')"
+check "D1 fix-review-feedback: name containing '..' is refused" false \
+  "$(authz fix-review-feedback alice '' "$W" 'a..b')"
+check "D1 fix-review-feedback: name with '?' or '%' is refused" "false false" \
+  "$(authz fix-review-feedback alice '' "$W" 'a?b') $(authz fix-review-feedback alice '' "$W" 'a%23b')"
+check "D1 fix-review-feedback: pull request lookup error is refused" false \
+  "$(authz fix-review-feedback alice '' "$W" 'error')"
+check "D1 fix-review-feedback: bad name is refused for an allowed bot too" false \
+  "$(authz fix-review-feedback 'my-reviewer[bot]' 'my-reviewer[bot]' '{}' 'main#x')"
 
 echo "Trigger path policy"
 # The trigger's denied_paths value: the non-comment lines under `denied_paths: |`.
@@ -525,6 +559,44 @@ check "C3 default branch unchanged passes" "0 0" "$(compare ok "$SHA_A")"
 check "C3 default branch moved fails with one ::error::" "1 1" "$(compare ok "$SHA_B")"
 check "C3 API error fails closed with one ::error::" "1 1" "$(compare error '')"
 check "C3 empty answer fails closed" "1 1" "$(compare ok '')"
+
+echo "Head branch name check, fixer job (extracted shell, stubbed gh)"
+# The pr step's run: block, dedented, with the repository expression filled in.
+fixer_step "Read dispatch payload and re-check preconditions" \
+  | awk '/^        run: \|$/ { on = 1; next } on && /^          / { sub(/^          /, ""); print }' \
+  | sed 's/\${{ github.repository }}/o\/r/' > "$SCRATCH/pr_step.sh"
+if [ -s "$SCRATCH/pr_step.sh" ]; then
+  pass "D2 fixer precondition step is a run block that can be extracted"
+else
+  fail "D2 fixer precondition step is a run block that can be extracted (not found)"
+fi
+mkdir -p "$SCRATCH/bin-pr"
+# gh stub: `gh pr view` prints GH_PR_INFO; `gh api` (the failing-check count) prints 1.
+printf '%s\n' '#!/usr/bin/env bash' \
+  'if [ "$1" = "pr" ]; then printf "%s\n" "$GH_PR_INFO"; else echo 1; fi' > "$SCRATCH/bin-pr/gh"
+chmod +x "$SCRATCH/bin-pr/gh"
+# fixer_pr HEAD_REF -> proceed value the step wrote last (true | false)
+fixer_pr() {
+  [ -s "$SCRATCH/pr_step.sh" ] || { echo missing; return; }
+  local info out
+  info=$(jq -cn --arg ref "$1" --arg sha "$SHA_A" \
+    '{state: "OPEN", baseRefName: "main", headRefName: $ref, headRefOid: $sha, isCrossRepository: false, labels: []}')
+  out="$SCRATCH/pr_out"
+  : > "$out"
+  set +e
+  PATH="$SCRATCH/bin-pr:$PATH" GH_PR_INFO="$info" GITHUB_OUTPUT="$out" PR_NUMBER=7 HEAD_SHA="$SHA_A" \
+    SOURCE=test STOP_LABEL=stop GH_TOKEN=x bash "$SCRATCH/pr_step.sh" > /dev/null 2>&1
+  set -e
+  grep '^proceed=' "$out" | tail -1 | sed 's/^proceed=//'
+}
+check "D2 fix-failing-checks: ordinary branch name passes" true "$(fixer_pr 'feature/ok-1.2_x')"
+check "D2 fix-failing-checks: name with '#' is refused" false "$(fixer_pr 'main#x')"
+check "D2 fix-failing-checks: empty name is refused" false "$(fixer_pr '')"
+check "D2 fix-failing-checks: name with a leading '-' is refused" false "$(fixer_pr '-x')"
+check "D2 fix-failing-checks: name containing '..' is refused" false "$(fixer_pr 'a..b')"
+check "D2 fix-failing-checks: name with '?' or '%' is refused" "false false" \
+  "$(fixer_pr 'a?b') $(fixer_pr 'a%23b')"
+check "D2 fix-failing-checks: name with a space is refused" false "$(fixer_pr 'a b')"
 
 echo
 echo "Passed: $PASS  Failed: $FAIL"
