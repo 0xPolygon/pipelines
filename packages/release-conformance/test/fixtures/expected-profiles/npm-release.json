@@ -22,6 +22,7 @@
   "floor": {
     "contents": "write",
     "pull-requests": "write",
+    "actions": "read",
     "id-token": "write"
   },
   "ceiling": {

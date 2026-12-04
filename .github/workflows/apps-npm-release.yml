@@ -14,6 +14,10 @@ name: npm release
 #             @changesets/cli 3.x only. Creates the local git tags with the
 #             repository's own CLI in a job that holds no token, and uploads
 #             the tags and the expected tag set as one artifact.
+#   publish-preflight
+#             runs only when there are tarballs. Fails, before publish
+#             starts, unless the repository's `npm-publish` environment is
+#             protected. The only job with `actions: read`.
 #   publish   runs only when there are tarballs. Downloads the artifact and
 #             publishes the tarballs with the npm client that ships with the
 #             pinned Node version, authenticating through OIDC trusted
@@ -437,6 +441,40 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  publish-preflight:
+    # Fails closed, before `publish` starts, unless the repository's
+    # `npm-publish` environment exists and is protected. GitHub creates a
+    # missing environment, with no protection, the moment a job that names it
+    # starts. `publish` is the only job that names it and it waits for this
+    # job, so a failed preflight means GitHub never auto-creates an
+    # unprotected `npm-publish`. Runs under the same condition as `publish`.
+    #
+    # The only job in this workflow with `actions: read`: that scope lets it
+    # read the environment's protection rules and branch policies through the
+    # API (a private repository answers 404 without it). It holds no other
+    # credential, installs nothing and checks out no caller code; the script
+    # is read from this workflow's own commit.
+    needs: [version, build]
+    if: inputs.snapshot_tag == '' && needs.build.outputs.has_tarballs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read # read the npm-publish environment and its branch policies
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .pipelines
+          sparse-checkout: scripts/check-publish-environment.sh
+          persist-credentials: false
+
+      - name: Check the npm-publish environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPOSITORY: ${{ github.repository }}
+        run: bash .pipelines/scripts/check-publish-environment.sh "$TARGET_REPOSITORY"
+
   publish:
     # Runs only when build packed at least one tarball. Checks out and
     # installs no repository code: it downloads the artifact and publishes it
@@ -444,10 +482,12 @@ jobs:
     # runner's OIDC identity. It waits for collect-tags because publishing is
     # the one irreversible step: a tag-collection failure must stop it rather
     # than leave versions published with no tags. The status function keeps a
-    # skipped need (collect-tags on 2.x) from skipping this job implicitly.
-    needs: [version, build, collect-tags]
+    # skipped need (collect-tags on 2.x) from skipping this job implicitly, so
+    # the condition must also require publish-preflight's success explicitly:
+    # without that, a failed preflight would not stop the publish.
+    needs: [version, build, collect-tags, publish-preflight]
     # The ${{ }} wrapper is required: a plain YAML scalar cannot start with `!`.
-    if: ${{ !cancelled() && inputs.snapshot_tag == '' && needs.build.result == 'success' && needs.build.outputs.has_tarballs == 'true' && ((needs.version.outputs.cli_major == '3' && needs.collect-tags.result == 'success') || (needs.version.outputs.cli_major == '2' && needs.collect-tags.result == 'skipped')) }}
+    if: ${{ !cancelled() && inputs.snapshot_tag == '' && needs.build.result == 'success' && needs.build.outputs.has_tarballs == 'true' && needs.publish-preflight.result == 'success' && ((needs.version.outputs.cli_major == '3' && needs.collect-tags.result == 'success') || (needs.version.outputs.cli_major == '2' && needs.collect-tags.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # The environment's reviewers approve the publish. A repository that
@@ -455,7 +495,8 @@ jobs:
     # reviewers, self-review prevented, no administrator bypass, and
     # deployment limited to the default branch. The workflow does not create
     # or configure the environment; verify it with
-    # scripts/check-publish-environment.sh. The name is fixed (npm trust
+    # scripts/check-publish-environment.sh (the `publish-preflight` job runs it
+    # and blocks this job when it fails). The name is fixed (npm trust
     # configs pin it). A release with nothing public skips this job and asks
     # no approval.
     environment: npm-publish
