@@ -64,6 +64,7 @@ jobs:
         .github/workflows/ai-platform-claude-autofix-trigger.yml
       # Bot actors allowed to trigger a run (reviewers on
       # pull_request_review, the pusher on check_suite / workflow_run). The default is
-      # '*' — any installed App. Uncomment to restrict to named logins:
+      # empty — no bot passes unless named — and this repo names none. Uncomment
+      # to allow named logins (never '*'):
       #
       # allowed_bots: 'claude[bot],my-reviewer[bot]'

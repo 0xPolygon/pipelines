@@ -134,16 +134,20 @@ on:
           dispatch-failing-checks job applies this same list itself to the
           actor of the failing check_suite / workflow_run — whoever pushed
           the failing commit, including this workflow's own claude[bot]
-          pushes. Defaults to '*' (any bot):
-          both jobs already refuse fork PRs, so every bot that can reach
-          them is an App the org installed. Restrict with a comma-separated
-          login list (e.g. 'claude[bot],my-reviewer[bot]') if you want only
-          specific reviewers to spend autofix credit. Independently of this
-          list, pull requests opened by a dependency-update account are
-          skipped, and a human reviewer must have write access.
+          pushes. Defaults to the empty string: no bot passes unless it is
+          named. Name the bots you want as a comma-separated login list
+          (e.g. 'claude[bot],my-reviewer[bot]'); '*' (any bot) is still
+          accepted but must be set deliberately, because every App with
+          write access to the repository could then spend autofix credit.
+          Callers that relied on the earlier default of '*' must now list
+          their bots. Independently of this list, pull requests opened by a
+          dependency-update account are skipped, and a human requester
+          passes only with write, maintain or admin permission on the
+          repository, read through the API; an API error, an empty answer
+          or an unexpected value refuses the run.
         type: string
         required: false
-        default: '*'
+        default: ''
     secrets:
       CLAUDE_API_KEY:
         required: true
@@ -218,6 +222,21 @@ jobs:
           script: |
             const norm = (s) => String(s || '').trim().toLowerCase().replace(/\[bot\]$/, '');
             const list = (s) => String(s || '').split(',').map(norm).filter(Boolean);
+            // A human passes only with write, maintain or admin permission.
+            // Any API error, empty answer or unexpected value is a refusal.
+            const WRITE_ROLES = ['admin', 'maintain', 'write'];
+            const hasWriteAccess = async (login) => {
+              try {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  ...context.repo,
+                  username: login
+                });
+                return WRITE_ROLES.includes(data.permission) || WRITE_ROLES.includes(data.role_name);
+              } catch (err) {
+                core.warning(`Could not read the permission of ${login}: ${err.message}`);
+                return false;
+              }
+            };
             const pr = context.payload.pull_request;
             const reviewer = context.payload.review.user;
             core.setOutput('proceed', 'false');
@@ -231,15 +250,9 @@ jobs:
                 core.info(`Reviewer ${reviewer.login} is not in allowed_bots. Skipping.`);
                 return;
               }
-            } else {
-              const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
-                ...context.repo,
-                username: reviewer.login
-              });
-              if (!['admin', 'write'].includes(data.permission)) {
-                core.info(`Reviewer ${reviewer.login} does not have write access. Skipping.`);
-                return;
-              }
+            } else if (!(await hasWriteAccess(reviewer.login))) {
+              core.info(`Reviewer ${reviewer.login} does not have write access. Skipping.`);
+              return;
             }
             core.setOutput('proceed', 'true');
 
@@ -795,24 +808,38 @@ jobs:
           echo "proceed=false" >> "$GITHUB_OUTPUT"
           echo "Source: $SOURCE sha=$HEAD_SHA branch=${HEAD_BRANCH:-none} actor=$ACTOR"
 
-          # Bot allowlist (see the allowed_bots input). Enforced here because
+          # Requester guard (see the allowed_bots input). Enforced here because
           # claude-code-action cannot see the real actor behind the dispatch
-          # hop. Humans always pass; a bot passes when the list is '*' or
-          # names its login.
-          case "$ACTOR" in
-            *"[bot]")
-              if [ "$ALLOWED_BOTS" != "*" ]; then
-                ALLOWED=false
+          # hop. A bot passes only when the list is '*' or names its login
+          # (the default list is empty, so no bot passes). A human passes only
+          # with write, maintain or admin permission on this repository, read
+          # through the API; an API error, an empty answer or an unexpected
+          # value refuses the run.
+          actor_permitted() {
+            case "$ACTOR" in
+              *"[bot]")
+                [ "$ALLOWED_BOTS" = "*" ] && return 0
+                local l
                 IFS=',' read -ra LOGINS <<< "$ALLOWED_BOTS"
                 for l in "${LOGINS[@]:-}"; do
-                  [ "$(echo "$l" | xargs)" = "$ACTOR" ] && ALLOWED=true
+                  [ "$(echo "$l" | xargs)" = "$ACTOR" ] && return 0
                 done
-                if [ "$ALLOWED" != "true" ]; then
-                  echo "Actor $ACTOR is a bot not in allowed_bots ($ALLOWED_BOTS). Skipping."
-                  exit 0
-                fi
-              fi;;
-          esac
+                return 1;;
+            esac
+            # The login goes into an API path: accept only what a login can be.
+            case "$ACTOR" in ''|*[!A-Za-z0-9-]*) return 1;; esac
+            local ANSWER
+            ANSWER=$(gh api "repos/${{ github.repository }}/collaborators/$ACTOR/permission" \
+              | jq -r '(.permission // "") + " " + (.role_name // "")') || return 1
+            case " $ANSWER " in
+              *" admin "*|*" maintain "*|*" write "*) return 0;;
+            esac
+            return 1
+          }
+          if ! actor_permitted; then
+            echo "Actor $ACTOR is not permitted to trigger autofix (bots must be named in allowed_bots: '$ALLOWED_BOTS'; humans need write access). Skipping."
+            exit 0
+          fi
 
           PR_NUMBER=$(gh pr list --repo "${{ github.repository }}" --state open \
             --search "$HEAD_SHA" --json number --jq '.[0].number // empty')
@@ -998,6 +1025,21 @@ jobs:
           script: |
             const norm = (s) => String(s || '').trim().toLowerCase().replace(/\[bot\]$/, '');
             const list = (s) => String(s || '').split(',').map(norm).filter(Boolean);
+            // A human passes only with write, maintain or admin permission.
+            // Any API error, empty answer or unexpected value is a refusal.
+            const WRITE_ROLES = ['admin', 'maintain', 'write'];
+            const hasWriteAccess = async (login) => {
+              try {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  ...context.repo,
+                  username: login
+                });
+                return WRITE_ROLES.includes(data.permission) || WRITE_ROLES.includes(data.role_name);
+              } catch (err) {
+                core.warning(`Could not read the permission of ${login}: ${err.message}`);
+                return false;
+              }
+            };
             core.setOutput('proceed', 'false');
             const { data: pr } = await github.rest.pulls.get({
               ...context.repo,
@@ -1018,15 +1060,9 @@ jobs:
                 core.info(`Actor ${actor} is not in allowed_bots. Skipping.`);
                 return;
               }
-            } else {
-              const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
-                ...context.repo,
-                username: actor
-              });
-              if (!['admin', 'write'].includes(data.permission)) {
-                core.info(`Actor ${actor} does not have write access. Skipping.`);
-                return;
-              }
+            } else if (!(await hasWriteAccess(actor))) {
+              core.info(`Actor ${actor} does not have write access. Skipping.`);
+              return;
             }
             core.setOutput('proceed', 'true');
 
