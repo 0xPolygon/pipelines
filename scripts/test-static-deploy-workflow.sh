@@ -5,11 +5,11 @@
 # the job that holds the credential, a cache, a registry runner, a wider token
 # scope, a missing environment, or an unpinned third-party action. The
 # workflow is held to fixed lists: its top-level keys, each job's keys, each
-# job's steps in order, the run steps in full, and what the checkouts and the
-# guard steps are told. A key, step or input that is not on a list fails, so
-# a change to the workflow changes this file in the same commit. Text checks
-# strip comment lines before matching; structural checks parse the files with
-# the `yaml` devDependency.
+# job's steps in order, the run steps in full, what every action step is told,
+# the runner of each job and the deploy concurrency. A key, step or input that
+# is not on a list fails, so a change to the workflow changes this file in the
+# same commit. Text checks strip comment lines before matching; structural
+# checks parse the files with the `yaml` devDependency.
 #
 # Usage: bash scripts/test-static-deploy-workflow.sh [workflow-file] [trigger-file]
 # Requires: bash, grep, node, and the repo's devDependencies installed
@@ -80,6 +80,8 @@ expect "deploy needs build" '"build"' 'out(deploy.needs)'
 expect "workflow top-level keys are exactly name, on, permissions, jobs" '["name","on","permissions","jobs"]' 'out(Object.keys(w))'
 expect "each job carries only its expected keys" '[["runs-on","timeout-minutes","permissions","steps"],["needs","runs-on","timeout-minutes","environment","concurrency","permissions","steps"]]' 'out([Object.keys(build), Object.keys(deploy)])'
 expect "every job sets timeout-minutes" '["number","number"]' 'out(Object.values(jobs).map((j) => typeof j["timeout-minutes"]))'
+# A fresh hosted runner for each job: nothing an earlier run left is there.
+expect "each job runs on ubuntu-latest" '["ubuntu-latest","ubuntu-latest"]' 'out([build["runs-on"] ?? null, deploy["runs-on"] ?? null])'
 
 ! grep -n 'pull_request' "$WORK/deploy.yml" "$WORK/trigger.yml" >"$WORK/out"
 check "no pull request trigger in either file" $? "$(head -3 "$WORK/out" | tr '\n' ';')"
@@ -104,6 +106,9 @@ check "no inherited secrets and no job token use" $? "$(head -3 "$WORK/out" | tr
 # --- Environment ---
 expect "only the deploy job declares an environment, taken from the input" '[null,"${{ inputs.environment }}"]' 'out([build.environment ?? null, deploy.environment ?? null])'
 expect "a running deploy is never cancelled" 'false' 'out(deploy.concurrency?.["cancel-in-progress"])'
+# One group per site and environment: a group that differs per run would let
+# two deploys of the same site run at once.
+expect "the deploy concurrency is exactly one group per site and environment" '{"group":"static-deploy-${{ github.repository }}-${{ inputs.working_directory }}-${{ inputs.environment }}","cancel-in-progress":false}' 'out(deploy.concurrency ?? null)'
 
 # --- What runs in each job ---
 expect "the build job runs the install and the build script" '["pnpm install --frozen-lockfile","pnpm run \"$BUILD_SCRIPT\""]' 'out(runs(build))'
@@ -128,6 +133,14 @@ expect "the deploy job guard steps get exactly the expected inputs" '[{"check":"
 # --- Artifact ---
 expect "one artifact, uploaded by build and downloaded by deploy, with the same name and path" 'true' 'const up = steps(build).filter((s) => /^actions\/upload-artifact@/.test(s.uses ?? "")); const down = steps(deploy).filter((s) => /^actions\/download-artifact@/.test(s.uses ?? "")); out(up.length === 1 && down.length === 1 && steps(deploy).every((s) => !/upload-artifact@/.test(s.uses ?? "")) && steps(build).every((s) => !/download-artifact@/.test(s.uses ?? "")) && up[0].with?.name === down[0].with?.name && up[0].with?.path === down[0].with?.path)'
 expect "the upload keeps hidden files and fails when empty" '[true,"error"]' 'const up = steps(build).find((s) => /^actions\/upload-artifact@/.test(s.uses ?? "")) ?? {}; out([up.with?.["include-hidden-files"], up.with?.["if-no-files-found"]])'
+expect "the upload and the download get exactly the expected inputs" '[[{"name":"static-site","path":"${{ inputs.working_directory }}/${{ inputs.assets_directory }}","include-hidden-files":true,"if-no-files-found":"error","retention-days":7}],[{"name":"static-site","path":"${{ inputs.working_directory }}/${{ inputs.assets_directory }}"}]]' 'out([withOf(build, /^actions\/upload-artifact@/), withOf(deploy, /^actions\/download-artifact@/)])'
+
+# --- Tool setup ---
+# With `run_install`, pnpm/action-setup runs its own install, with install
+# scripts, before the scriptless one: in the deploy job that is beside the
+# credential. It takes no input here.
+expect "pnpm/action-setup takes no input in either job" '[[null],[null]]' 'out([withOf(build, /^pnpm\/action-setup@/), withOf(deploy, /^pnpm\/action-setup@/)])'
+expect "each setup-node step gets exactly the expected inputs" '[[{"node-version-file":".nvmrc","check-latest":true,"package-manager-cache":false}],[{"node-version-file":".nvmrc","check-latest":true,"package-manager-cache":false}]]' 'out([withOf(build, /^actions\/setup-node@/), withOf(deploy, /^actions\/setup-node@/)])'
 
 # --- Checkouts, caches, pins ---
 expect "every checkout sets persist-credentials: false" 'true' 'const c = allSteps.filter((s) => /^actions\/checkout@/.test(s.uses ?? "")); out(c.length > 0 && c.every((s) => s.with?.["persist-credentials"] === false))'
