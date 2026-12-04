@@ -164,6 +164,16 @@ connects at `172.17.0.1:8080`. Both reach the same emulator instance.
 
 See `pos-airdrop` and `lst-api` for reference implementations.
 
+## Static deploy: the job split is the control
+
+`apps-static-deploy.yml` has two jobs on purpose. `build` runs repository code and holds no secret.
+`deploy` holds the Cloudflare credential and runs only a scriptless install and `wrangler deploy`. Do not
+add a build, a test, an install script, a cache or a second secret to `deploy`, and do not give `build`
+a secret or an environment. `scripts/test-static-deploy-workflow.sh` fails on each of those; update it in
+the same commit as any change to the workflow or its trigger. The guard in
+`.github/actions/static-deploy-guard/` decides which ref may deploy where; its tests are the
+specification.
+
 ## Adding a new custom action
 
 1. Create `packages/<name>/` with `src/index.ts`, `package.json` (declare runtime deps here),
