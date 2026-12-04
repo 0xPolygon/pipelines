@@ -23,12 +23,13 @@ on:
       build_params_gh_secret_keys:
         required: true
 
-permissions:
-  contents: read
-  id-token: write
+permissions: {}
 
 jobs:
   docker-release:
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/gcp_pipeline_release_image.yaml
     secrets:
       build_params_gh_secret_keys: ${{ secrets.build_params_gh_secret_keys }}
