@@ -1306,19 +1306,47 @@ jobs:
           case "$SHA" in ''|*[!0-9a-f]*) echo "::error::could not read the branch head"; exit 1;; esac
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
+      # The agent's commit tool writes to one branch that the action fixes
+      # before the model starts, and the hard gate below only watches the pull
+      # request branch. Snapshot the default branch head too, so a commit that
+      # lands there is noticed after the run.
+      - name: Record default branch head before autofix
+        id: default_before
+        if: steps.attempts.outputs.proceed == 'true' && steps.policy.outputs.valid == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          DEFAULT_BRANCH=$(gh api "repos/$REPO" -q '.default_branch') \
+            || { echo "::error::could not read the default branch name"; exit 1; }
+          case "$DEFAULT_BRANCH" in ''|*[!A-Za-z0-9._/-]*) echo "::error::could not read the default branch name"; exit 1;; esac
+          SHA=$(gh api "repos/$REPO/git/ref/heads/$DEFAULT_BRANCH" -q '.object.sha') \
+            || { echo "::error::could not read the default branch head"; exit 1; }
+          # Fail here rather than start the agent without a pre-run snapshot.
+          case "$SHA" in ''|*[!0-9a-f]*) echo "::error::could not read the default branch head"; exit 1;; esac
+          echo "branch=$DEFAULT_BRANCH" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
       - name: Fix failing checks
-        # The trailing clause makes the gate coupling explicit: when the
+        # The trailing clauses make the gate coupling explicit: when the
         # policy is enforced, Claude must not run unless the pre-run head
-        # snapshot (which the hard gate diffs against) was recorded.
+        # snapshot (which the hard gate diffs against) was recorded, and it
+        # never runs without the default branch snapshot.
         if: >-
           steps.attempts.outputs.proceed == 'true' &&
           steps.policy.outputs.valid == 'true' &&
+          steps.default_before.outcome == 'success' &&
           (steps.policy.outputs.enforce != 'true' || steps.before.outcome == 'success')
         uses: anthropics/claude-code-action@4845bacbb38b3c4b15d948f035349786f678e068 # v1.0.267
         env:
           # Commands the agent starts do not receive the model API credential.
           # GH_TOKEN is kept, so gh keeps working.
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1'
+          # This job runs the action in agent mode on repository_dispatch,
+          # where the action's commit tool falls back to the ref the run was
+          # started on (the default branch). Pin it to the pull request branch.
+          CLAUDE_BRANCH: ${{ steps.pr.outputs.head_ref }}
         with:
           anthropic_api_key: ${{ secrets.CLAUDE_API_KEY }}
           # File tools cannot write outside the working directory.
@@ -1418,6 +1446,29 @@ jobs:
             --allowedTools "Bash(git status),Bash(git log --oneline -n 50),Bash(git diff),Bash(git diff --stat)"
             --allowedTools "Read,Edit(./**),Grep,Glob,mcp__github_file_ops__commit_files,mcp__github_file_ops__delete_files"
             --disallowedTools "Edit(.git/**),Edit(**/.git),Edit(**/.git/**),Bash(git *--output*),Bash(gh pr comment *--body-file*),Bash(gh pr comment * -F*),Edit(~/.gitconfig),Edit(~/.config/**),Edit(~/.claude/**),Edit(~/.claude.json),Edit(/${{ runner.temp }}/**),Read(//proc/**),Bash(cd *),Bash(pushd *),Bash(git -C *),Bash(git -c *),Bash(git --git-dir*),Bash(git --work-tree*),Bash(git --exec-path*),Bash(git -*),Bash(gh pr * --repo*),Bash(gh pr * -R*),Bash(gh run * --repo*),Bash(gh run * -R*),Bash(node),Bash(node *),Bash(python),Bash(python *),Bash(python3),Bash(python3 *),Bash(bash),Bash(bash *),Bash(sh),Bash(sh *),Bash(zsh),Bash(zsh *),Bash(perl),Bash(perl *),Bash(ruby),Bash(ruby *),Bash(npx),Bash(npx *),Bash(npm),Bash(npm *),Bash(pnpm),Bash(pnpm *),Bash(yarn),Bash(yarn *),Bash(bun),Bash(bun *),Bash(deno),Bash(deno *),Bash(make),Bash(make *),Bash(go),Bash(go *),Bash(cargo),Bash(cargo *),Bash(curl),Bash(curl *),Bash(wget),Bash(wget *),Bash(env),Bash(env *),Bash(xargs),Bash(xargs *),Bash(python*),Bash(exec *),Bash(eval *),Bash(source *),Bash(. *),Bash(command *),Bash(/*),Bash(./*),Bash(awk *),Bash(sed *),Bash(php *)"
+
+      # The default branch must not have moved during the run. It is only
+      # reported, never reverted: a move can also be an unrelated merge, and
+      # undoing commits on the default branch is a human decision. Runs ahead
+      # of the hard gate, which still runs after a failure here.
+      - name: Check default branch head after autofix
+        id: default_after
+        if: always() && steps.default_before.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ steps.default_before.outputs.branch }}
+          BEFORE_SHA: ${{ steps.default_before.outputs.sha }}
+        run: |
+          set -euo pipefail
+          AFTER_SHA=$(gh api "repos/$REPO/git/ref/heads/$DEFAULT_BRANCH" -q '.object.sha') \
+            || { echo "::error::could not read the default branch head after the run"; exit 1; }
+          case "$AFTER_SHA" in ''|*[!0-9a-f]*) echo "::error::could not read the default branch head after the run"; exit 1;; esac
+          if [ "$AFTER_SHA" != "$BEFORE_SHA" ]; then
+            echo "::error::The default branch $DEFAULT_BRANCH moved during the autofix run ($BEFORE_SHA to $AFTER_SHA). A human must review it."
+            exit 1
+          fi
+          echo "Default branch head unchanged."
 
       # Hard gate: see the note on the fix-review-feedback job's step of the
       # same name. Reverts policy-violating pushes, comments, and applies the

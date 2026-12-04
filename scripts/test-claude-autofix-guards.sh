@@ -455,6 +455,77 @@ check "H2 trigger denies workflow files (.github/workflows/**)" 1 \
 check "H2 trigger denies composite action files (.github/actions/**)" 1 \
   "$(trigger_denied | cnt -Fx '.github/actions/**')"
 
+echo "Agent commit branch and default branch snapshot"
+# Non-comment lines of the step named NAME in job fix-failing-checks (from its
+# name line to the next step at the same indent).
+fixer_step() {
+  awk -v name="$1" '
+    /^jobs:/ { injobs = 1 }
+    injobs && /^  [a-z][a-z-]*:[[:space:]]*$/ { cur = $1; sub(/:$/, "", cur) }
+    cur == "fix-failing-checks" && $0 == "      - name: " name { on = 1 }
+    on && /^      - name:/ && $0 != "      - name: " name { on = 0 }
+    on && $0 !~ /^[[:space:]]*#/ { print }
+  ' "$F"
+}
+# The agent step's own env block: the lines between its `env:` and `with:`.
+agent_env() { fixer_step "Fix failing checks" | awk '/^        env:/ { on = 1; next } /^        with:/ { on = 0 } on { print }'; }
+# The agent runs in agent mode on repository_dispatch only in fix-failing-checks;
+# the review job runs the action in tag mode, where the action reads the pull
+# request's branch itself. So fix-failing-checks holds exactly one agent-mode step.
+check "C1 fix-failing-checks has exactly one claude-code-action step" 1 \
+  "$(fixer_step 'Fix failing checks' | cnt 'claude-code-action@')"
+check "C1 every agent-mode claude-code-action step sets CLAUDE_BRANCH from the resolved pull request head ref" 1 \
+  "$(agent_env | cnt -Fx '          CLAUDE_BRANCH: ${{ steps.pr.outputs.head_ref }}')"
+check "C1 CLAUDE_BRANCH is set nowhere else in the workflow" 1 \
+  "$(nc | cnt 'CLAUDE_BRANCH')"
+check "C1 the head ref expression appears only as an env value, never inside a run: line" 0 \
+  "$(nc | grep -F 'steps.pr.outputs.head_ref' | grep -cvE '^[[:space:]]+[A-Z_]+: \$\{\{ steps\.pr\.outputs\.head_ref \}\}$' || true)"
+check_before "C2 default branch snapshot step precedes the agent step" fix-failing-checks \
+  'name: Record default branch head before autofix' 'claude-code-action@'
+check_before "C2 default branch comparison step follows the agent step" fix-failing-checks \
+  'claude-code-action@' 'name: Check default branch head after autofix'
+check_before "C2 default branch comparison precedes the hard gate" fix-failing-checks \
+  'name: Check default branch head after autofix' 'name: Enforce path policy'
+check "C2 the agent step runs only when the default branch snapshot succeeded" 1 \
+  "$(fixer_step 'Fix failing checks' | cnt -F "steps.default_before.outcome == 'success'")"
+check "C2 the comparison runs after a failed agent step too and only with a snapshot" 1 \
+  "$(fixer_step 'Check default branch head after autofix' | cnt -Fx "        if: always() && steps.default_before.outcome == 'success'")"
+check "C2 both default branch steps are defined once" "1 1" \
+  "$(nc | cnt 'name: Record default branch head before autofix') $(nc | cnt 'name: Check default branch head after autofix')"
+
+echo "Default branch comparison (extracted shell, stubbed gh)"
+# The comparison step's run: block, dedented.
+fixer_step "Check default branch head after autofix" \
+  | awk '/^        run: \|$/ { on = 1; next } on && /^          / { sub(/^          /, ""); print }' > "$SCRATCH/default_after.sh"
+if [ -s "$SCRATCH/default_after.sh" ]; then
+  pass "C3 default branch comparison is a run block that can be extracted"
+else
+  fail "C3 default branch comparison is a run block that can be extracted (not found)"
+fi
+mkdir -p "$SCRATCH/bin"
+# gh stub: GH_MODE=error fails like an API error; otherwise prints GH_SHA_AFTER.
+printf '%s\n' '#!/usr/bin/env bash' \
+  'if [ "${GH_MODE:-}" = "error" ]; then echo "gh: HTTP 500" >&2; exit 1; fi' \
+  'printf "%s\n" "$GH_SHA_AFTER"' > "$SCRATCH/bin/gh"
+chmod +x "$SCRATCH/bin/gh"
+SHA_A="0123456789abcdef0123456789abcdef01234567"
+SHA_B="89abcdef0123456789abcdef0123456789abcdef"
+# compare MODE SHA_AFTER -> "<exit code> <::error:: line count>"
+compare() {
+  [ -s "$SCRATCH/default_after.sh" ] || { echo missing; return; }
+  local out rc
+  set +e
+  out=$(PATH="$SCRATCH/bin:$PATH" GH_MODE="$1" GH_SHA_AFTER="$2" REPO=o/r DEFAULT_BRANCH=main BEFORE_SHA="$SHA_A" \
+    bash "$SCRATCH/default_after.sh" 2>&1)
+  rc=$?
+  set -e
+  echo "$rc $(printf '%s\n' "$out" | cnt '^::error::')"
+}
+check "C3 default branch unchanged passes" "0 0" "$(compare ok "$SHA_A")"
+check "C3 default branch moved fails with one ::error::" "1 1" "$(compare ok "$SHA_B")"
+check "C3 API error fails closed with one ::error::" "1 1" "$(compare error '')"
+check "C3 empty answer fails closed" "1 1" "$(compare ok '')"
+
 echo
 echo "Passed: $PASS  Failed: $FAIL"
 [ "$FAIL" -eq 0 ]
