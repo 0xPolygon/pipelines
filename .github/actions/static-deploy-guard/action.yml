@@ -1,0 +1,65 @@
+name: Static deploy guard
+description: >
+  Checks run by the static deploy workflow. `check: context` fails unless the
+  run may deploy to the named environment. `check: build-env` validates the
+  build-time values and exports them. `check: config` fails when the wrangler
+  configuration has a custom build command, and removes any committed copy of
+  the assets directory. Reads files only; nothing from the repository is
+  executed.
+
+inputs:
+  check:
+    description: "One of 'context', 'build-env' or 'config'."
+    required: true
+  environment:
+    description: GitHub environment the run deploys to.
+    required: false
+    default: ''
+  production-environment:
+    description: Name of the environment that counts as production.
+    required: false
+    default: 'production'
+  working-directory:
+    description: Directory that holds the wrangler configuration file.
+    required: false
+    default: '.'
+  package-directory:
+    description: Directory of the package whose release tag deploys production.
+    required: false
+    default: ''
+  assets-directory:
+    description: Directory, relative to the working directory, that wrangler uploads.
+    required: false
+    default: 'dist'
+  build-script:
+    description: Name of the package.json script that builds the site.
+    required: false
+    default: 'build'
+  build-env:
+    description: Build-time values, one NAME=value per line.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Static deploy guard
+      shell: bash
+      env:
+        # Context values are assigned to env vars before shell use to prevent
+        # expression injection.
+        ACTION_PATH: ${{ github.action_path }}
+        CHECK: ${{ inputs.check }}
+        ENVIRONMENT: ${{ inputs.environment }}
+        PRODUCTION_ENVIRONMENT: ${{ inputs.production-environment }}
+        WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        PACKAGE_DIRECTORY: ${{ inputs.package-directory }}
+        ASSETS_DIRECTORY: ${{ inputs.assets-directory }}
+        BUILD_SCRIPT: ${{ inputs.build-script }}
+        BUILD_ENV: ${{ inputs.build-env }}
+        EVENT_NAME: ${{ github.event_name }}
+        REF: ${{ github.ref }}
+        REF_TYPE: ${{ github.ref_type }}
+        REF_NAME: ${{ github.ref_name }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      run: node "$ACTION_PATH/static-deploy-guard.mjs"
