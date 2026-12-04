@@ -685,8 +685,16 @@ fi
 # On CI (CI=true) it is installed at the workflow's own pin, into scratch, and
 # a missing module fails the run instead of skipping it.
 PATHSPEC_PIN="$(nc | grep -oE 'pathspec==[0-9.]+' | head -1)"
+PATHSPEC_REQ="$(dirname "$0")/requirements-pathspec.txt"
+# The install is hash-pinned: the committed requirements file holds the one
+# wheel's sha256, and its version must be the workflow's own pin (nc | sort -u
+# gives one line only when every pip pin in the workflow agrees).
+check "H3 the workflow pins pathspec once, and the hashed requirements file pins the same version" "1 1 $PATHSPEC_PIN" \
+  "$(nc | grep -oE 'pathspec==[0-9.]+' | sort -u | wc -l | tr -d ' ') $(grep -cE "^$PATHSPEC_PIN --hash=sha256:[0-9a-f]{64}\$" "$PATHSPEC_REQ") $(grep -oE '^pathspec==[0-9.]+' "$PATHSPEC_REQ")"
 if ! python3 -P -c 'import pathspec' 2> /dev/null && [ "${CI:-}" = "true" ] && [ -n "$PATHSPEC_PIN" ]; then
-  python3 -P -m pip install --quiet --target "$SCRATCH/pylib" "$PATHSPEC_PIN" > /dev/null 2>&1 || true
+  # Wheel only, hash required, no dependencies: nothing runs a build backend or
+  # resolves anything the file does not name. pip's output is left visible.
+  python3 -P -m pip install --require-hashes --no-deps --only-binary=:all: --target "$SCRATCH/pylib" -r "$PATHSPEC_REQ"
   export PYTHONPATH="$SCRATCH/pylib${PYTHONPATH:+:$PYTHONPATH}"
 fi
 if python3 -P -c 'import pathspec' 2> /dev/null; then
@@ -735,7 +743,14 @@ hook_fixture() {
   cp "$2" "$1/pathpolicy.py"
   printf '%s\n' "$3" > "$1/denied_paths.txt"
   : > "$1/out"
-  RUNNER_TEMP="$1" SCRIPT_SHA="$(sha256_of "$1/pathpolicy.py")" GITHUB_OUTPUT="$1/out" \
+  # The checkout the tools write into: a denied directory, a clean directory
+  # and regular files.
+  mkdir -p "$1/ws/.github/workflows" "$1/ws/secrets" "$1/ws/src" "$1/ws/docs"
+  : > "$1/ws/.github/workflows/ci.yml"
+  : > "$1/ws/secrets/key.pem"
+  : > "$1/ws/src/a.ts"
+  : > "$1/ws/docs/b.md"
+  RUNNER_TEMP="$1" GITHUB_WORKSPACE="$1/ws" SCRIPT_SHA="$(sha256_of "$1/pathpolicy.py")" GITHUB_OUTPUT="$1/out" \
     bash "$SCRATCH/hook_install.fix-review-feedback.sh" > "$1/install.log" 2>&1 || echo "install failed: $(cat "$1/install.log")"
 }
 # hook_run DIR STDIN_TEXT -> exit code of the hook command from the generated
@@ -768,6 +783,18 @@ hook_suite() {
     "$(hook_run "$D" "$(call $CF '{"files":["src/a.ts","docs/b.md"],"message":"m"}')") $(wc -c < "$D/stderr" | tr -d ' ') $(denials "$D")"
   check "H3 [$L] delete_files with a clean path passes" 0 \
     "$(hook_run "$D" "$(call $DF '{"paths":["src/a.ts"],"message":"m"}')")"
+  # A directory is not a file the matcher can judge: refused for both tools,
+  # whether or not anything under it is denied, and with a trailing '/'.
+  check "H3 [$L] delete_files on the directories .github and secrets, and on .github/, is blocked" "2 2 2" \
+    "$(hook_run "$D" "$(call $DF '{"paths":[".github"],"message":"m"}')") $(hook_run "$D" "$(call $DF '{"paths":["secrets"],"message":"m"}')") $(hook_run "$D" "$(call $DF '{"paths":[".github/"],"message":"m"}')")"
+  check "H3 [$L] delete_files on a clean directory is blocked, with the path in the reason and one denial recorded" "2 1 1" \
+    "$(hook_run "$D" "$(call $DF '{"paths":["src"],"message":"m"}')") $(cnt -F "'src'" < "$D/stderr") $(denials "$D")"
+  check "H3 [$L] commit_files on a directory, a trailing-slash path and a dotted spelling of a directory is blocked" "2 2 2 2" \
+    "$(hook_run "$D" "$(call $CF '{"files":[".github"],"message":"m"}')") $(hook_run "$D" "$(call $CF '{"files":["src/"],"message":"m"}')") $(hook_run "$D" "$(call $CF '{"files":["./src/."],"message":"m"}')") $(hook_run "$D" "$(call $CF '{"files":["src/a.ts","docs//"],"message":"m"}')")"
+  check "H3 [$L] a trailing '/' is refused even when nothing is at that path, for both tools" "2 2" \
+    "$(hook_run "$D" "$(call $CF '{"files":["no/such/dir/"],"message":"m"}')") $(hook_run "$D" "$(call $DF '{"paths":["no-such-dir/"],"message":"m"}')")"
+  check "H3 [$L] a directory in a mixed list blocks the whole call; a regular clean file still passes" "2 0" \
+    "$(hook_run "$D" "$(call $CF '{"files":["src/a.ts","docs"],"message":"m"}')") $(hook_run "$D" "$(call $CF '{"files":["docs/b.md"],"message":"m"}')")"
   check "H3 [$L] a mixed list (clean first, denied second) is blocked as a whole" "2 1" \
     "$(hook_run "$D" "$(call $CF '{"files":["src/a.ts",".github/x.yml"],"message":"m"}')") $(cnt -F '.github/x.yml' < "$D/stderr")"
   check "H3 [$L] './', '//' and '/./' spellings of a denied path are blocked as the gate would see them" "2 2 2" \
@@ -849,7 +876,7 @@ check "H3 settings keep the write-scope permission and add one PreToolUse entry 
 check "H3 the PreToolUse matcher is exactly the two tool names, with no pattern characters" "$CF|$DF" \
   "$(jq -r '.hooks.PreToolUse[0].matcher' "$SETTINGS")"
 check "H3 the hook command runs an absolute python with -P on a script and directory under RUNNER_TEMP, and ends by turning a non-zero exit into 2" "1 1" \
-  "$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$SETTINGS" | cnt -E "^/[^ ]+/python[0-9.]* -P $D/autofix-path-hook\.py $D [0-9a-f]{64}; rc=\\\$\\?; \\[ \\\$rc -eq 0 \\] \\|\\| exit 2\$") $(jq -r '.hooks.PreToolUse[0].hooks[0].timeout' "$SETTINGS" | cnt -x '30')"
+  "$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$SETTINGS" | cnt -E "^/[^ ]+/python[0-9.]* -P $D/autofix-path-hook\.py $D [0-9a-f]{64} $D/ws; rc=\\\$\\?; \\[ \\\$rc -eq 0 \\] \\|\\| exit 2\$") $(jq -r '.hooks.PreToolUse[0].hooks[0].timeout' "$SETTINGS" | cnt -x '30')"
 check "H3 hook script, denial log and settings all exist under the temp directory" "3" \
   "$(ls "$D/autofix-path-hook.py" "$D/autofix-hook-denials.log" "$SETTINGS" | wc -l | tr -d ' ')"
 # install_exit RUNNER_TEMP SCRIPT_SHA -> exit code of the install step
@@ -857,7 +884,7 @@ install_exit() {
   mkdir -p "$SCRATCH/inst"
   : > "$SCRATCH/inst/out"
   set +e
-  RUNNER_TEMP="$1" SCRIPT_SHA="$2" GITHUB_OUTPUT="$SCRATCH/inst/out" bash "$SCRATCH/hook_install.fix-review-feedback.sh" > /dev/null 2>&1
+  RUNNER_TEMP="$1" GITHUB_WORKSPACE="${3-$SCRATCH/inst-ok}" SCRIPT_SHA="$2" GITHUB_OUTPUT="$SCRATCH/inst/out" bash "$SCRATCH/hook_install.fix-review-feedback.sh" > /dev/null 2>&1
   local rc=$?
   set -e
   echo "$rc"
@@ -866,6 +893,17 @@ SHA64="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 mkdir -p "$SCRATCH/inst-ok" "$SCRATCH/inst space"
 check "H3 the install step refuses a missing hash, a short hash, a non-hex hash and an unsafe temp directory" "1 1 1 1 1 0" \
   "$(install_exit "$SCRATCH/inst-ok" '') $(install_exit "$SCRATCH/inst-ok" "${SHA64:0:63}") $(install_exit "$SCRATCH/inst-ok" "${SHA64:0:63}g") $(install_exit "$SCRATCH/inst space" "$SHA64") $(install_exit 'relative/dir' "$SHA64") $(install_exit "$SCRATCH/inst-ok" "$SHA64")"
+check "H3 the install step refuses an empty, a relative and an unsafe workspace path" "1 1 1" \
+  "$(install_exit "$SCRATCH/inst-ok" "$SHA64" '') $(install_exit "$SCRATCH/inst-ok" "$SHA64" 'relative/ws') $(install_exit "$SCRATCH/inst-ok" "$SHA64" "$SCRATCH/inst space")"
+
+echo "Path policy hook (stall alarm)"
+# Claude Code lets a call through when a hook times out. The script arms an
+# alarm that exits 2 before it reads anything, so a stall after the interpreter
+# starts is a block, not a timeout. Structural: the alarm is armed in main
+# before the first stdin read, and its handler exits 2.
+HOOK_PY="$SCRATCH/hook-settings/autofix-path-hook.py"
+check "H3 the hook script arms a SIGALRM handler that exits 2 before it reads stdin" "1 1 1" \
+  "$(awk '/signal\.alarm\(/ { a = NR } /sys\.stdin/ && !s { s = NR } END { print (a > 0 && s > 0 && a < s) ? 1 : 0 }' "$HOOK_PY") $(cnt -F 'signal.signal(signal.SIGALRM, stalled)' < "$HOOK_PY") $(awk '/^def stalled/ { on = 1 } on && /os\._exit\(2\)/ { f = 1 } END { print f + 0 }' "$HOOK_PY")"
 
 echo "Path policy hook (blocked-writes report step)"
 run_of fix-review-feedback "$REPORT_STEP" > "$SCRATCH/report.sh"

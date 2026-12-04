@@ -555,6 +555,8 @@ jobs:
           # file, so only plain absolute paths and a hex hash are accepted.
           case "$RUNNER_TEMP" in /*) ;; *) fail "RUNNER_TEMP is not an absolute path";; esac
           case "$RUNNER_TEMP" in *[!A-Za-z0-9._/-]*) fail "RUNNER_TEMP holds characters the hook command cannot carry";; esac
+          case "${GITHUB_WORKSPACE:-}" in /*) ;; *) fail "GITHUB_WORKSPACE is not an absolute path";; esac
+          case "$GITHUB_WORKSPACE" in *[!A-Za-z0-9._/-]*) fail "GITHUB_WORKSPACE holds characters the hook command cannot carry";; esac
           case "$SCRIPT_SHA" in ''|*[!0-9a-f]*) fail "the policy matcher hash was not recorded";; esac
           [ "${#SCRIPT_SHA}" -eq 64 ] || fail "the policy matcher hash was not recorded"
           PY=$(command -v python3) || fail "no python interpreter found"
@@ -565,14 +567,17 @@ jobs:
           import hashlib
           import json
           import os
+          import signal
           import subprocess
           import sys
 
           # argv[1]: directory holding pathpolicy.py, denied_paths.txt and the
           # denial log. argv[2]: the sha256 the matcher script must still have.
-          # Reads the hook input (JSON) on stdin and exits 0 to let the call
-          # through. Every other outcome is a block (the hook command turns any
-          # non-zero exit into 2).
+          # argv[3]: the checkout the tools write into (a directory path is
+          # judged by what it holds, which the per-file matcher cannot see, so
+          # it is refused). Reads the hook input (JSON) on stdin and exits 0 to
+          # let the call through. Every other outcome is a block (the hook
+          # command turns any non-zero exit into 2).
 
           COMMIT = "mcp__github_file_ops__commit_files"
           DELETE = "mcp__github_file_ops__delete_files"
@@ -596,6 +601,8 @@ jobs:
                   raise Deny("a path contains a NUL byte")
               if raw.startswith("/"):
                   raise Deny(f"absolute path refused: {raw!r}")
+              if raw.endswith("/"):
+                  raise Deny(f"directory path refused: {raw!r}")
               parts = raw.split("/")
               if ".." in parts:
                   raise Deny(f"path with a '..' segment refused: {raw!r}")
@@ -610,7 +617,7 @@ jobs:
                   return hashlib.sha256(fh.read()).hexdigest()
 
 
-          def decide(data, tmp, want):
+          def decide(data, tmp, want, root):
               name = data.get("tool_name")
               if not isinstance(name, str):
                   raise Deny("the hook input has no tool_name")
@@ -622,6 +629,12 @@ jobs:
               if not isinstance(items, list) or not items:
                   raise Deny(f"tool_input.{key} is missing or empty")
               paths = [normalise(p) for p in items]
+              # The matcher judges files. A directory such as ".github" matches
+              # neither an exact entry nor a "dir/**" pattern for what is under
+              # it, yet a delete of it would remove everything under it.
+              for p in paths:
+                  if os.path.isdir(os.path.join(root, p)):
+                      raise Deny(f"a directory path is refused: {p!r}", [p])
 
               matcher = os.path.join(tmp, "pathpolicy.py")
               policy = os.path.join(tmp, "denied_paths.txt")
@@ -675,7 +688,20 @@ jobs:
                   pass
 
 
+          def stalled(signum, frame):
+              # Claude Code lets a call through when a hook times out, so a
+              # stall inside this script must end as a block before that.
+              try:
+                  sys.stderr.write("Blocked by the repository's autofix path policy: the hook stalled.\n")
+                  sys.stderr.flush()
+              except BaseException:
+                  pass
+              os._exit(2)
+
+
           if __name__ == "__main__":
+              signal.signal(signal.SIGALRM, stalled)
+              signal.alarm(25)
               tmp = sys.argv[1] if len(sys.argv) > 1 else "."
               tool = None
               code, reason, hit = 0, "", []
@@ -685,7 +711,7 @@ jobs:
                       raise Deny("the hook input is not a JSON object")
                   if isinstance(data.get("tool_name"), str):
                       tool = data["tool_name"]
-                  decide(data, tmp, sys.argv[2])
+                  decide(data, tmp, sys.argv[2], sys.argv[3])
               except Deny as d:
                   code, reason, hit = 2, d.reason, d.paths
               except BaseException as e:
@@ -698,7 +724,7 @@ jobs:
 
           # python -P (safe path) like every other interpreter call here. The
           # command ends by mapping any outcome but a clean exit 0 to exit 2.
-          HOOK_CMD="$PY -P $RUNNER_TEMP/autofix-path-hook.py $RUNNER_TEMP $SCRIPT_SHA; rc=\$?; [ \$rc -eq 0 ] || exit 2"
+          HOOK_CMD="$PY -P $RUNNER_TEMP/autofix-path-hook.py $RUNNER_TEMP $SCRIPT_SHA $GITHUB_WORKSPACE; rc=\$?; [ \$rc -eq 0 ] || exit 2"
           printf '{"permissions":{"blockWritesOutsideWorkingDirectories":true},"hooks":{"PreToolUse":[{"matcher":"%s","hooks":[{"type":"command","command":"%s","timeout":30}]}]}}\n' \
             "mcp__github_file_ops__commit_files|mcp__github_file_ops__delete_files" "$HOOK_CMD" \
             > "$RUNNER_TEMP/autofix-hook-settings.json"
@@ -1574,6 +1600,8 @@ jobs:
           # file, so only plain absolute paths and a hex hash are accepted.
           case "$RUNNER_TEMP" in /*) ;; *) fail "RUNNER_TEMP is not an absolute path";; esac
           case "$RUNNER_TEMP" in *[!A-Za-z0-9._/-]*) fail "RUNNER_TEMP holds characters the hook command cannot carry";; esac
+          case "${GITHUB_WORKSPACE:-}" in /*) ;; *) fail "GITHUB_WORKSPACE is not an absolute path";; esac
+          case "$GITHUB_WORKSPACE" in *[!A-Za-z0-9._/-]*) fail "GITHUB_WORKSPACE holds characters the hook command cannot carry";; esac
           case "$SCRIPT_SHA" in ''|*[!0-9a-f]*) fail "the policy matcher hash was not recorded";; esac
           [ "${#SCRIPT_SHA}" -eq 64 ] || fail "the policy matcher hash was not recorded"
           PY=$(command -v python3) || fail "no python interpreter found"
@@ -1584,14 +1612,17 @@ jobs:
           import hashlib
           import json
           import os
+          import signal
           import subprocess
           import sys
 
           # argv[1]: directory holding pathpolicy.py, denied_paths.txt and the
           # denial log. argv[2]: the sha256 the matcher script must still have.
-          # Reads the hook input (JSON) on stdin and exits 0 to let the call
-          # through. Every other outcome is a block (the hook command turns any
-          # non-zero exit into 2).
+          # argv[3]: the checkout the tools write into (a directory path is
+          # judged by what it holds, which the per-file matcher cannot see, so
+          # it is refused). Reads the hook input (JSON) on stdin and exits 0 to
+          # let the call through. Every other outcome is a block (the hook
+          # command turns any non-zero exit into 2).
 
           COMMIT = "mcp__github_file_ops__commit_files"
           DELETE = "mcp__github_file_ops__delete_files"
@@ -1615,6 +1646,8 @@ jobs:
                   raise Deny("a path contains a NUL byte")
               if raw.startswith("/"):
                   raise Deny(f"absolute path refused: {raw!r}")
+              if raw.endswith("/"):
+                  raise Deny(f"directory path refused: {raw!r}")
               parts = raw.split("/")
               if ".." in parts:
                   raise Deny(f"path with a '..' segment refused: {raw!r}")
@@ -1629,7 +1662,7 @@ jobs:
                   return hashlib.sha256(fh.read()).hexdigest()
 
 
-          def decide(data, tmp, want):
+          def decide(data, tmp, want, root):
               name = data.get("tool_name")
               if not isinstance(name, str):
                   raise Deny("the hook input has no tool_name")
@@ -1641,6 +1674,12 @@ jobs:
               if not isinstance(items, list) or not items:
                   raise Deny(f"tool_input.{key} is missing or empty")
               paths = [normalise(p) for p in items]
+              # The matcher judges files. A directory such as ".github" matches
+              # neither an exact entry nor a "dir/**" pattern for what is under
+              # it, yet a delete of it would remove everything under it.
+              for p in paths:
+                  if os.path.isdir(os.path.join(root, p)):
+                      raise Deny(f"a directory path is refused: {p!r}", [p])
 
               matcher = os.path.join(tmp, "pathpolicy.py")
               policy = os.path.join(tmp, "denied_paths.txt")
@@ -1694,7 +1733,20 @@ jobs:
                   pass
 
 
+          def stalled(signum, frame):
+              # Claude Code lets a call through when a hook times out, so a
+              # stall inside this script must end as a block before that.
+              try:
+                  sys.stderr.write("Blocked by the repository's autofix path policy: the hook stalled.\n")
+                  sys.stderr.flush()
+              except BaseException:
+                  pass
+              os._exit(2)
+
+
           if __name__ == "__main__":
+              signal.signal(signal.SIGALRM, stalled)
+              signal.alarm(25)
               tmp = sys.argv[1] if len(sys.argv) > 1 else "."
               tool = None
               code, reason, hit = 0, "", []
@@ -1704,7 +1756,7 @@ jobs:
                       raise Deny("the hook input is not a JSON object")
                   if isinstance(data.get("tool_name"), str):
                       tool = data["tool_name"]
-                  decide(data, tmp, sys.argv[2])
+                  decide(data, tmp, sys.argv[2], sys.argv[3])
               except Deny as d:
                   code, reason, hit = 2, d.reason, d.paths
               except BaseException as e:
@@ -1717,7 +1769,7 @@ jobs:
 
           # python -P (safe path) like every other interpreter call here. The
           # command ends by mapping any outcome but a clean exit 0 to exit 2.
-          HOOK_CMD="$PY -P $RUNNER_TEMP/autofix-path-hook.py $RUNNER_TEMP $SCRIPT_SHA; rc=\$?; [ \$rc -eq 0 ] || exit 2"
+          HOOK_CMD="$PY -P $RUNNER_TEMP/autofix-path-hook.py $RUNNER_TEMP $SCRIPT_SHA $GITHUB_WORKSPACE; rc=\$?; [ \$rc -eq 0 ] || exit 2"
           printf '{"permissions":{"blockWritesOutsideWorkingDirectories":true},"hooks":{"PreToolUse":[{"matcher":"%s","hooks":[{"type":"command","command":"%s","timeout":30}]}]}}\n' \
             "mcp__github_file_ops__commit_files|mcp__github_file_ops__delete_files" "$HOOK_CMD" \
             > "$RUNNER_TEMP/autofix-hook-settings.json"
