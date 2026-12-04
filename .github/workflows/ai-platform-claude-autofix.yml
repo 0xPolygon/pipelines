@@ -134,16 +134,20 @@ on:
           dispatch-failing-checks job applies this same list itself to the
           actor of the failing check_suite / workflow_run — whoever pushed
           the failing commit, including this workflow's own claude[bot]
-          pushes. Defaults to '*' (any bot):
-          both jobs already refuse fork PRs, so every bot that can reach
-          them is an App the org installed. Restrict with a comma-separated
-          login list (e.g. 'claude[bot],my-reviewer[bot]') if you want only
-          specific reviewers to spend autofix credit. Independently of this
-          list, pull requests opened by a dependency-update account are
-          skipped, and a human reviewer must have write access.
+          pushes. Defaults to the empty string: no bot passes unless it is
+          named. Name the bots you want as a comma-separated login list
+          (e.g. 'claude[bot],my-reviewer[bot]'); '*' (any bot) is still
+          accepted but must be set deliberately, because every App with
+          write access to the repository could then spend autofix credit.
+          Callers that relied on the earlier default of '*' must now list
+          their bots. Independently of this list, pull requests opened by a
+          dependency-update account are skipped, and a human requester
+          passes only with write, maintain or admin permission on the
+          repository, read through the API; an API error, an empty answer
+          or an unexpected value refuses the run.
         type: string
         required: false
-        default: '*'
+        default: ''
     secrets:
       CLAUDE_API_KEY:
         required: true
@@ -218,11 +222,42 @@ jobs:
           script: |
             const norm = (s) => String(s || '').trim().toLowerCase().replace(/\[bot\]$/, '');
             const list = (s) => String(s || '').split(',').map(norm).filter(Boolean);
+            // A human passes only with write, maintain or admin permission.
+            // Any API error, empty answer or unexpected value is a refusal.
+            const WRITE_ROLES = ['admin', 'maintain', 'write'];
+            const hasWriteAccess = async (login) => {
+              try {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  ...context.repo,
+                  username: login
+                });
+                return WRITE_ROLES.includes(data.permission) || WRITE_ROLES.includes(data.role_name);
+              } catch (err) {
+                core.warning(`Could not read the permission of ${login}: ${err.message}`);
+                return false;
+              }
+            };
             const pr = context.payload.pull_request;
             const reviewer = context.payload.review.user;
             core.setOutput('proceed', 'false');
             if (list(process.env.DEPENDENCY_BOT_LOGINS).includes(norm(pr.user.login))) {
               core.info(`PR author ${pr.user.login} is a dependency-update account. Skipping.`);
+              return;
+            }
+            // The agent action puts the branch name unencoded into API URLs,
+            // so only a plain name is accepted: letters, digits, '.', '_',
+            // '/', '-'; no leading '-' and no '..'. The name is read live;
+            // an API error or an empty answer is a refusal.
+            let headRef = '';
+            try {
+              const { data } = await github.rest.pulls.get({ ...context.repo, pull_number: pr.number });
+              headRef = String(data.head.ref || '');
+            } catch (err) {
+              core.warning(`Could not read the head branch of PR #${pr.number}: ${err.message}`);
+              return;
+            }
+            if (!/^[A-Za-z0-9._/-]+$/.test(headRef) || headRef.startsWith('-') || headRef.includes('..')) {
+              core.info(`Head branch of PR #${pr.number} is empty or uses characters outside [A-Za-z0-9._/-]. Skipping.`);
               return;
             }
             if (reviewer.type === 'Bot' || reviewer.login.endsWith('[bot]')) {
@@ -231,15 +266,9 @@ jobs:
                 core.info(`Reviewer ${reviewer.login} is not in allowed_bots. Skipping.`);
                 return;
               }
-            } else {
-              const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
-                ...context.repo,
-                username: reviewer.login
-              });
-              if (!['admin', 'write'].includes(data.permission)) {
-                core.info(`Reviewer ${reviewer.login} does not have write access. Skipping.`);
-                return;
-              }
+            } else if (!(await hasWriteAccess(reviewer.login))) {
+              core.info(`Reviewer ${reviewer.login} does not have write access. Skipping.`);
+              return;
             }
             core.setOutput('proceed', 'true');
 
@@ -795,24 +824,38 @@ jobs:
           echo "proceed=false" >> "$GITHUB_OUTPUT"
           echo "Source: $SOURCE sha=$HEAD_SHA branch=${HEAD_BRANCH:-none} actor=$ACTOR"
 
-          # Bot allowlist (see the allowed_bots input). Enforced here because
+          # Requester guard (see the allowed_bots input). Enforced here because
           # claude-code-action cannot see the real actor behind the dispatch
-          # hop. Humans always pass; a bot passes when the list is '*' or
-          # names its login.
-          case "$ACTOR" in
-            *"[bot]")
-              if [ "$ALLOWED_BOTS" != "*" ]; then
-                ALLOWED=false
+          # hop. A bot passes only when the list is '*' or names its login
+          # (the default list is empty, so no bot passes). A human passes only
+          # with write, maintain or admin permission on this repository, read
+          # through the API; an API error, an empty answer or an unexpected
+          # value refuses the run.
+          actor_permitted() {
+            case "$ACTOR" in
+              *"[bot]")
+                [ "$ALLOWED_BOTS" = "*" ] && return 0
+                local l
                 IFS=',' read -ra LOGINS <<< "$ALLOWED_BOTS"
                 for l in "${LOGINS[@]:-}"; do
-                  [ "$(echo "$l" | xargs)" = "$ACTOR" ] && ALLOWED=true
+                  [ "$(echo "$l" | xargs)" = "$ACTOR" ] && return 0
                 done
-                if [ "$ALLOWED" != "true" ]; then
-                  echo "Actor $ACTOR is a bot not in allowed_bots ($ALLOWED_BOTS). Skipping."
-                  exit 0
-                fi
-              fi;;
-          esac
+                return 1;;
+            esac
+            # The login goes into an API path: accept only what a login can be.
+            case "$ACTOR" in ''|*[!A-Za-z0-9-]*) return 1;; esac
+            local ANSWER
+            ANSWER=$(gh api "repos/${{ github.repository }}/collaborators/$ACTOR/permission" \
+              | jq -r '(.permission // "") + " " + (.role_name // "")') || return 1
+            case " $ANSWER " in
+              *" admin "*|*" maintain "*|*" write "*) return 0;;
+            esac
+            return 1
+          }
+          if ! actor_permitted; then
+            echo "Actor $ACTOR is not permitted to trigger autofix (bots must be named in allowed_bots: '$ALLOWED_BOTS'; humans need write access). Skipping."
+            exit 0
+          fi
 
           PR_NUMBER=$(gh pr list --repo "${{ github.repository }}" --state open \
             --search "$HEAD_SHA" --json number --jq '.[0].number // empty')
@@ -953,6 +996,18 @@ jobs:
             echo "Fork PR; refusing to run autofix in a privileged context."
             exit 0
           fi
+          # The agent action puts the branch name unencoded into API URLs, so
+          # a name with a URL-significant character ('#', '?', '%') would
+          # make its commit tool address a different branch (the default
+          # branch for 'main#x'), and an empty name makes it fall back to the
+          # default branch. Only a plain name is accepted: letters, digits,
+          # '.', '_', '/', '-'; no leading '-' and no '..'.
+          HEAD_REF=$(echo "$PR_INFO" | jq -r '.headRefName')
+          case "$HEAD_REF" in
+            ''|-*|*..*|*[!A-Za-z0-9._/-]*)
+              echo "PR #$PR_NUMBER head branch name is empty or uses characters outside [A-Za-z0-9._/-]; refusing to run autofix."
+              exit 0;;
+          esac
           if echo "$PR_INFO" | jq -e --arg l "$STOP_LABEL" '.labels[] | select(.name == $l)' > /dev/null; then
             echo "Stop label present. Skipping."
             exit 0
@@ -998,6 +1053,21 @@ jobs:
           script: |
             const norm = (s) => String(s || '').trim().toLowerCase().replace(/\[bot\]$/, '');
             const list = (s) => String(s || '').split(',').map(norm).filter(Boolean);
+            // A human passes only with write, maintain or admin permission.
+            // Any API error, empty answer or unexpected value is a refusal.
+            const WRITE_ROLES = ['admin', 'maintain', 'write'];
+            const hasWriteAccess = async (login) => {
+              try {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  ...context.repo,
+                  username: login
+                });
+                return WRITE_ROLES.includes(data.permission) || WRITE_ROLES.includes(data.role_name);
+              } catch (err) {
+                core.warning(`Could not read the permission of ${login}: ${err.message}`);
+                return false;
+              }
+            };
             core.setOutput('proceed', 'false');
             const { data: pr } = await github.rest.pulls.get({
               ...context.repo,
@@ -1018,15 +1088,9 @@ jobs:
                 core.info(`Actor ${actor} is not in allowed_bots. Skipping.`);
                 return;
               }
-            } else {
-              const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
-                ...context.repo,
-                username: actor
-              });
-              if (!['admin', 'write'].includes(data.permission)) {
-                core.info(`Actor ${actor} does not have write access. Skipping.`);
-                return;
-              }
+            } else if (!(await hasWriteAccess(actor))) {
+              core.info(`Actor ${actor} does not have write access. Skipping.`);
+              return;
             }
             core.setOutput('proceed', 'true');
 
@@ -1270,19 +1334,47 @@ jobs:
           case "$SHA" in ''|*[!0-9a-f]*) echo "::error::could not read the branch head"; exit 1;; esac
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
+      # The agent's commit tool writes to one branch that the action fixes
+      # before the model starts, and the hard gate below only watches the pull
+      # request branch. Snapshot the default branch head too, so a commit that
+      # lands there is noticed after the run.
+      - name: Record default branch head before autofix
+        id: default_before
+        if: steps.attempts.outputs.proceed == 'true' && steps.policy.outputs.valid == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          DEFAULT_BRANCH=$(gh api "repos/$REPO" -q '.default_branch') \
+            || { echo "::error::could not read the default branch name"; exit 1; }
+          case "$DEFAULT_BRANCH" in ''|*[!A-Za-z0-9._/-]*) echo "::error::could not read the default branch name"; exit 1;; esac
+          SHA=$(gh api "repos/$REPO/git/ref/heads/$DEFAULT_BRANCH" -q '.object.sha') \
+            || { echo "::error::could not read the default branch head"; exit 1; }
+          # Fail here rather than start the agent without a pre-run snapshot.
+          case "$SHA" in ''|*[!0-9a-f]*) echo "::error::could not read the default branch head"; exit 1;; esac
+          echo "branch=$DEFAULT_BRANCH" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
       - name: Fix failing checks
-        # The trailing clause makes the gate coupling explicit: when the
+        # The trailing clauses make the gate coupling explicit: when the
         # policy is enforced, Claude must not run unless the pre-run head
-        # snapshot (which the hard gate diffs against) was recorded.
+        # snapshot (which the hard gate diffs against) was recorded, and it
+        # never runs without the default branch snapshot.
         if: >-
           steps.attempts.outputs.proceed == 'true' &&
           steps.policy.outputs.valid == 'true' &&
+          steps.default_before.outcome == 'success' &&
           (steps.policy.outputs.enforce != 'true' || steps.before.outcome == 'success')
         uses: anthropics/claude-code-action@4845bacbb38b3c4b15d948f035349786f678e068 # v1.0.267
         env:
           # Commands the agent starts do not receive the model API credential.
           # GH_TOKEN is kept, so gh keeps working.
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1'
+          # This job runs the action in agent mode on repository_dispatch,
+          # where the action's commit tool falls back to the ref the run was
+          # started on (the default branch). Pin it to the pull request branch.
+          CLAUDE_BRANCH: ${{ steps.pr.outputs.head_ref }}
         with:
           anthropic_api_key: ${{ secrets.CLAUDE_API_KEY }}
           # File tools cannot write outside the working directory.
@@ -1382,6 +1474,29 @@ jobs:
             --allowedTools "Bash(git status),Bash(git log --oneline -n 50),Bash(git diff),Bash(git diff --stat)"
             --allowedTools "Read,Edit(./**),Grep,Glob,mcp__github_file_ops__commit_files,mcp__github_file_ops__delete_files"
             --disallowedTools "Edit(.git/**),Edit(**/.git),Edit(**/.git/**),Bash(git *--output*),Bash(gh pr comment *--body-file*),Bash(gh pr comment * -F*),Edit(~/.gitconfig),Edit(~/.config/**),Edit(~/.claude/**),Edit(~/.claude.json),Edit(/${{ runner.temp }}/**),Read(//proc/**),Bash(cd *),Bash(pushd *),Bash(git -C *),Bash(git -c *),Bash(git --git-dir*),Bash(git --work-tree*),Bash(git --exec-path*),Bash(git -*),Bash(gh pr * --repo*),Bash(gh pr * -R*),Bash(gh run * --repo*),Bash(gh run * -R*),Bash(node),Bash(node *),Bash(python),Bash(python *),Bash(python3),Bash(python3 *),Bash(bash),Bash(bash *),Bash(sh),Bash(sh *),Bash(zsh),Bash(zsh *),Bash(perl),Bash(perl *),Bash(ruby),Bash(ruby *),Bash(npx),Bash(npx *),Bash(npm),Bash(npm *),Bash(pnpm),Bash(pnpm *),Bash(yarn),Bash(yarn *),Bash(bun),Bash(bun *),Bash(deno),Bash(deno *),Bash(make),Bash(make *),Bash(go),Bash(go *),Bash(cargo),Bash(cargo *),Bash(curl),Bash(curl *),Bash(wget),Bash(wget *),Bash(env),Bash(env *),Bash(xargs),Bash(xargs *),Bash(python*),Bash(exec *),Bash(eval *),Bash(source *),Bash(. *),Bash(command *),Bash(/*),Bash(./*),Bash(awk *),Bash(sed *),Bash(php *)"
+
+      # The default branch must not have moved during the run. It is only
+      # reported, never reverted: a move can also be an unrelated merge, and
+      # undoing commits on the default branch is a human decision. Runs ahead
+      # of the hard gate, which still runs after a failure here.
+      - name: Check default branch head after autofix
+        id: default_after
+        if: always() && steps.default_before.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ steps.default_before.outputs.branch }}
+          BEFORE_SHA: ${{ steps.default_before.outputs.sha }}
+        run: |
+          set -euo pipefail
+          AFTER_SHA=$(gh api "repos/$REPO/git/ref/heads/$DEFAULT_BRANCH" -q '.object.sha') \
+            || { echo "::error::could not read the default branch head after the run"; exit 1; }
+          case "$AFTER_SHA" in ''|*[!0-9a-f]*) echo "::error::could not read the default branch head after the run"; exit 1;; esac
+          if [ "$AFTER_SHA" != "$BEFORE_SHA" ]; then
+            echo "::error::The default branch $DEFAULT_BRANCH moved during the autofix run ($BEFORE_SHA to $AFTER_SHA). A human must review it."
+            exit 1
+          fi
+          echo "Default branch head unchanged."
 
       # Hard gate: see the note on the fix-review-feedback job's step of the
       # same name. Reverts policy-violating pushes, comments, and applies the

@@ -7,16 +7,25 @@
 # steps exist, the order they run in, and what each agent step is configured
 # with. Comment-only lines are ignored, so a comment cannot satisfy a check.
 #
-# Usage: bash scripts/test-claude-autofix-guards.sh [path/to/workflow.yml]
-# Requires: bash 3.2+, grep, sed, awk, tr (no other dependencies)
+# The requester checks also run: the dispatcher's shell function and both
+# github-script requester scripts are extracted from the workflow and executed
+# against stubbed GitHub API answers.
+#
+# Usage: bash scripts/test-claude-autofix-guards.sh [path/to/workflow.yml [path/to/trigger.yml]]
+# Requires: bash 3.2+, grep, sed, awk, tr, jq, node
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 F="${1:-$REPO_ROOT/.github/workflows/ai-platform-claude-autofix.yml}"
+T="${2:-$REPO_ROOT/.github/workflows/ai-platform-claude-autofix-trigger.yml}"
 
 if [ ! -f "$F" ]; then
   echo "workflow file not found: $F" >&2
+  exit 2
+fi
+if [ ! -f "$T" ]; then
+  echo "trigger file not found: $T" >&2
   exit 2
 fi
 
@@ -274,6 +283,320 @@ else
   fail "B1 captured git_auth output is exactly the 40-hex SHA (got: $GOT)"
 fi
 unset -f git
+
+echo "Requester defaults"
+# Lines of the allowed_bots input's declaration (its key down to the next input).
+check "H1 allowed_bots input defaults to the empty string" "''" \
+  "$(nc | awk '/^      allowed_bots:/ { on = 1; next } on && /^      [a-z_]+:/ { on = 0 } on && /^        default:/ { print $2 }')"
+# The trigger in this repo must not open the bot list: no allowed_bots value and no '*'.
+nct() { grep -vE '^[[:space:]]*#' "$T" || true; }
+check "H1 trigger sets no allowed_bots and no '*' value" "0 0" \
+  "$(nct | cnt 'allowed_bots') $(nct | cnt -E "['\"]\\*['\"]")"
+check "H1 no non-comment '*' default or fallback for allowed_bots in the workflow" 0 \
+  "$(nc | cnt -E "allowed_bots.*default.*'\\*'|default: '\\*'")"
+
+SCRATCH="$(mktemp -d)"
+trap 'rm -rf "$SCRATCH"' EXIT
+
+echo "Dispatcher requester guard (extracted shell function, stubbed gh)"
+# The function's text, from its definition line to the closing brace at the
+# same indent; the Actions expression for the repository is filled in.
+awk '
+  !on && /^ *actor_permitted\(\) \{/ { match($0, /^ */); ind = RLENGTH; on = 1 }
+  on { print }
+  on && match($0, /^ */) && RLENGTH == ind && /^ *\}$/ { exit }
+' "$F" | sed 's/\${{ github.repository }}/o\/r/' > "$SCRATCH/actor_permitted.sh"
+if [ -s "$SCRATCH/actor_permitted.sh" ]; then
+  pass "H1 dispatcher guard is a function that can be extracted"
+else
+  fail "H1 dispatcher guard is a function that can be extracted (actor_permitted not found)"
+fi
+# gh stub: GH_MODE=error fails like an API error; otherwise prints GH_JSON.
+GH_LOG="$SCRATCH/gh.log"
+gh() { echo "$*" >> "$GH_LOG"; if [ "$GH_MODE" = "error" ]; then return 1; fi; printf '%s' "$GH_JSON"; }
+# dispatch ACTOR ALLOWED_BOTS MODE JSON -> allow | deny | missing
+dispatch() {
+  [ -s "$SCRATCH/actor_permitted.sh" ] || { echo missing; return; }
+  : > "$GH_LOG"
+  (
+    ACTOR="$1"; ALLOWED_BOTS="$2"; GH_MODE="$3"; GH_JSON="$4"
+    # shellcheck disable=SC1090
+    . "$SCRATCH/actor_permitted.sh"
+    if actor_permitted; then echo allow; else echo deny; fi
+  )
+}
+check "H1 dispatcher: human with read access only is refused" deny \
+  "$(dispatch alice '' json '{"permission":"read","role_name":"read"}')"
+check "H1 dispatcher: human with triage is refused" deny \
+  "$(dispatch alice '' json '{"permission":"read","role_name":"triage"}')"
+check "H1 dispatcher: human with write is permitted" allow \
+  "$(dispatch alice '' json '{"permission":"write","role_name":"write"}')"
+check "H1 dispatcher: human with maintain is permitted" allow \
+  "$(dispatch alice '' json '{"permission":"write","role_name":"maintain"}')"
+check "H1 dispatcher: human with admin is permitted" allow \
+  "$(dispatch alice '' json '{"permission":"admin","role_name":"admin"}')"
+check "H1 dispatcher: permission API error is refused" deny \
+  "$(dispatch alice '' error '')"
+check "H1 dispatcher: empty permission answer is refused" deny \
+  "$(dispatch alice '' json '{}')"
+check "H1 dispatcher: unexpected permission value is refused" deny \
+  "$(dispatch alice '' json '{"permission":"superuser","role_name":"owner"}')"
+check "H1 dispatcher: unparseable permission answer is refused" deny \
+  "$(dispatch alice '' json 'not json' 2>/dev/null)"
+check "H1 dispatcher: login with path characters is refused without an API call" "deny 0" \
+  "$(dispatch '../x' '' json '{"permission":"admin"}') $(wc -l < "$GH_LOG" | tr -d ' ')"
+check "H1 dispatcher: the permission is read from the collaborators endpoint for the actor" "1" \
+  "$(dispatch alice '' json '{"permission":"write"}' > /dev/null; cnt -F 'api repos/o/r/collaborators/alice/permission' < "$GH_LOG")"
+check "H1 dispatcher: bot not named with the empty default is refused" deny \
+  "$(dispatch 'other[bot]' '' json '{}')"
+check "H1 dispatcher: bot not in a non-empty list is refused" deny \
+  "$(dispatch 'other[bot]' 'claude[bot],my-reviewer[bot]' json '{}')"
+check "H1 dispatcher: named bot is permitted" allow \
+  "$(dispatch 'my-reviewer[bot]' 'claude[bot], my-reviewer[bot]' json '{}')"
+check "H1 dispatcher: explicit '*' still permits a bot" allow \
+  "$(dispatch 'other[bot]' '*' json '{}')"
+check "H1 dispatcher: a bot never reaches the permission API" 0 \
+  "$(dispatch 'my-reviewer[bot]' 'my-reviewer[bot]' json '{}' > /dev/null; wc -l < "$GH_LOG" | tr -d ' ')"
+unset -f gh
+
+echo "Requester scripts in both Claude jobs (extracted github-script, stubbed API)"
+# The body of the github-script step with id authz in JOB, dedented.
+authz_script() {
+  awk -v job="$1" '
+    /^jobs:/ { injobs = 1 }
+    injobs && /^  [a-z][a-z-]*:[[:space:]]*$/ { cur = $1; sub(/:$/, "", cur) }
+    cur == job && /^        id: authz$/ { seen = 1 }
+    cur == job && seen && /^          script: \|$/ { on = 1; next }
+    on && /^            / { sub(/^            /, ""); print; next }
+    on && /^[[:space:]]*$/ { print; next }
+    on { exit }
+  ' "$F"
+}
+cat > "$SCRATCH/run-authz.cjs" <<'JSEOF'
+// usage: node run-authz.cjs SCRIPT_FILE SCENARIO_JSON ; prints proceed=<true|false|error>
+const fs = require('fs');
+const body = fs.readFileSync(process.argv[2], 'utf8');
+const s = JSON.parse(process.argv[3]);
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+let proceed = 'unset';
+const core = {
+  setOutput: (k, v) => { if (k === 'proceed') proceed = v; },
+  info: () => {}, warning: () => {}
+};
+const github = {
+  rest: {
+    pulls: {
+      get: async () => {
+        if (s.headRef === 'error') throw new Error('boom');
+        const ref = s.headRef === undefined ? 'feature/ok-1.2_x' : s.headRef;
+        return { data: { user: { login: s.prAuthor || 'author' }, head: { ref } } };
+      }
+    },
+    repos: {
+      getCollaboratorPermissionLevel: async () => {
+        if (s.perm === 'error') throw new Error('boom');
+        if (s.perm === 'nodata') return {};
+        return { data: s.perm };
+      }
+    }
+  }
+};
+const context = {
+  repo: { owner: 'o', repo: 'r' },
+  actor: s.actor,
+  payload: {
+    pull_request: { number: 7, user: { login: s.prAuthor || 'author' } },
+    review: { user: { login: s.actor, type: s.actor.endsWith('[bot]') ? 'Bot' : 'User' } }
+  }
+};
+process.env.ALLOWED_BOTS = s.allowed;
+process.env.DEPENDENCY_BOT_LOGINS = 'dependabot[bot],renovate[bot]';
+process.env.PR_NUMBER = '7';
+new AsyncFunction('github', 'core', 'context', body)(github, core, context)
+  .then(() => console.log(proceed), () => console.log('error'));
+JSEOF
+# authz JOB ACTOR ALLOWED PERM_JSON [HEAD_REF] -> true | false | error | missing
+# HEAD_REF defaults to a normal branch name; the literal word error makes the
+# pull request lookup fail.
+authz() {
+  authz_script "$1" > "$SCRATCH/authz-$1.js"
+  [ -s "$SCRATCH/authz-$1.js" ] || { echo missing; return; }
+  local scenario
+  scenario=$(jq -cn --arg actor "$2" --arg allowed "$3" --argjson perm "$4" \
+    '{actor: $actor, allowed: $allowed, perm: $perm}')
+  if [ "$#" -ge 5 ]; then
+    scenario=$(printf '%s' "$scenario" | jq -c --arg ref "$5" '. + {headRef: $ref}')
+  fi
+  node "$SCRATCH/run-authz.cjs" "$SCRATCH/authz-$1.js" "$scenario"
+}
+for job in fix-review-feedback fix-failing-checks; do
+  check "H1 $job: human with read access only is refused" false \
+    "$(authz "$job" alice '' '{"permission":"read","role_name":"read"}')"
+  check "H1 $job: human with write is permitted" true \
+    "$(authz "$job" alice '' '{"permission":"write","role_name":"write"}')"
+  check "H1 $job: human with maintain is permitted" true \
+    "$(authz "$job" alice '' '{"permission":"write","role_name":"maintain"}')"
+  check "H1 $job: human with admin is permitted" true \
+    "$(authz "$job" alice '' '{"permission":"admin","role_name":"admin"}')"
+  check "H1 $job: permission API error is refused (no throw)" false \
+    "$(authz "$job" alice '' '"error"')"
+  check "H1 $job: empty permission answer is refused" false \
+    "$(authz "$job" alice '' '{}')"
+  check "H1 $job: missing permission data is refused" false \
+    "$(authz "$job" alice '' '"nodata"')"
+  check "H1 $job: unexpected permission value is refused" false \
+    "$(authz "$job" alice '' '{"permission":"superuser","role_name":"owner"}')"
+  check "H1 $job: bot not named with the empty default is refused" false \
+    "$(authz "$job" 'other[bot]' '' '{}')"
+  check "H1 $job: bot not in a non-empty list is refused" false \
+    "$(authz "$job" 'other[bot]' 'claude[bot]' '{}')"
+  check "H1 $job: named bot is permitted" true \
+    "$(authz "$job" 'my-reviewer[bot]' 'claude[bot],my-reviewer[bot]' '{}')"
+  check "H1 $job: explicit '*' still permits a bot" true \
+    "$(authz "$job" 'other[bot]' '*' '{}')"
+done
+check "H1 fix-failing-checks: github-actions[bot] still passes with the empty default" true \
+  "$(authz fix-failing-checks 'github-actions[bot]' '' '{}')"
+
+echo "Head branch name check, review job (extracted github-script, stubbed API)"
+# The tag-mode action puts the branch name unencoded into API URLs, so the
+# review job's requester step refuses names outside [A-Za-z0-9._/-].
+W='{"permission":"write","role_name":"write"}'
+check "D1 fix-review-feedback: ordinary branch name passes" true \
+  "$(authz fix-review-feedback alice '' "$W" 'feature/ok-1.2_x')"
+check "D1 fix-review-feedback: name with '#' is refused" false \
+  "$(authz fix-review-feedback alice '' "$W" 'main#x')"
+check "D1 fix-review-feedback: empty name is refused" false \
+  "$(authz fix-review-feedback alice '' "$W" '')"
+check "D1 fix-review-feedback: name with a leading '-' is refused" false \
+  "$(authz fix-review-feedback alice '' "$W" '-x')"
+check "D1 fix-review-feedback: name containing '..' is refused" false \
+  "$(authz fix-review-feedback alice '' "$W" 'a..b')"
+check "D1 fix-review-feedback: name with '?' or '%' is refused" "false false" \
+  "$(authz fix-review-feedback alice '' "$W" 'a?b') $(authz fix-review-feedback alice '' "$W" 'a%23b')"
+check "D1 fix-review-feedback: pull request lookup error is refused" false \
+  "$(authz fix-review-feedback alice '' "$W" 'error')"
+check "D1 fix-review-feedback: bad name is refused for an allowed bot too" false \
+  "$(authz fix-review-feedback 'my-reviewer[bot]' 'my-reviewer[bot]' '{}' 'main#x')"
+
+echo "Trigger path policy"
+# The trigger's denied_paths value: the non-comment lines under `denied_paths: |`.
+trigger_denied() {
+  nct | awk '/^      denied_paths: \|$/ { on = 1; next } on && /^        / { sub(/^ +/, ""); print; next } on { exit }'
+}
+check "H2 trigger denies workflow files (.github/workflows/**)" 1 \
+  "$(trigger_denied | cnt -Fx '.github/workflows/**')"
+check "H2 trigger denies composite action files (.github/actions/**)" 1 \
+  "$(trigger_denied | cnt -Fx '.github/actions/**')"
+
+echo "Agent commit branch and default branch snapshot"
+# Non-comment lines of the step named NAME in job fix-failing-checks (from its
+# name line to the next step at the same indent).
+fixer_step() {
+  awk -v name="$1" '
+    /^jobs:/ { injobs = 1 }
+    injobs && /^  [a-z][a-z-]*:[[:space:]]*$/ { cur = $1; sub(/:$/, "", cur) }
+    cur == "fix-failing-checks" && $0 == "      - name: " name { on = 1 }
+    on && /^      - name:/ && $0 != "      - name: " name { on = 0 }
+    on && $0 !~ /^[[:space:]]*#/ { print }
+  ' "$F"
+}
+# The agent step's own env block: the lines between its `env:` and `with:`.
+agent_env() { fixer_step "Fix failing checks" | awk '/^        env:/ { on = 1; next } /^        with:/ { on = 0 } on { print }'; }
+# The agent runs in agent mode on repository_dispatch only in fix-failing-checks;
+# the review job runs the action in tag mode, where the action reads the pull
+# request's branch itself. So fix-failing-checks holds exactly one agent-mode step.
+check "C1 fix-failing-checks has exactly one claude-code-action step" 1 \
+  "$(fixer_step 'Fix failing checks' | cnt 'claude-code-action@')"
+check "C1 every agent-mode claude-code-action step sets CLAUDE_BRANCH from the resolved pull request head ref" 1 \
+  "$(agent_env | cnt -Fx '          CLAUDE_BRANCH: ${{ steps.pr.outputs.head_ref }}')"
+check "C1 CLAUDE_BRANCH is set nowhere else in the workflow" 1 \
+  "$(nc | cnt 'CLAUDE_BRANCH')"
+check "C1 the head ref expression appears only as an env value, never inside a run: line" 0 \
+  "$(nc | grep -F 'steps.pr.outputs.head_ref' | grep -cvE '^[[:space:]]+[A-Z_]+: \$\{\{ steps\.pr\.outputs\.head_ref \}\}$' || true)"
+check_before "C2 default branch snapshot step precedes the agent step" fix-failing-checks \
+  'name: Record default branch head before autofix' 'claude-code-action@'
+check_before "C2 default branch comparison step follows the agent step" fix-failing-checks \
+  'claude-code-action@' 'name: Check default branch head after autofix'
+check_before "C2 default branch comparison precedes the hard gate" fix-failing-checks \
+  'name: Check default branch head after autofix' 'name: Enforce path policy'
+check "C2 the agent step runs only when the default branch snapshot succeeded" 1 \
+  "$(fixer_step 'Fix failing checks' | cnt -F "steps.default_before.outcome == 'success'")"
+check "C2 the comparison runs after a failed agent step too and only with a snapshot" 1 \
+  "$(fixer_step 'Check default branch head after autofix' | cnt -Fx "        if: always() && steps.default_before.outcome == 'success'")"
+check "C2 both default branch steps are defined once" "1 1" \
+  "$(nc | cnt 'name: Record default branch head before autofix') $(nc | cnt 'name: Check default branch head after autofix')"
+
+echo "Default branch comparison (extracted shell, stubbed gh)"
+# The comparison step's run: block, dedented.
+fixer_step "Check default branch head after autofix" \
+  | awk '/^        run: \|$/ { on = 1; next } on && /^          / { sub(/^          /, ""); print }' > "$SCRATCH/default_after.sh"
+if [ -s "$SCRATCH/default_after.sh" ]; then
+  pass "C3 default branch comparison is a run block that can be extracted"
+else
+  fail "C3 default branch comparison is a run block that can be extracted (not found)"
+fi
+mkdir -p "$SCRATCH/bin"
+# gh stub: GH_MODE=error fails like an API error; otherwise prints GH_SHA_AFTER.
+printf '%s\n' '#!/usr/bin/env bash' \
+  'if [ "${GH_MODE:-}" = "error" ]; then echo "gh: HTTP 500" >&2; exit 1; fi' \
+  'printf "%s\n" "$GH_SHA_AFTER"' > "$SCRATCH/bin/gh"
+chmod +x "$SCRATCH/bin/gh"
+SHA_A="0123456789abcdef0123456789abcdef01234567"
+SHA_B="89abcdef0123456789abcdef0123456789abcdef"
+# compare MODE SHA_AFTER -> "<exit code> <::error:: line count>"
+compare() {
+  [ -s "$SCRATCH/default_after.sh" ] || { echo missing; return; }
+  local out rc
+  set +e
+  out=$(PATH="$SCRATCH/bin:$PATH" GH_MODE="$1" GH_SHA_AFTER="$2" REPO=o/r DEFAULT_BRANCH=main BEFORE_SHA="$SHA_A" \
+    bash "$SCRATCH/default_after.sh" 2>&1)
+  rc=$?
+  set -e
+  echo "$rc $(printf '%s\n' "$out" | cnt '^::error::')"
+}
+check "C3 default branch unchanged passes" "0 0" "$(compare ok "$SHA_A")"
+check "C3 default branch moved fails with one ::error::" "1 1" "$(compare ok "$SHA_B")"
+check "C3 API error fails closed with one ::error::" "1 1" "$(compare error '')"
+check "C3 empty answer fails closed" "1 1" "$(compare ok '')"
+
+echo "Head branch name check, fixer job (extracted shell, stubbed gh)"
+# The pr step's run: block, dedented, with the repository expression filled in.
+fixer_step "Read dispatch payload and re-check preconditions" \
+  | awk '/^        run: \|$/ { on = 1; next } on && /^          / { sub(/^          /, ""); print }' \
+  | sed 's/\${{ github.repository }}/o\/r/' > "$SCRATCH/pr_step.sh"
+if [ -s "$SCRATCH/pr_step.sh" ]; then
+  pass "D2 fixer precondition step is a run block that can be extracted"
+else
+  fail "D2 fixer precondition step is a run block that can be extracted (not found)"
+fi
+mkdir -p "$SCRATCH/bin-pr"
+# gh stub: `gh pr view` prints GH_PR_INFO; `gh api` (the failing-check count) prints 1.
+printf '%s\n' '#!/usr/bin/env bash' \
+  'if [ "$1" = "pr" ]; then printf "%s\n" "$GH_PR_INFO"; else echo 1; fi' > "$SCRATCH/bin-pr/gh"
+chmod +x "$SCRATCH/bin-pr/gh"
+# fixer_pr HEAD_REF -> proceed value the step wrote last (true | false)
+fixer_pr() {
+  [ -s "$SCRATCH/pr_step.sh" ] || { echo missing; return; }
+  local info out
+  info=$(jq -cn --arg ref "$1" --arg sha "$SHA_A" \
+    '{state: "OPEN", baseRefName: "main", headRefName: $ref, headRefOid: $sha, isCrossRepository: false, labels: []}')
+  out="$SCRATCH/pr_out"
+  : > "$out"
+  set +e
+  PATH="$SCRATCH/bin-pr:$PATH" GH_PR_INFO="$info" GITHUB_OUTPUT="$out" PR_NUMBER=7 HEAD_SHA="$SHA_A" \
+    SOURCE=test STOP_LABEL=stop GH_TOKEN=x bash "$SCRATCH/pr_step.sh" > /dev/null 2>&1
+  set -e
+  grep '^proceed=' "$out" | tail -1 | sed 's/^proceed=//'
+}
+check "D2 fix-failing-checks: ordinary branch name passes" true "$(fixer_pr 'feature/ok-1.2_x')"
+check "D2 fix-failing-checks: name with '#' is refused" false "$(fixer_pr 'main#x')"
+check "D2 fix-failing-checks: empty name is refused" false "$(fixer_pr '')"
+check "D2 fix-failing-checks: name with a leading '-' is refused" false "$(fixer_pr '-x')"
+check "D2 fix-failing-checks: name containing '..' is refused" false "$(fixer_pr 'a..b')"
+check "D2 fix-failing-checks: name with '?' or '%' is refused" "false false" \
+  "$(fixer_pr 'a?b') $(fixer_pr 'a%23b')"
+check "D2 fix-failing-checks: name with a space is refused" false "$(fixer_pr 'a b')"
 
 echo
 echo "Passed: $PASS  Failed: $FAIL"
