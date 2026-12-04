@@ -1,0 +1,236 @@
+name: Static deploy
+
+# Builds a static site and deploys it to Cloudflare Workers with wrangler.
+#
+#   build   checks out the repository, installs from the committed lockfile
+#           and runs the build script. It holds no secret: build-time values
+#           come from the `build_env` input, which cannot carry secrets. It
+#           uploads the built assets as one artifact.
+#   deploy  runs in the GitHub environment named by `environment`, so that
+#           environment's rules (reviewers, allowed branches and tags) apply
+#           before the job starts. It builds nothing: it installs wrangler
+#           from the lockfile without running any install script, downloads
+#           the artifact and runs `wrangler deploy`. The Cloudflare credential
+#           is given to that one step only.
+#
+# Neither job restores a dependency cache: both install from the committed
+# lockfile, so nothing an earlier run stored can reach a deploy.
+#
+# A production deploy is accepted only from the release tag
+# `<package name>@<version>` of the package in `package_directory`, at a
+# commit whose package.json holds that name and version. Every other
+# environment is accepted only from the default branch or from that same tag
+# form.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: >
+          GitHub environment the deploy job runs in (for example `staging` or
+          `production`). The environment must exist in the calling repository.
+        type: string
+        required: true
+      production_environment:
+        description: >
+          Name of the environment that counts as production. A deploy to it is
+          accepted only from a release tag.
+        type: string
+        required: false
+        default: 'production'
+      wrangler_environment:
+        description: >
+          Value passed to `wrangler deploy --env`. Defaults to `environment`.
+        type: string
+        required: false
+        default: ''
+      working_directory:
+        description: >
+          Directory, relative to the repository root, that holds the wrangler
+          configuration file. The build script and wrangler both run here.
+        type: string
+        required: false
+        default: '.'
+      package_directory:
+        description: >
+          Directory, relative to the repository root, of the package whose
+          release tag `<name>@<version>` starts a production deploy. Defaults
+          to `working_directory`.
+        type: string
+        required: false
+        default: ''
+      build_script:
+        description: >
+          Name of the package.json script, in `working_directory`, that builds
+          the site.
+        type: string
+        required: false
+        default: 'build'
+      assets_directory:
+        description: >
+          Directory, relative to `working_directory`, that the build script
+          writes and wrangler uploads. It is the only thing passed from the
+          build job to the deploy job.
+        type: string
+        required: false
+        default: 'dist'
+      build_env:
+        description: >
+          Build-time values that are not secret, one `NAME=value` per line
+          (for example values read from the `vars` context). They are visible
+          in the built site, so never put a secret here.
+        type: string
+        required: false
+        default: ''
+    secrets:
+      CLOUDFLARE_ACCOUNT_ID:
+        required: true
+      CLOUDFLARE_API_TOKEN:
+        required: true
+
+# Default-deny: every job below declares its own `permissions:`.
+permissions: {}
+
+jobs:
+  build:
+    # Runs repository code (the install and the build script) and therefore
+    # holds no secret and no write scope.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read # checkout
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061 # v4.2.0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          check-latest: true
+          package-manager-cache: false
+
+      - run: pnpm install --frozen-lockfile
+
+      # Checked out after the install so the repository's package discovery
+      # and the install never see it. It is this workflow's own commit.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .pipelines
+          sparse-checkout: .github/actions/static-deploy-guard
+          persist-credentials: false
+
+      # Fails before the build unless the run may deploy to this environment.
+      - uses: ./.pipelines/.github/actions/static-deploy-guard
+        with:
+          check: context
+          environment: ${{ inputs.environment }}
+          production-environment: ${{ inputs.production_environment }}
+          working-directory: ${{ inputs.working_directory }}
+          package-directory: ${{ inputs.package_directory }}
+          assets-directory: ${{ inputs.assets_directory }}
+          build-script: ${{ inputs.build_script }}
+
+      # Validates the `NAME=value` lines and exports them to the build step.
+      - uses: ./.pipelines/.github/actions/static-deploy-guard
+        with:
+          check: build-env
+          build-env: ${{ inputs.build_env }}
+
+      - name: Build
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          BUILD_SCRIPT: ${{ inputs.build_script }}
+        run: pnpm run "$BUILD_SCRIPT"
+
+      # Hidden files are included: a site may ship a dot-directory such as
+      # `.well-known`.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: static-site
+          path: ${{ inputs.working_directory }}/${{ inputs.assets_directory }}
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    # Holds the Cloudflare credential, so it runs no build, no install script
+    # and no cache restore. The only repository-controlled code that runs is
+    # wrangler and its dependencies, at the versions in the lockfile.
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ inputs.environment }}
+    # One deploy at a time per site and environment. A running deploy is never
+    # cut off; of several waiting runs only the newest is kept.
+    concurrency:
+      group: static-deploy-${{ github.repository }}-${{ inputs.working_directory }}-${{ inputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read # checkout
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061 # v4.2.0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          check-latest: true
+          package-manager-cache: false
+
+      # --ignore-scripts: wrangler must be installed, but no install-time
+      # script of the repository or of a dependency runs in this job.
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .pipelines
+          sparse-checkout: .github/actions/static-deploy-guard
+          persist-credentials: false
+
+      # Checked again here: this job does not rely on the build job's result.
+      - uses: ./.pipelines/.github/actions/static-deploy-guard
+        with:
+          check: context
+          environment: ${{ inputs.environment }}
+          production-environment: ${{ inputs.production_environment }}
+          working-directory: ${{ inputs.working_directory }}
+          package-directory: ${{ inputs.package_directory }}
+          assets-directory: ${{ inputs.assets_directory }}
+          build-script: ${{ inputs.build_script }}
+
+      # Fails when the wrangler configuration has a custom build command:
+      # wrangler would run it in the deploy step, with the credential. Also
+      # removes any committed copy of the assets directory, so the deploy
+      # uploads the artifact and nothing else.
+      - uses: ./.pipelines/.github/actions/static-deploy-guard
+        with:
+          check: config
+          working-directory: ${{ inputs.working_directory }}
+          assets-directory: ${{ inputs.assets_directory }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: static-site
+          path: ${{ inputs.working_directory }}/${{ inputs.assets_directory }}
+
+      # `pnpm exec` runs the wrangler recorded in the lockfile. The Cloudflare
+      # credential reaches this step and no other.
+      - name: Deploy
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          WRANGLER_ENVIRONMENT: ${{ inputs.wrangler_environment || inputs.environment }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: pnpm exec wrangler deploy --env "$WRANGLER_ENVIRONMENT"

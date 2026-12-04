@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Asserts the structure of the static deploy workflow and its trigger, so CI
+# fails when a change widens what the deploy can do: a secret that reaches the
+# build job or more than the one deploy step, a build or an install script in
+# the job that holds the credential, a cache, a registry runner, a wider token
+# scope, a missing environment, or an unpinned third-party action. Text checks
+# strip comment lines before matching; structural checks parse the files with
+# the `yaml` devDependency.
+#
+# Usage: bash scripts/test-static-deploy-workflow.sh [workflow-file] [trigger-file]
+# Requires: bash, grep, node, and the repo's devDependencies installed
+# (`pnpm install`), for the `yaml` parser.
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DEPLOY="${1:-$REPO_ROOT/.github/workflows/apps-static-deploy.yml}"
+TRIGGER="${2:-$REPO_ROOT/.github/workflows/apps-static-deploy-trigger.yml}"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+PASS=0
+FAIL=0
+pass() { PASS=$((PASS + 1)); echo "PASS: $1"; }
+fail() { FAIL=$((FAIL + 1)); echo "FAIL: $1"; }
+check() { # check DESCRIPTION CONDITION_EXIT_CODE [DETAIL]
+  if [ "$2" -eq 0 ]; then pass "$1"; else fail "$1${3:+ ($3)}"; fi
+}
+
+for f in "$DEPLOY" "$TRIGGER"; do
+  if [ ! -f "$f" ]; then
+    fail "file exists ($f)"
+    echo "Results: $PASS passed, $FAIL failed"
+    exit 1
+  fi
+done
+pass "workflow and trigger exist"
+
+# Comment-only lines removed; text checks work on these copies.
+grep -vE '^[[:space:]]*#' "$DEPLOY" >"$WORK/deploy.yml"
+grep -vE '^[[:space:]]*#' "$TRIGGER" >"$WORK/trigger.yml"
+
+# Runs a JS expression over the parsed workflow `w` and trigger `t`; prints its
+# result as JSON. `expect` compares that with the wanted JSON.
+query() {
+  DEPLOY_FILE="$DEPLOY" TRIGGER_FILE="$TRIGGER" node --input-type=module -e '
+    import { readFileSync } from "node:fs";
+    import { parse } from "yaml";
+    const w = parse(readFileSync(process.env.DEPLOY_FILE, "utf8"));
+    const t = parse(readFileSync(process.env.TRIGGER_FILE, "utf8"));
+    const jobs = w.jobs ?? {};
+    const build = jobs.build ?? {};
+    const deploy = jobs.deploy ?? {};
+    const steps = (j) => j.steps ?? [];
+    const allSteps = Object.values(jobs).flatMap(steps);
+    const runs = (j) => steps(j).filter((s) => typeof s.run === "string").map((s) => s.run.trim());
+    const hasSecret = (v) => JSON.stringify(v ?? null).includes("secrets.");
+    const guard = (s, mode) => /static-deploy-guard$/.test(s.uses ?? "") && s.with?.check === mode;
+    const call = Object.values(t.jobs ?? {}).find((j) => /apps-static-deploy\.yml(@|$)/.test(j.uses ?? "")) ?? {};
+    const out = (value) => console.log(JSON.stringify(value));
+    '"$1"
+}
+expect() { # expect DESCRIPTION WANTED_JSON JS_EXPRESSION
+  local got
+  got="$(query "$3" 2>&1)"
+  [ "$got" = "$2" ]
+  check "$1" $? "got: $got"
+}
+
+# --- Shape ---
+expect "workflow starts only by workflow_call" '["workflow_call"]' 'out(Object.keys(w.on ?? {}))'
+expect "jobs are exactly build and deploy" '["build","deploy"]' 'out(Object.keys(jobs))'
+expect "deploy needs build" '"build"' 'out(deploy.needs)'
+expect "every job sets timeout-minutes" '["number","number"]' 'out(Object.values(jobs).map((j) => typeof j["timeout-minutes"]))'
+
+! grep -n 'pull_request' "$WORK/deploy.yml" "$WORK/trigger.yml" >"$WORK/out"
+check "no pull request trigger in either file" $? "$(head -3 "$WORK/out" | tr '\n' ';')"
+
+# --- Permissions ---
+expect "workflow top-level permissions is {}" '{}' 'out(w.permissions)'
+expect "every job grants exactly contents: read" '[{"contents":"read"},{"contents":"read"}]' 'out(Object.values(jobs).map((j) => j.permissions))'
+
+# --- Secrets ---
+expect "declared secrets are exactly the two Cloudflare credentials" '["CLOUDFLARE_ACCOUNT_ID","CLOUDFLARE_API_TOKEN"]' 'out(Object.keys(w.on?.workflow_call?.secrets ?? {}).sort())'
+expect "the build job references no secret" 'false' 'out(hasSecret(build))'
+expect "exactly one step references secrets, and it is in the deploy job" '[0,1]' 'out([steps(build).filter(hasSecret).length, steps(deploy).filter(hasSecret).length])'
+expect "the step holding the secrets is the wrangler deploy step, and they are in its env only" 'true' 'const s = steps(deploy).find(hasSecret) ?? {}; out(/^pnpm exec wrangler deploy /.test((s.run ?? "").trim()) && !hasSecret(s.with) && !hasSecret(s.run) && hasSecret(s.env) && !hasSecret({ ...deploy, steps: undefined }))'
+
+! grep -nE 'secrets:[[:space:]]*inherit|\bGITHUB_TOKEN\b|github\.token|\btoken:' "$WORK/deploy.yml" "$WORK/trigger.yml" >"$WORK/out"
+check "no inherited secrets and no job token use" $? "$(head -3 "$WORK/out" | tr '\n' ';')"
+
+# --- Environment ---
+expect "only the deploy job declares an environment, taken from the input" '[null,"${{ inputs.environment }}"]' 'out([build.environment ?? null, deploy.environment ?? null])'
+expect "a running deploy is never cancelled" 'false' 'out(deploy.concurrency?.["cancel-in-progress"])'
+
+# --- What runs in each job ---
+expect "the build job runs the install and the build script" '["pnpm install --frozen-lockfile","pnpm run \"$BUILD_SCRIPT\""]' 'out(runs(build))'
+expect "the deploy job runs a scriptless install and wrangler, nothing else" '["pnpm install --frozen-lockfile --ignore-scripts","pnpm exec wrangler deploy --env \"$WRANGLER_ENVIRONMENT\""]' 'out(runs(deploy))'
+expect "no run: text holds a workflow expression" '[]' 'out(allSteps.filter((s) => typeof s.run === "string" && s.run.includes("${{")).map((s) => s.run))'
+
+! grep -nE '(^|[^[:alnum:]_-])(npx|pnpx|bunx|bun x|npm exec|npm x|pnpm dlx|yarn dlx|(npm|pnpm|yarn|bun) create|npm init)([^[:alnum:]_-]|$)' "$WORK/deploy.yml" "$WORK/trigger.yml" >"$WORK/out"
+check "no registry runner" $? "$(head -3 "$WORK/out" | tr '\n' ';')"
+
+# --- Order of the deploy job ---
+expect "deploy order: install, context check, config check, artifact, deploy" 'true' 'const d = steps(deploy); const at = (f) => d.findIndex(f); const i = at((s) => /--ignore-scripts/.test(s.run ?? "")); const c = at((s) => guard(s, "context")); const g = at((s) => guard(s, "config")); const a = at((s) => /^actions\/download-artifact@/.test(s.uses ?? "")); const x = at((s) => /wrangler deploy/.test(s.run ?? "")); out(i >= 0 && i < c && c < g && g < a && a < x && x === d.length - 1)'
+expect "the build job checks the context before it builds" 'true' 'const b = steps(build); const c = b.findIndex((s) => guard(s, "context")); const r = b.findIndex((s) => /^pnpm run /.test((s.run ?? "").trim())); out(c >= 0 && c < r)'
+
+# --- Artifact ---
+expect "one artifact, uploaded by build and downloaded by deploy, with the same name and path" 'true' 'const up = steps(build).filter((s) => /^actions\/upload-artifact@/.test(s.uses ?? "")); const down = steps(deploy).filter((s) => /^actions\/download-artifact@/.test(s.uses ?? "")); out(up.length === 1 && down.length === 1 && steps(deploy).every((s) => !/upload-artifact@/.test(s.uses ?? "")) && steps(build).every((s) => !/download-artifact@/.test(s.uses ?? "")) && up[0].with?.name === down[0].with?.name && up[0].with?.path === down[0].with?.path)'
+expect "the upload keeps hidden files and fails when empty" '[true,"error"]' 'const up = steps(build).find((s) => /^actions\/upload-artifact@/.test(s.uses ?? "")) ?? {}; out([up.with?.["include-hidden-files"], up.with?.["if-no-files-found"]])'
+
+# --- Checkouts, caches, pins ---
+expect "every checkout sets persist-credentials: false" 'true' 'const c = allSteps.filter((s) => /^actions\/checkout@/.test(s.uses ?? "")); out(c.length > 0 && c.every((s) => s.with?.["persist-credentials"] === false))'
+
+! grep -nE '^[[:space:]]*(-[[:space:]]*)?cache:|actions/cache|package-manager-cache:[[:space:]]*true' "$WORK/deploy.yml" >"$WORK/out"
+check "no cache: input and no actions/cache" $? "$(head -3 "$WORK/out" | tr '\n' ';')"
+
+# Recent setup-node versions restore a package-manager cache on their own
+# unless this input is false.
+expect "every setup-node step sets package-manager-cache: false" 'true' 'const n = allSteps.filter((s) => /^actions\/setup-node@/.test(s.uses ?? "")); out(n.length > 0 && n.every((s) => s.with?.["package-manager-cache"] === false))'
+
+# A consumer trigger calls the shared workflow itself by ref; that call is
+# first-party and is not a third-party action.
+! grep -nE '^[[:space:]]*-?[[:space:]]*uses:' "$DEPLOY" "$TRIGGER" \
+  | grep -v 'uses: \./' \
+  | grep -vE 'uses: 0xPolygon/pipelines/\.github/workflows/apps-static-deploy\.yml@(main|[0-9a-f]{40})([[:space:]]|$)' \
+  | grep -vE 'uses: [^[:space:]@]+@[0-9a-f]{40} # v[0-9]+\.[0-9]+\.[0-9]+' >"$WORK/out"
+check "every third-party uses: is pinned to a 40-hex SHA with a version comment" $? "$(head -3 "$WORK/out" | tr '\n' ';')"
+
+# --- Trigger ---
+expect "trigger top-level permissions is {}" '{}' 'out(t.permissions)'
+expect "trigger has one job, and it calls the workflow" '1' 'out(Object.values(t.jobs ?? {}).filter((j) => j === call).length * Object.keys(t.jobs ?? {}).length)'
+expect "trigger calling job grants exactly what the workflow's jobs declare" '{"contents":"read"}' 'out(call.permissions)'
+expect "trigger passes exactly the declared secrets, by name" '["CLOUDFLARE_ACCOUNT_ID","CLOUDFLARE_API_TOKEN"]' 'out(typeof call.secrets === "object" && call.secrets !== null ? Object.keys(call.secrets).sort() : call.secrets)'
+expect "trigger with: keys are declared inputs" '[]' 'const declared = Object.keys(w.on?.workflow_call?.inputs ?? {}); out(Object.keys(call.with ?? {}).filter((k) => !declared.includes(k)))'
+expect "trigger starts on push and manual dispatch only" '["push","workflow_dispatch"]' 'out(Object.keys(t.on ?? {}).sort())'
+expect "trigger push names branches, and only release-tag patterns" 'true' 'const p = t.on?.push ?? {}; out(Array.isArray(p.branches) && p.branches.length > 0 && Array.isArray(p.tags) && p.tags.length > 0 && p.tags.every((x) => /@\[0-9\]\*$/.test(x)) && Object.keys(p).every((k) => k === "branches" || k === "tags"))'
+
+echo "Results: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
