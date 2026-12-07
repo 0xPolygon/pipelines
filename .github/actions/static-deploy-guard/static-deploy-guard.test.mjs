@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 
-import { main, pathProblem, sparsePatterns, stripJsonc } from './static-deploy-guard.mjs';
+import { main, pathProblem, plainPathProblem, stripJsonc } from './static-deploy-guard.mjs';
 
 const roots = [];
 after(() => {
@@ -405,35 +405,83 @@ describe('static deploy guard: build-env', () => {
   });
 });
 
-describe('static deploy guard: context outputs', () => {
-  it('O1: exports the release tag and the sparse-checkout patterns', () => {
-    const env = context({ ENVIRONMENT: 'production', ...releaseTag('@scope/site@1.2.3') });
-    const { code, outputs } = run({ env, cwd: checkout(site) });
-    assert.equal(code, 0);
-    assert.equal(outputs['release-tag'], '@scope/site@1.2.3');
-    assert.equal(outputs['sparse-checkout'], '/wrangler.toml\n/wrangler.json\n/wrangler.jsonc');
+describe('static deploy guard: context in the deploy job', () => {
+  const production = (overrides = {}) =>
+    context({
+      ENVIRONMENT: 'production',
+      REPO_DIRECTORY: 'repo',
+      ...releaseTag('@scope/site@1.2.3'),
+      ...overrides
+    });
+  const repoSite = { 'repo/package.json': site['package.json'] };
+
+  it('P1: reads the release tag from the package.json under REPO_DIRECTORY', () => {
+    assert.equal(run({ env: production(), cwd: checkout(repoSite) }).code, 0);
   });
 
-  it('O1: exports an empty release tag on a branch', () => {
-    const { code, outputs } = run({ env: context() });
-    assert.equal(code, 0);
-    assert.equal(outputs['release-tag'], '');
+  it('P1: a package.json outside REPO_DIRECTORY is not read', () => {
+    assert.equal(run({ env: production(), cwd: checkout(site) }).code, 1);
+    const wrongVersion = {
+      'repo/package.json': JSON.stringify({ name: '@scope/site', version: '9.9.9' })
+    };
+    assert.equal(run({ env: production(), cwd: checkout({ ...site, ...wrongVersion }) }).code, 1);
   });
 
-  it('O2: the sparse-checkout patterns name only the wrangler files of the working directory', () => {
-    assert.equal(
-      sparsePatterns('apps/site'),
-      '/apps/site/wrangler.toml\n/apps/site/wrangler.json\n/apps/site/wrangler.jsonc'
-    );
-    assert.equal(sparsePatterns('./apps//site/'), sparsePatterns('apps/site'));
-    assert.equal(sparsePatterns('.'), '/wrangler.toml\n/wrangler.json\n/wrangler.jsonc');
+  it('P1: reads PACKAGE_DIRECTORY under REPO_DIRECTORY', () => {
+    const cwd = checkout({
+      'repo/package.json': JSON.stringify({ name: 'root', version: '0.0.0' }),
+      'repo/packages/site/package.json': site['package.json']
+    });
+    const env = production({ PACKAGE_DIRECTORY: 'packages/site' });
+    assert.equal(run({ env, cwd }).code, 0);
+    assert.equal(run({ env: { ...env, PACKAGE_DIRECTORY: '' }, cwd }).code, 1);
   });
 
-  it('O2: glob characters in the working directory are escaped, so a name cannot widen the checkout', () => {
-    assert.equal(sparsePatterns('a*/[b]?').split('\n')[0], '/a\\*/\\[b\\]\\?/wrangler.toml');
+  it('P1: fails closed when the package.json is missing, unparseable or incomplete', () => {
+    for (const files of [
+      {},
+      { 'repo/package.json': '{ not json' },
+      { 'repo/package.json': JSON.stringify({ name: '@scope/site' }) },
+      { 'repo/package.json': 'null' }
+    ]) {
+      const { code, out } = run({ env: production(), cwd: checkout(files) });
+      assert.equal(code, 1, JSON.stringify(files));
+      assert.match(out, /^::error::production is deployed only from the release tag/);
+    }
   });
 
-  it('O2: a control character in a directory input is refused, so it cannot add a pattern', () => {
+  it('P1: refuses a package.json that is a symbolic link or a directory', () => {
+    const target = checkout(site);
+    const linked = checkout();
+    mkdirSync(join(linked, 'repo'));
+    symlinkSync(join(target, 'package.json'), join(linked, 'repo/package.json'));
+    assert.equal(run({ env: production(), cwd: linked }).code, 1);
+    assert.equal(run({ env: production(), cwd: checkout({ 'repo/package.json/x': 'a' }) }).code, 1);
+  });
+
+  it('P1: a branch run needs no package.json', () => {
+    assert.equal(run({ env: context({ REPO_DIRECTORY: 'repo' }), cwd: checkout() }).code, 0);
+  });
+
+  it('P2: the working and package directories must be plain paths, so the sparse checkout stays exact', () => {
+    for (const bad of ['./site', 'site/', 'a//b', 'a/./b', 'a/*', 'a?', '[ab]', 'a/**/b', '']) {
+      for (const name of ['WORKING_DIRECTORY', 'PACKAGE_DIRECTORY']) {
+        if (name === 'PACKAGE_DIRECTORY' && bad === '') continue;
+        const { code, out } = run({ env: context({ [name]: bad }) });
+        assert.equal(code, 1, `${name}=${bad}`);
+        assert.ok(out.startsWith(`::error::${name} `), out);
+      }
+    }
+  });
+
+  it('P2: accepts ., nested names, spaces and the empty package directory', () => {
+    for (const WORKING_DIRECTORY of ['.', 'apps/site', 'a b/c-d_e.f', '.hidden/x']) {
+      assert.equal(run({ env: context({ WORKING_DIRECTORY }) }).code, 0, WORKING_DIRECTORY);
+    }
+    assert.equal(run({ env: context({ PACKAGE_DIRECTORY: '.' }) }).code, 0);
+  });
+
+  it('P2: a control character in a directory input is refused', () => {
     for (const WORKING_DIRECTORY of ['site\n/*', 'site\r', 'si\x00te']) {
       const { code, out } = run({ env: context({ WORKING_DIRECTORY }) });
       assert.equal(code, 1, JSON.stringify(WORKING_DIRECTORY));
@@ -442,38 +490,10 @@ describe('static deploy guard: context outputs', () => {
     assert.equal(pathProblem('a\x7fb'), 'contains a control character');
   });
 
-  it('O3: fails when GITHUB_OUTPUT is not set', () => {
-    const lines = [];
-    const code = main({ env: context(), cwd: checkout(), log: (l) => lines.push(l) });
-    assert.equal(code, 1);
-    assert.match(lines.join('\n'), /GITHUB_OUTPUT is not set/);
-  });
-
-  it('O4: takes the release tag from EXPECTED_RELEASE_TAG when the job holds no package.json', () => {
-    const env = context({
-      ENVIRONMENT: 'production',
-      EXPECTED_RELEASE_TAG: '@scope/site@1.2.3',
-      ...releaseTag('@scope/site@1.2.3')
-    });
-    const { code, outputs } = run({ env, cwd: checkout() });
-    assert.equal(code, 0);
-    assert.equal(outputs['release-tag'], '@scope/site@1.2.3');
-  });
-
-  it('O4: fails when the tag differs from EXPECTED_RELEASE_TAG, even with a matching package.json', () => {
-    const env = context({
-      ENVIRONMENT: 'production',
-      EXPECTED_RELEASE_TAG: '@scope/site@1.2.4',
-      ...releaseTag('@scope/site@1.2.3')
-    });
-    const { code, out } = run({ env, cwd: checkout(site) });
-    assert.equal(code, 1);
-    assert.match(out, /got the tag/);
-  });
-
-  it('O4: without EXPECTED_RELEASE_TAG a tag run in a job with no package.json fails', () => {
-    const env = context({ ENVIRONMENT: 'production', ...releaseTag('@scope/site@1.2.3') });
-    assert.equal(run({ env, cwd: checkout() }).code, 1);
+  it('P2: REPO_DIRECTORY must stay inside the workspace', () => {
+    for (const REPO_DIRECTORY of ['/repo', '../repo', 'a\\b']) {
+      assert.equal(run({ env: context({ REPO_DIRECTORY }) }).code, 1, REPO_DIRECTORY);
+    }
   });
 });
 
@@ -627,54 +647,24 @@ describe('static deploy guard: config', () => {
     assert.equal(out, 'Wrangler configuration ok: wrangler.toml has no custom build command');
   });
 
-  it('F6: fails when a deploy redirect exists in the working directory or above it', () => {
-    const redirect = '{"configPath":"../dist/wrangler.json"}';
-    for (const [WORKING_DIRECTORY, at] of [
-      ['.', '.wrangler/deploy/config.json'],
-      ['apps/site', 'apps/site/.wrangler/deploy/config.json'],
-      ['apps/site', 'apps/.wrangler/deploy/config.json'],
-      ['apps/site', '.wrangler/deploy/config.json']
-    ]) {
-      const cwd = checkout({ [`${WORKING_DIRECTORY}/wrangler.toml`]: ok, [at]: redirect });
-      const { code, out } = run({ env: config({ WORKING_DIRECTORY }), cwd });
-      assert.equal(code, 1, at);
-      assert.equal(out.split('\n').length, 1, out);
-      assert.match(
-        out,
-        new RegExp(`^::error::"${at.replaceAll('.', '\\.')}" exists; wrangler deploy`)
-      );
-    }
-  });
-
-  it('F6: ignores a redirect below or beside the working directory', () => {
+  it('F6: reads only the working directory, whatever sits above it or a redirect beside it', () => {
     const cwd = checkout({
       'apps/site/wrangler.toml': ok,
-      'apps/site/sub/.wrangler/deploy/config.json': '{}',
-      'apps/other/.wrangler/deploy/config.json': '{}',
-      '.wrangler/state/v3/cache': 'x'
+      'apps/site/.wrangler/deploy/config.json': '{}',
+      'apps/wrangler.toml': '{"build":{"command":"x"}}',
+      'wrangler.json': '{"name":"s","build":{"command":"x"}}',
+      '.wrangler/deploy/config.json': '{}'
     });
-    const { code, out } = run({ env: config({ WORKING_DIRECTORY: 'apps/site' }), cwd });
+    const { code, out, outputs } = run({ env: config({ WORKING_DIRECTORY: 'apps/site' }), cwd });
     assert.equal(code, 0, out);
+    assert.equal(outputs['config-file'], 'wrangler.toml');
   });
 
-  it('F7: fails when a wrangler configuration sits above the working directory', () => {
-    for (const above of [
-      'wrangler.json',
-      'wrangler.jsonc',
-      'wrangler.toml',
-      'apps/wrangler.toml'
-    ]) {
-      const cwd = checkout({
-        'apps/site/wrangler.toml': ok,
-        [above]: '{"name":"s","build":{"command":"x"}}'
-      });
-      const { code, out } = run({ env: config({ WORKING_DIRECTORY: 'apps/site' }), cwd });
-      assert.equal(code, 1, above);
-      assert.equal(out.split('\n').length, 1, out);
-      assert.match(
-        out,
-        new RegExp(`^::error::"${above.replaceAll('.', '\\.')}" is above the working directory`)
-      );
+  it('F6: plainPathProblem refuses what could widen an exact sparse path', () => {
+    assert.equal(plainPathProblem('.'), null);
+    assert.equal(plainPathProblem('apps/site'), null);
+    for (const bad of ['a/', '/a', 'a//b', './a', 'a/../b', 'a*', 'a?b', 'a[1]']) {
+      assert.notEqual(plainPathProblem(bad), null, bad);
     }
   });
 
@@ -905,6 +895,20 @@ describe('static deploy guard: stage-config', () => {
       assert.match(out, /^::error::/);
       assert.deepEqual(readdirSync(join(room, '..')), [], 'no directory is made on failure');
     }
+  });
+
+  it('S5: a redirect or a configuration above the working directory is never copied', () => {
+    const cwd = checkout({
+      'repo/apps/site/wrangler.toml': assetsOnly,
+      'repo/apps/wrangler.json': '{"build":{"command":"x"}}',
+      'repo/wrangler.jsonc': '{}',
+      'repo/.wrangler/deploy/config.json': '{"configPath":"../x.json"}',
+      'repo/apps/site/.wrangler/deploy/config.json': '{}'
+    });
+    const room = newRoom();
+    const { code, out } = run({ env: stage(room, { WORKING_DIRECTORY: 'apps/site' }), cwd });
+    assert.equal(code, 0, out);
+    assert.deepEqual(readdirSync(room), ['wrangler.toml']);
   });
 
   it('S4: fails on a relative or empty room, a repository directory outside the workspace, and a bad environment', () => {
@@ -1163,6 +1167,18 @@ describe('static deploy guard: room', () => {
     const linked = room({ 'dist/index.html': 'x' });
     symlinkSync(join(outside, 'real.toml'), join(linked.dir, 'wrangler.toml'));
     assert.match(run({ env: env(linked.dir) }).out, /wrangler\.toml cannot be opened/);
+  });
+
+  it('R5: fails when a deploy redirect or a second configuration is in the directory', () => {
+    for (const extra of [
+      { '.wrangler/deploy/config.json': '{"configPath":"../x.json"}' },
+      { '.wrangler/state/x': 'a' },
+      { 'wrangler.jsonc': '{}' }
+    ]) {
+      const { code, out } = run({ env: env(room({ ...site, ...extra }).dir) });
+      assert.equal(code, 1, JSON.stringify(extra));
+      assert.match(out, /^::error::/);
+    }
   });
 
   it('R3: fails on a relative or empty directory, or a missing one', () => {

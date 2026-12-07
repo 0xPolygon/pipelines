@@ -14,3 +14,15 @@ trustPolicy: no-downgrade
 # The pnpm that runs the install is the caller's; never fetch another one.
 managePackageManagerVersions: false
 pmOnFail: ignore
+# Each override below is removed when the pinned wrangler no longer needs it.
+#
+# ws: miniflare, a dependency of wrangler, pins ws 8.21.0 exactly. That version
+# is affected by GHSA-37g9-w4hg-h9qr, fixed in 8.23.0, and no wrangler release
+# that is seven days old carries a miniflare with the fix. The range form means
+# the override does nothing once miniflare asks for ws 8.23.0 or newer.
+#
+# sharp: miniflare lists sharp, which ships native @img packages, for local
+# image handling. The deploy never uses it, so it is left out of the install.
+overrides:
+  'ws@<8.23.0': 8.23.1
+  sharp: '-'

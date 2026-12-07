@@ -22,18 +22,14 @@ inputs:
     description: Name of the environment that counts as production.
     required: false
     default: 'production'
-  expected-release-tag:
-    description: >
-      Release tag the build job read from package.json at this commit. A job
-      that holds no package.json passes it here.
-    required: false
-    default: ''
   working-directory:
     description: Directory that holds the wrangler configuration file.
     required: false
     default: '.'
   repo-directory:
-    description: Directory the repository is checked out in, relative to the workspace.
+    description: >
+      Directory the repository is checked out in, relative to the workspace.
+      The context check reads the package.json of the released package there.
     required: false
     default: '.'
   room-directory:
@@ -62,12 +58,6 @@ inputs:
     default: ''
 
 outputs:
-  release-tag:
-    description: 'context: the release tag the run deploys from, or empty on a branch.'
-    value: ${{ steps.guard.outputs.release-tag }}
-  sparse-checkout:
-    description: 'context: sparse-checkout patterns that select the wrangler configuration files.'
-    value: ${{ steps.guard.outputs.sparse-checkout }}
   config-file:
     description: 'config, stage-config, room: name of the one wrangler configuration file.'
     value: ${{ steps.guard.outputs.config-file }}
@@ -91,7 +81,6 @@ runs:
         CHECK: ${{ inputs.check }}
         ENVIRONMENT: ${{ inputs.environment }}
         PRODUCTION_ENVIRONMENT: ${{ inputs.production-environment }}
-        EXPECTED_RELEASE_TAG: ${{ inputs.expected-release-tag }}
         WORKING_DIRECTORY: ${{ inputs.working-directory }}
         REPO_DIRECTORY: ${{ inputs.repo-directory }}
         ROOM_DIRECTORY: ${{ inputs.room-directory }}

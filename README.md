@@ -392,25 +392,29 @@ it only skips the run in this repository and is always true in yours.
   secrets are recommended: the value is then released only to the job that runs in that environment, and
   never to the build job.
 - **wrangler.** The deploy job runs a wrangler pinned by this repository (`.github/actions/static-deploy-guard/wrangler`,
-  installed from its own lockfile with no install script), by its absolute path. A wrangler in your repository is for
-  local development only: the deploy neither installs nor runs it, so your repository's `.npmrc`, `pnpm-workspace.yaml`,
-  lockfile and wrangler version do not affect the deploy. The wrangler configuration must be exactly one of
+  installed from its own lockfile with no install script), by its absolute path. The pnpm and the Node that
+  install and run it are pinned by this repository too. A wrangler in your repository is for local development only:
+  the deploy neither installs nor runs it, so your repository's `.npmrc`, `pnpm-workspace.yaml`, lockfile, pnpm, Node
+  and wrangler version do not affect the deploy. The wrangler configuration must be exactly one of
   `wrangler.toml`, `wrangler.json` or `wrangler.jsonc` in `working_directory`, and a regular file. It must not define
-  a custom build command: the workflow builds in its own job, and fails if wrangler is configured to build. The build
-  job also fails when wrangler would read a file other than the one in `working_directory`: a `wrangler.json`,
-  `wrangler.jsonc` or `wrangler.toml` in a directory above it, or a committed `.wrangler/deploy/config.json`.
+  a custom build command: the workflow builds in its own job, and fails if wrangler is configured to build. The deploy
+  names that one file explicitly, so no other configuration, and no committed `.wrangler/deploy/config.json`, is read.
 - **Worker entry.** When the configuration names a Worker entry (`main`, at the top level or for the environment that
   is deployed), the build job bundles it with the pinned wrangler, without deploying, and the deploy job deploys that
   bundle. The build job runs on the Node version of your `.nvmrc`, which must meet the pinned wrangler's requirement
   (its `engines` field). A site with no Worker entry has no bundle.
 - **What runs beside the credential.** The deploy job runs nothing from your repository: no install, no build and no
-  script. It checks out only the wrangler configuration file, copies that file into a new directory under the
+  script. It checks out only the wrangler configuration files of `working_directory` and the `package.json` of the released
+  package, as exact paths built from the two inputs, and reads that `package.json` as data to check the release tag.
+  It copies the one configuration file into a new directory under the
   runner's temporary directory, puts the built site and the bundled Worker there, and runs the pinned wrangler from
   that directory with the configuration named explicitly. The job fails unless that directory holds only the
   configuration, the built site and the bundle; when it holds a `.env` file that wrangler would load (`.env`,
   `.env.local`, `.env.<wrangler environment>` or `.env.<wrangler environment>.local`); and when a `package.json` or
   `tsconfig.json` exists in it or in any directory above it, because wrangler reads them while it prepares the
-  Worker. Review changes to the wrangler configuration as you review the workflow.
+  Worker. Review changes to the wrangler configuration as you review the workflow. `working_directory` and `package_directory`
+  must each be `.` or a plain relative path: no `.` or `..` segment, no empty segment, no trailing slash, none of
+  `*?[]`.
 - **Build-time values.** The build job receives no secret. Pass public build-time values (for example
   `VITE_*`) from repository variables: add a `build_env:` entry to the trigger's `with:` block, one
   `NAME=value` per line (the canonical trigger has none). They are visible in the built site.

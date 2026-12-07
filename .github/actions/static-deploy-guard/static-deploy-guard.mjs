@@ -3,15 +3,15 @@
 //   context       fails unless this run may deploy to ENVIRONMENT. Production is
 //                 accepted only from the release tag `<name>@<version>` of the
 //                 package that owns the site; any other environment also from a
-//                 push or manual run on the default branch. Exports the release
-//                 tag and the sparse-checkout patterns that name the wrangler
-//                 configuration files of WORKING_DIRECTORY.
+//                 push or manual run on the default branch. The tag is compared
+//                 with the package.json under REPO_DIRECTORY, read as data. The
+//                 working and package directories must be plain paths: the
+//                 workflow builds exact sparse-checkout paths from them.
 //   build-env     validates the `NAME=value` build-time lines and appends them to
 //                 the file named by GITHUB_ENV. Values are never printed.
-//   config        build job: fails when the wrangler configuration has a custom
-//                 build command, or when wrangler could read a configuration
-//                 other than the one checked. Exports the file's name and
-//                 whether it names a Worker entry (`main`).
+//   config        build job: fails unless exactly one wrangler configuration
+//                 exists and it has no custom build command. Exports the file's
+//                 name and whether it names a Worker entry (`main`).
 //   stage-config  deploy job: reads the wrangler configuration from the sparse
 //                 checkout, applies the same checks and copies that one file
 //                 into a new directory, ROOM_DIRECTORY, where the deploy runs.
@@ -48,9 +48,6 @@ const RESERVED_PREFIXES = [
 ];
 const RESERVED_NAMES = new Set(['PATH', 'HOME', 'SHELL', 'CI', 'BUILD_SCRIPT']);
 const WRANGLER_CONFIG_FILES = ['wrangler.toml', 'wrangler.json', 'wrangler.jsonc'];
-// `wrangler deploy` follows this file, in the working directory or any
-// directory above it, to a different configuration.
-const WRANGLER_REDIRECT_FILE = ['.wrangler', 'deploy', 'config.json'];
 // wrangler reads these files from the directory it runs in, for every
 // command including `deploy`, and merges their values into its process
 // environment. Values already in the environment win, so a file cannot replace
@@ -89,6 +86,29 @@ export function pathProblem(value) {
   return null;
 }
 
+// The deploy job's sparse checkout is built by the workflow from the working
+// and package directory inputs as exact paths, with no glob. The guard holds
+// each input to a plain path, so a name cannot widen what is checked out.
+export function plainPathProblem(value) {
+  if (value === '.') return null;
+  if (/[*?[\]]/.test(value)) return 'contains a glob character (* ? [ ])';
+  if (value.split('/').some((s) => s === '' || s === '.' || s === '..')) {
+    return "has an empty, '.' or '..' segment";
+  }
+  return null;
+}
+
+// Reads a file as text through one open handle, refusing a link. Throws when
+// it cannot, which includes a directory.
+function readRegularFile({ fs, path }) {
+  const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    return fs.readFileSync(fd, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function checkDirectories({ env, log, names }) {
   for (const name of names) {
     const value = env[name] ?? '';
@@ -120,15 +140,13 @@ function checkDirectories({ env, log, names }) {
 
 // The `<name>@<version>` release tag of the package, or an error message.
 function releaseTag({ env, fs, cwd }) {
-  // The deploy job holds no package.json, so it is given the tag the build job
-  // read from it at the same commit.
-  const expected = env.EXPECTED_RELEASE_TAG ?? '';
-  if (expected !== '') return { tag: expected };
   const directory = env.PACKAGE_DIRECTORY || env.WORKING_DIRECTORY || '.';
   const file = join(directory, 'package.json');
   let manifest;
   try {
-    manifest = JSON.parse(fs.readFileSync(resolve(cwd, file), 'utf8'));
+    manifest = JSON.parse(
+      readRegularFile({ fs, path: resolve(cwd, env.REPO_DIRECTORY || '.', file) })
+    );
   } catch {
     return { error: `cannot read ${show(file)} as JSON` };
   }
@@ -140,33 +158,13 @@ function releaseTag({ env, fs, cwd }) {
   return { tag: `${name}@${version}` };
 }
 
-// The sparse-checkout patterns that select the wrangler configuration files of
-// a directory and nothing else. Glob characters in a name are escaped.
-export function sparsePatterns(workingDirectory) {
-  const directory = segmentsOf(workingDirectory).map((s) => s.replace(/[\\*?[\]]/g, '\\$&'));
-  return WRANGLER_CONFIG_FILES.map((name) => `/${[...directory, name].join('/')}`).join('\n');
-}
-
-export function checkContext({ env, log, fs, cwd, newDelimiter = randomDelimiter }) {
+export function checkContext({ env, log, fs, cwd }) {
   const environment = env.ENVIRONMENT ?? '';
   const production = env.PRODUCTION_ENVIRONMENT ?? '';
   const eventName = env.EVENT_NAME ?? '';
   const ref = env.REF ?? '';
   const defaultBranch = env.DEFAULT_BRANCH ?? '';
   const buildScript = env.BUILD_SCRIPT ?? '';
-  const contextOutputs = ({ tag }) =>
-    writeOutputs({
-      env,
-      log,
-      fs,
-      newDelimiter,
-      values: {
-        'release-tag': tag,
-        'sparse-checkout': sparsePatterns(env.WORKING_DIRECTORY || '.')
-      }
-    })
-      ? 0
-      : 1;
 
   for (const [name, value] of [
     ['ENVIRONMENT', environment],
@@ -185,8 +183,25 @@ export function checkContext({ env, log, fs, cwd, newDelimiter = randomDelimiter
     log(`::error::A static deploy runs only on push or workflow_dispatch; got ${show(eventName)}.`);
     return 1;
   }
-  if (!checkDirectories({ env, log, names: ['WORKING_DIRECTORY', 'PACKAGE_DIRECTORY'] })) {
+  if (
+    !checkDirectories({
+      env,
+      log,
+      names: ['WORKING_DIRECTORY', 'PACKAGE_DIRECTORY', 'REPO_DIRECTORY']
+    })
+  ) {
     return 1;
+  }
+  for (const name of ['WORKING_DIRECTORY', 'PACKAGE_DIRECTORY']) {
+    const value = env[name] ?? '';
+    const problem = name === 'PACKAGE_DIRECTORY' && value === '' ? null : plainPathProblem(value);
+    if (problem) {
+      log(
+        `::error::${name} ${show(value)} ${problem}; the deploy checks out exactly the paths ` +
+          'built from it.'
+      );
+      return 1;
+    }
   }
   if (!checkDirectories({ env, log, names: ['ASSETS_DIRECTORY'] })) return 1;
   if (!BUILD_SCRIPT_PATTERN.test(buildScript)) {
@@ -199,7 +214,7 @@ export function checkContext({ env, log, fs, cwd, newDelimiter = randomDelimiter
   const isProduction = environment.toLowerCase() === production.toLowerCase();
   if (!isProduction && ref === `refs/heads/${defaultBranch}`) {
     log(`Static deploy context ok: ${environment} from ${ref}`);
-    return contextOutputs({ tag: '' });
+    return 0;
   }
 
   const allowed = isProduction
@@ -222,7 +237,7 @@ export function checkContext({ env, log, fs, cwd, newDelimiter = randomDelimiter
     return 1;
   }
   log(`Static deploy context ok: ${environment} from the release tag ${tag}`);
-  return contextOutputs({ tag });
+  return 0;
 }
 
 // Parses BUILD_ENV into [{ name, value }], or returns { error }. The error
@@ -672,35 +687,6 @@ export function checkConfig({ env, log, fs, cwd, newDelimiter = randomDelimiter 
   const wranglerEnvironment = checkWranglerEnvironment({ env, log });
   if (wranglerEnvironment === null) return 1;
 
-  // wrangler looks for its configuration in the working directory and every
-  // directory above it, so the file checked below is the one it reads only
-  // when no other candidate exists between the working directory and the
-  // repository root.
-  const workingSegments = segmentsOf(workingDirectory);
-  for (let depth = workingSegments.length; depth >= 0; depth -= 1) {
-    const directory = workingSegments.slice(0, depth);
-    const redirect = [...directory, ...WRANGLER_REDIRECT_FILE];
-    if (fs.existsSync(join(cwd, ...redirect))) {
-      log(
-        `::error::${show(redirect.join('/'))} exists; wrangler deploy would use the ` +
-          'configuration it names instead of the one this check reads. Remove it from the repository.'
-      );
-      return 1;
-    }
-    if (depth === workingSegments.length) continue;
-    for (const name of WRANGLER_CONFIG_FILES) {
-      const above = [...directory, name].join('/');
-      if (fs.existsSync(join(cwd, above))) {
-        log(
-          `::error::${show(above)} is above the working directory ${show(workingDirectory)}; ` +
-            'wrangler may read it instead of the configuration this check reads. Keep the ' +
-            'wrangler configuration in the working directory only.'
-        );
-        return 1;
-      }
-    }
-  }
-
   const loaded = loadConfig({
     fs,
     directory: resolve(cwd, workingDirectory),
@@ -880,7 +866,7 @@ export function main({
 } = {}) {
   switch (env.CHECK ?? '') {
     case 'context':
-      return checkContext({ env, log, fs, cwd, newDelimiter });
+      return checkContext({ env, log, fs, cwd });
     case 'build-env':
       return checkBuildEnv({ env, log, fs, newDelimiter });
     case 'config':

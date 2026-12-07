@@ -13,8 +13,9 @@ name: Static deploy
 #           environment's rules (reviewers, allowed branches and tags) apply
 #           before the job starts. It builds nothing and runs nothing from the
 #           site's repository. It installs the wrangler this repository pins
-#           from this repository's own lockfile, copies the one wrangler
-#           configuration file out of a sparse checkout into a new directory,
+#           from this repository's own lockfile, with the pnpm and the Node
+#           this repository pins, copies the one wrangler configuration file
+#           out of a sparse checkout into a new directory,
 #           downloads the artifacts into it, and deploys from there with that
 #           wrangler. The directory holds only the configuration, the built
 #           assets and the bundled Worker, and no package.json or tsconfig.json
@@ -27,7 +28,8 @@ name: Static deploy
 #
 # A production deploy is accepted only from the release tag
 # `<package name>@<version>` of the package in `package_directory`, at a
-# commit whose package.json holds that name and version. Every other
+# commit whose package.json holds that name and version (the deploy job reads
+# that file from its sparse checkout, as data). Every other
 # environment is accepted only from the default branch or from that same tag
 # form.
 
@@ -56,7 +58,9 @@ on:
       working_directory:
         description: >
           Directory, relative to the repository root, that holds the wrangler
-          configuration file. The build script runs here.
+          configuration file. The build script runs here. Either `.` or a plain
+          relative path: no `.` or `..` segment, no empty segment, no trailing
+          slash, none of `*?[]`.
         type: string
         required: false
         default: '.'
@@ -64,7 +68,7 @@ on:
         description: >
           Directory, relative to the repository root, of the package whose
           release tag `<name>@<version>` starts a production deploy. Defaults
-          to `working_directory`.
+          to `working_directory`. The same path rules apply.
         type: string
         required: false
         default: ''
@@ -108,10 +112,6 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read # checkout
-    outputs:
-      # The tag the deploy job is held to, read from package.json here because
-      # the deploy job checks out nothing but the wrangler configuration.
-      release-tag: ${{ steps.context.outputs.release-tag }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -139,8 +139,7 @@ jobs:
           persist-credentials: false
 
       # Fails before the build unless the run may deploy to this environment.
-      - id: context
-        uses: ./.pipelines/.github/actions/static-deploy-guard
+      - uses: ./.pipelines/.github/actions/static-deploy-guard
         with:
           check: context
           environment: ${{ inputs.environment }}
@@ -215,9 +214,10 @@ jobs:
   deploy:
     # Holds the Cloudflare credential, so it runs nothing that comes from the
     # site's repository: no install, no build, no cache. It checks out only the
-    # wrangler configuration, copies that file into a new directory under the
-    # runner's temporary directory, puts the artifacts there and deploys from
-    # that directory with the wrangler this repository pins.
+    # wrangler configuration files and package.json, copies the one configuration
+    # file into a new directory under the runner's temporary directory, puts the
+    # artifacts there and deploys from that directory with the wrangler this
+    # repository pins. The pnpm and the Node that run it are pinned here too.
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -239,30 +239,39 @@ jobs:
           sparse-checkout: .github/actions/static-deploy-guard
           persist-credentials: false
 
-      # Checked again here, against the tag the build job read at this commit:
-      # this job does not rely on the build job's result for the rules.
-      - id: context
-        uses: ./.pipelines/.github/actions/static-deploy-guard
+      # Only the wrangler configuration files of the working directory and the
+      # package.json of the released package, in a directory of their own. The
+      # patterns are exact paths built from this workflow's inputs and fixed file
+      # names, never from anything the repository holds. The guard reads the
+      # package.json as data; nothing in the checkout is run or installed.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: repo
+          sparse-checkout: |
+            ${{ inputs.working_directory == '.' && '/' || format('/{0}/', inputs.working_directory) }}wrangler.toml
+            ${{ inputs.working_directory == '.' && '/' || format('/{0}/', inputs.working_directory) }}wrangler.json
+            ${{ inputs.working_directory == '.' && '/' || format('/{0}/', inputs.working_directory) }}wrangler.jsonc
+            ${{ (inputs.package_directory || inputs.working_directory) == '.' && '/' || format('/{0}/', inputs.package_directory || inputs.working_directory) }}package.json
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
+          persist-credentials: false
+
+      # Checked again here: this job does not rely on the build job's result.
+      # The release tag is compared with the package.json committed at this
+      # commit, which the step above checked out.
+      - uses: ./.pipelines/.github/actions/static-deploy-guard
         with:
           check: context
           environment: ${{ inputs.environment }}
           production-environment: ${{ inputs.production_environment }}
-          expected-release-tag: ${{ needs.build.outputs.release-tag }}
+          repo-directory: repo
           working-directory: ${{ inputs.working_directory }}
           package-directory: ${{ inputs.package_directory }}
           assets-directory: ${{ inputs.assets_directory }}
           build-script: ${{ inputs.build_script }}
 
-      # Only the wrangler configuration file, in a directory of its own. Nothing
-      # in it is run, installed or read except that file.
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-        with:
-          path: repo
-          sparse-checkout: ${{ steps.context.outputs.sparse-checkout }}
-          sparse-checkout-cone-mode: false
-          fetch-depth: 1
-          persist-credentials: false
-
+      # The pnpm and the Node version come from the package this repository
+      # owns, never from the site's repository.
       - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061 # v4.2.0
         with:
           package_json_file: .pipelines/.github/actions/static-deploy-guard/wrangler/package.json
