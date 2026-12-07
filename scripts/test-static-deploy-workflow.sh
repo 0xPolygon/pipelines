@@ -5,10 +5,14 @@
 # the job that holds the credential, a cache, a registry runner, a wider token
 # scope, a missing environment, or an unpinned third-party action. The
 # workflow is held to fixed lists: its top-level keys, the inputs it declares,
-# each job's keys, each job's steps in order, the run steps in full, what every
-# action step is told, the runner of each job and the deploy concurrency. A
-# key, step or input that is not on a list fails, so a change to the workflow
-# changes this file in the same commit. Text checks strip comment lines before
+# each job's keys, the build job's steps in order, the run steps in full, what
+# every action step is told, the runner of each job and the deploy concurrency.
+# The deploy job, the one that holds the credential, is held exactly: its whole
+# step sequence is compared, as one serialized block, with the expected block
+# below, so the step count, the order, and each step's uses ref, with, env, run,
+# name, if, working-directory and id are all pinned, and an added, removed,
+# reordered or edited step fails. A key, step or input that is not on a list
+# fails, so a change to the workflow changes this file in the same commit. Text checks strip comment lines before
 # matching; structural checks parse the files with the `yaml` devDependency.
 #
 # Usage: bash scripts/test-static-deploy-workflow.sh [workflow-file] [trigger-file] [repo-root]
@@ -48,7 +52,7 @@ grep -vE '^[[:space:]]*#' "$TRIGGER" >"$WORK/trigger.yml"
 # Runs a JS expression over the parsed workflow `w` and trigger `t`; prints its
 # result as JSON. `expect` compares that with the wanted JSON.
 query() {
-  DEPLOY_FILE="$DEPLOY" TRIGGER_FILE="$TRIGGER" REPO_ROOT="$REPO_ROOT" YAML_FROM="$SCRIPT_ROOT/package.json" node --input-type=module -e '
+  DEPLOY_FILE="$DEPLOY" TRIGGER_FILE="$TRIGGER" REPO_ROOT="$REPO_ROOT" EXPECTED_DEPLOY_STEPS="$EXPECTED_DEPLOY_STEPS" YAML_FROM="$SCRIPT_ROOT/package.json" node --input-type=module -e '
     import { readFileSync } from "node:fs";
     import { createRequire } from "node:module";
     const { parse } = createRequire(process.env.YAML_FROM)("yaml");
@@ -76,7 +80,94 @@ expect() { # expect DESCRIPTION WANTED_JSON JS_EXPRESSION
   check "$1" $? "got: $got"
 }
 
+# --- The deploy job, held exactly ---
+# The steps of the deploy job as the workflow writes them, comments aside (a
+# `uses:` ref is the full commit SHA, its version comment is a comment). Change
+# the workflow and this block in the same commit.
+IFS= read -r -d '' EXPECTED_DEPLOY_STEPS <<'EXPECTED' || true
+- uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+  with:
+    repository: ${{ job.workflow_repository }}
+    ref: ${{ job.workflow_sha }}
+    path: .pipelines
+    sparse-checkout: .github/actions/static-deploy-guard
+    persist-credentials: false
+- uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+  with:
+    path: repo
+    sparse-checkout: |
+      ${{ inputs.working_directory == '.' && '/' || format('/{0}/', inputs.working_directory) }}wrangler.toml
+      ${{ inputs.working_directory == '.' && '/' || format('/{0}/', inputs.working_directory) }}wrangler.json
+      ${{ inputs.working_directory == '.' && '/' || format('/{0}/', inputs.working_directory) }}wrangler.jsonc
+      ${{ (inputs.package_directory || inputs.working_directory) == '.' && '/' || format('/{0}/', inputs.package_directory || inputs.working_directory) }}package.json
+    sparse-checkout-cone-mode: false
+    fetch-depth: 1
+    persist-credentials: false
+- uses: ./.pipelines/.github/actions/static-deploy-guard
+  with:
+    check: context
+    environment: ${{ inputs.environment }}
+    production-environment: ${{ inputs.production_environment }}
+    repo-directory: repo
+    working-directory: ${{ inputs.working_directory }}
+    package-directory: ${{ inputs.package_directory }}
+    assets-directory: ${{ inputs.assets_directory }}
+    build-script: ${{ inputs.build_script }}
+- uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061
+  with:
+    package_json_file: .pipelines/.github/actions/static-deploy-guard/wrangler/package.json
+- uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+  with:
+    node-version-file: .pipelines/.github/actions/static-deploy-guard/wrangler/.nvmrc
+    check-latest: false
+    package-manager-cache: false
+- name: Install wrangler
+  working-directory: .pipelines/.github/actions/static-deploy-guard/wrangler
+  run: pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+- id: stage
+  uses: ./.pipelines/.github/actions/static-deploy-guard
+  with:
+    check: stage-config
+    repo-directory: repo
+    room-directory: ${{ runner.temp }}/static-deploy-room
+    working-directory: ${{ inputs.working_directory }}
+    assets-directory: ${{ inputs.assets_directory }}
+    wrangler-environment: ${{ inputs.wrangler_environment || inputs.environment }}
+- uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+  with:
+    name: static-site
+    path: ${{ runner.temp }}/static-deploy-room/${{ inputs.assets_directory }}
+- uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+  if: steps.stage.outputs.has-main == 'true'
+  with:
+    name: static-worker
+    path: ${{ runner.temp }}/static-deploy-room/.worker-bundle
+- id: room
+  uses: ./.pipelines/.github/actions/static-deploy-guard
+  with:
+    check: room
+    room-directory: ${{ runner.temp }}/static-deploy-room
+    has-main: ${{ steps.stage.outputs.has-main }}
+    assets-directory: ${{ inputs.assets_directory }}
+    wrangler-environment: ${{ inputs.wrangler_environment || inputs.environment }}
+- name: Deploy
+  working-directory: ${{ runner.temp }}/static-deploy-room
+  env:
+    WRANGLER_BIN: ${{ github.workspace }}/.pipelines/.github/actions/static-deploy-guard/wrangler/node_modules/.bin/wrangler
+    CONFIG_FILE: ${{ steps.room.outputs.config-file }}
+    BUNDLE_ENTRY: ${{ steps.room.outputs.bundle-entry }}
+    WRANGLER_ENVIRONMENT: ${{ inputs.wrangler_environment || inputs.environment }}
+    CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+  run: |
+    args=(deploy)
+    if [ -n "$BUNDLE_ENTRY" ]; then args+=("$BUNDLE_ENTRY" --no-bundle); fi
+    exec "$WRANGLER_BIN" "${args[@]}" --config "$CONFIG_FILE" --env "$WRANGLER_ENVIRONMENT"
+EXPECTED
+
 # --- Shape ---
+expect "the deploy job's steps are exactly the expected block: count, order, and each step's uses, with, env, run, name, if, working-directory and id" 'true' 'const want = parse(process.env.EXPECTED_DEPLOY_STEPS); const canon = (v) => JSON.stringify(v, (k, x) => (x !== null && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x)); const got = steps(deploy).map(canon); const exp = Array.isArray(want) ? want.map(canon) : []; const at = exp.length === 0 ? 0 : got.findIndex((s, i) => s !== exp[i]); out(exp.length > 0 && got.length === exp.length && at === -1 ? true : "got " + got.length + " steps, wanted " + exp.length + "; first difference at step " + (at < 0 ? Math.min(got.length, exp.length) : at))'
+
 expect "workflow starts only by workflow_call" '["workflow_call"]' 'out(Object.keys(w.on ?? {}))'
 expect "jobs are exactly build and deploy" '["build","deploy"]' 'out(Object.keys(jobs))'
 expect "deploy needs build" '"build"' 'out(deploy.needs)'

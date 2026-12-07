@@ -1076,6 +1076,52 @@ describe('static deploy guard: the allow-list', () => {
     }
   });
 
+  it('A16: a name that is a member of Object.prototype is not an environment name', () => {
+    const inherited = Object.getOwnPropertyNames(Object.prototype);
+    assert.ok(inherited.includes('toString') && inherited.includes('hasOwnProperty'));
+    for (const name of inherited) {
+      // As an environment under env in the configuration.
+      for (const [file, text] of [
+        ['wrangler.json', JSON.stringify({ env: { [name]: { name: 'x' } } })],
+        ['wrangler.toml', `[env.${name}]\nname = "x"\n`]
+      ]) {
+        const { error } = check(text, file);
+        assert.match(
+          error ?? '',
+          / is not (an environment name a static site may use|a name a configuration may use)$/,
+          `${name} in ${file}`
+        );
+      }
+      // As the deployed environment, and as the GitHub environment.
+      const room = join(scratch(), 'room');
+      const stage = run({
+        env: {
+          CHECK: 'stage-config',
+          WORKING_DIRECTORY: '.',
+          ASSETS_DIRECTORY: 'dist',
+          WRANGLER_ENVIRONMENT: name,
+          REPO_DIRECTORY: 'repo',
+          ROOM_DIRECTORY: room
+        },
+        cwd: checkout({ 'repo/wrangler.json': '{"name":"s","env":{"staging":{"name":"x"}}}' })
+      });
+      assert.equal(stage.code, 1, name);
+      assert.match(
+        stage.out,
+        /^::error::WRANGLER_ENVIRONMENT ".*" is empty or not a valid environment name/,
+        name
+      );
+      assert.equal(run({ env: context({ ENVIRONMENT: name }) }).code, 1, name);
+    }
+    for (const name of ['staging', 'toStringify', 'valueOf2', 'constructors']) {
+      assert.equal(
+        check(JSON.stringify({ env: { [name]: { name: 'x' } } }), 'wrangler.json').error,
+        undefined,
+        name
+      );
+    }
+  });
+
   it('A14: a variable is named with letters, digits and _, and not starting with a digit', () => {
     for (const key of ['a-b', 'a.b', 'a b', '1a', '', 'a$', 'é', 'a/b']) {
       for (const text of [

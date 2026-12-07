@@ -26,8 +26,13 @@ export function loadParsers({ from = PINNED_PACKAGE } = {}) {
 }
 
 // The name a user of wrangler may give an environment: the same pattern the
-// guard holds the deployed environment's name to.
-export const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+// guard holds the deployed environment's name to. Letters, digits, - and _, and
+// never the name of a member of Object.prototype (toString, valueOf, ...):
+// wrangler looks an environment up by name, and a name like that would find an
+// inherited function instead of a table.
+export const NAME_PATTERN = new RegExp(
+  `^(?!(?:${Object.getOwnPropertyNames(Object.prototype).join('|')})$)[A-Za-z0-9][A-Za-z0-9_-]*$`
+);
 
 // The name of a variable in `vars`.
 const VARIABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
