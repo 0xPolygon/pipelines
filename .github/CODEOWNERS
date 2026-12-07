@@ -18,6 +18,7 @@
 /Support/                                      @0xPolygon/devops
 
 /.github/workflows/ai-platform-*.yml           @0xPolygon/ai-platform
+/.github/workflows/polygon-autofix*           @0xPolygon/ai-platform
 
 /.github/workflows/security-*.yml              @0xPolygon/devops
 /.github/dependabot.yml                        @0xPolygon/devops
@@ -52,6 +53,7 @@
 /packages/                                     @0xPolygon/product-applications
 /scripts/                                      @0xPolygon/product-applications
 /scripts/test-slack-pr-merged.sh               @0xPolygon/devops
+/scripts/test-polygon-autofix-workflow.sh     @0xPolygon/ai-platform
 /.changeset/                                   @0xPolygon/product-applications
 /.husky/                                       @0xPolygon/product-applications
 /.claude/                                      @0xPolygon/product-applications

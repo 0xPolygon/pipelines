@@ -700,6 +700,61 @@ tooling dependencies run in CI too. A caller can narrow that with the `fail-on-s
 cooldown; minor and patch updates grouped, majors as separate PRs). The zizmor version (`version:` input) and the govulncheck version (`go install`) are
 pinned by hand and bumped deliberately.
 
+## Polygon Autofix (gh-aw + Pi + OpenRouter)
+
+`polygon-autofix.lock.yml` fixes pull requests the way the Claude autofix
+(`ai-platform-claude-autofix.yml`) does, on the same events: a
+changes-requested review (or `claude[bot]`'s "Changes needed:" review), a
+failed run of a named CI workflow, or a failed non-Actions check. It runs the
+Pi coding agent inside [GitHub Agentic Workflows](https://github.github.com/gh-aw/)
+(gh-aw) and reaches models through OpenRouter, so each repository picks its own
+model.
+
+The lock file is compiled from `polygon-autofix.md`. Edit the `.md`, then
+recompile with the gh-aw version pinned in
+`scripts/test-polygon-autofix-workflow.sh`; that test fails when the two
+disagree. Never edit the lock file by hand.
+
+### What a consuming repository configures
+
+1. Copy `.github/workflows/polygon-autofix-trigger.yml`. Point `uses:` at
+   `0xPolygon/pipelines/.github/workflows/polygon-autofix.lock.yml@main`,
+   delete the `if: github.repository != '0xPolygon/pipelines'` line or leave
+   it (it is always true outside this repo), and list the CI workflows to
+   watch under `workflow_run.workflows`.
+2. Add the `OPENROUTER_API_KEY` repository secret. It is the only secret.
+3. Set `model` and `detection_model` to OpenRouter model IDs as
+   [openrouter.ai/models](https://openrouter.ai/models) lists them: an
+   open-weight model such as `moonshotai/kimi-k3`, an Anthropic model such as
+   `anthropic/claude-sonnet-4`, an OpenAI model, or any other model with tool
+   calling. The detection model reviews each patch before it is pushed and can
+   be smaller.
+4. Optional: set the Actions variables `GH_AW_DEFAULT_MAX_AI_CREDITS` (agent
+   budget per run, default `1000`, which is 10 USD) and
+   `GH_AW_DEFAULT_DETECTION_MAX_AI_CREDITS` (default `400`) at repository or
+   organization level. `-1` turns a budget off. Models missing from gh-aw's
+   price table are charged at 5 USD input and 25 USD output per million tokens
+   against the budget, so a cheap model stops early rather than late.
+5. Optional inputs: `max_attempts` (default 3), `max_turns` (default 60),
+   `allowed_bots` (default none).
+
+Do not enable it next to the Claude autofix in the same repository: both
+answer the same events.
+
+### How a run is contained
+
+| Job | Holds | Does |
+|-----|-------|------|
+| `resolve` | read token, plus write on issues and PRs for the attempt-cap label | Decides whether to run: actor permission, open same-repo PR, not a dependency bot, not `sdlc/`, no `ai-needs-human` label, head unchanged, attempt cap |
+| `agent` | read-only token, no model key | Pi in gh-aw's firewall sandbox. Network: OpenRouter through gh-aw's API proxy, which holds the key. Bash: read-only git plus commit |
+| `detection` | no write token | A second model checks the patch and comments for prompt injection, secret leaks and malicious code. A finding or an error stops the push |
+| `safe_outputs` | write token | Pushes signed commits, posts one comment, applies one label. Refuses a patch that touches `.github/` or another top-level dot-folder, or a dependency manifest, lockfile, `CODEOWNERS`, `README.md`, `AGENTS.md`, `CLAUDE.md` or similar file in any directory |
+| `notify` | write on issues and PRs | On a failure or a refused push, comments and applies `ai-needs-human`, unless the PR head moved during the run |
+
+Every commit the workflow pushes ends in `[polygon-autofix]`. After
+`max_attempts` of them on one PR, or when the agent or `notify` applies
+`ai-needs-human`, the bot stops on that PR until a person removes the label.
+
 ## Shared org infrastructure workflows
 
 ### Current

@@ -2,3 +2,6 @@
 .github/actions/slack-notify/dist/** -diff linguist-generated=true
 .github/actions/upsert-changeset-comment/dist/** -diff linguist-generated=true
 .github/actions/release-conformance/dist/** -diff linguist-generated=true
+
+# gh-aw compiled workflows, generated from the .md next to each (gh aw compile)
+.github/workflows/*.lock.yml linguist-generated=true
