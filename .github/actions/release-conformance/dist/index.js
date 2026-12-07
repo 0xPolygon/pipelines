@@ -9410,6 +9410,8 @@ const merge = (into, from) => {
         into.tooDeep = true;
     if (from.npmSelfUpgrade)
         into.npmSelfUpgrade = true;
+    if (from.movesRegistry)
+        into.movesRegistry = true;
     into.scripts.push(...from.scripts);
     into.registryRunners.push(...from.registryRunners);
     into.runnerSites.push(...from.runnerSites);
@@ -9503,14 +9505,79 @@ const isExactNpmSelfUpgrade = (rest) => {
         else
             kept.push(token);
     }
-    const flags = kept.filter((token) => token.startsWith('-'));
-    const words = kept.filter((token) => !token.startsWith('-'));
-    return (flags.length === 1 &&
-        GLOBAL_FLAG_WORDS.has(flags[0] ?? '') &&
-        !kept.some((token) => FORWARDED_ARGS_WORD.test(token)) &&
+    if (kept.some((token) => FORWARDED_ARGS_WORD.test(token)))
+        return false;
+    let globalFlags = 0;
+    const words = [];
+    for (let index = 0; index < kept.length; index += 1) {
+        const token = kept[index] ?? '';
+        if (!token.startsWith('-'))
+            words.push(token);
+        else if (GLOBAL_FLAG_WORDS.has(token))
+            globalFlags += 1;
+        else if (OUTPUT_ONLY_FLAGS.has(token))
+            continue;
+        else if (token === '--loglevel') {
+            // The value is the next word; any level outside the list (or none) leaves the flag unread.
+            if (!LOG_LEVELS.has(kept[index + 1] ?? ''))
+                return false;
+            index += 1;
+        }
+        else if (!(token.startsWith('--loglevel=') && LOG_LEVELS.has(token.slice(11))))
+            return false;
+    }
+    return (globalFlags === 1 &&
         words.length === 2 &&
         (words[0] === 'install' || words[0] === 'i') &&
         EXACT_NPM_SELF_UPGRADE.test(words[1] ?? ''));
+};
+/** Flags that change only what npm prints or checks on the side, never what it installs or from where. */
+const OUTPUT_ONLY_FLAGS = new Set([
+    '--no-fund',
+    '--no-audit',
+    '--silent',
+    '-s',
+    '--quiet',
+    '-q',
+    '--no-progress',
+    '--no-update-notifier'
+]);
+const LOG_LEVELS = new Set([
+    'silent',
+    'error',
+    'warn',
+    'notice',
+    'http',
+    'info',
+    'verbose',
+    'silly'
+]);
+/** An environment variable that sets the npm registry, unscoped or scoped (`npm_config_@acme:registry`), in any case. */
+const REGISTRY_ASSIGNMENT = /(?:^|[\s;&|"'])npm_config_(?:@[^\s=:"']+:)?registry["']?=/i;
+/** A file the npm client reads its registry from: a project, user or global `.npmrc`, or the paths that name one. */
+const NPMRC_TARGET = /(?:^|\/)\.?npmrc$|NPM_CONFIG_(?:USER|GLOBAL)CONFIG/i;
+const REGISTRY_CONFIG_KEY = /^(?:@[^:=]+:)?registry(?:=|$)/;
+/**
+ * Whether one command moves the npm registry: an assignment or `export` of the registry variable, a write to an
+ * `.npmrc` (redirection or `tee`), or `npm config set registry` (scoped or not; `npm set` is its alias).
+ */
+const movesNpmRegistry = ({ segment, words }) => {
+    if (REGISTRY_ASSIGNMENT.test(segment))
+        return true;
+    if (redirectTargets(segment).some((target) => NPMRC_TARGET.test(target)))
+        return true;
+    const name = stripVersion(basename(words[0] ?? ''));
+    if (name === 'tee')
+        return words.slice(1).some((word) => NPMRC_TARGET.test(word));
+    if (name !== 'npm' && name !== 'pnpm' && name !== 'yarn')
+        return false;
+    const tail = words.slice(1).filter((word) => !word.startsWith('-'));
+    const [first, second, third] = tail;
+    if (first === 'set')
+        return REGISTRY_CONFIG_KEY.test(second ?? '');
+    return ((first === 'config' || first === 'c') &&
+        (second === 'set' || second === 'edit') &&
+        (second === 'edit' || REGISTRY_CONFIG_KEY.test(third ?? '')));
 };
 /** `corepack` subcommands that download a package manager, so they run code the repository did not vouch for. */
 const COREPACK_FETCH_SUBCOMMANDS = new Set(['prepare', 'install', 'use', 'up']);
@@ -10846,10 +10913,11 @@ const stripCasePatterns = (text) => {
  * text adds to them. `prose` is for a text that is mostly a sentence (a pull-request body): its
  * backticks mark code rather than run it.
  */
-const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, prose = false, depth = 0, publishingScript }) => {
+const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, prose = false, depth = 0, publishingScript, registryMoved = false }) => {
     if (depth > MAX_DEPTH)
         return tooDeepFacts();
     const facts = noFacts();
+    let moved = registryMoved;
     let cwd;
     let source = text.replace(CONTROL_MARK, '');
     if (actionPathVars !== undefined) {
@@ -10876,6 +10944,13 @@ const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, pros
         // A variable set in front of the command (a registry, a config path) is not read, so nothing is allowed.
         if (prefixed && words[0] !== 'corepack')
             Object.assign(found, withoutAllowedGlobal(found));
+        // A registry moved earlier in the job (or earlier in this script) sends the self-upgrade elsewhere.
+        if (moved && found.npmSelfUpgrade === true)
+            Object.assign(found, withoutAllowedGlobal(found));
+        if (movesNpmRegistry({ segment, words })) {
+            moved = true;
+            found.movesRegistry = true;
+        }
         if (trapHandlerIsRisky({ segment, functions }))
             found.runsOther = true;
         found.runsOtherCode =
@@ -10892,7 +10967,15 @@ const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, pros
             facts.runnerSites.push({ runner, segment });
         if (takesCommandStrings(segment))
             for (const inner of quotedStrings(segment))
-                merge(facts, shell_commands_analyzeShell({ text: inner, baseDirs: dirs, prose: false, depth: depth + 1 }));
+                merge(facts, shell_commands_analyzeShell({
+                    text: inner,
+                    baseDirs: dirs,
+                    prose: false,
+                    depth: depth + 1,
+                    registryMoved: moved
+                }));
+        if (facts.movesRegistry === true)
+            moved = true;
     }
     return facts;
 };
@@ -11975,6 +12058,8 @@ const INERT_ACTIONS = new Set([
     'actions/upload-artifact',
     'actions/download-artifact'
 ]);
+/** The only `registry-url` that keeps the npm self-upgrade on the registry the job already trusts. */
+const NPMJS_REGISTRY_URL = /^https:\/\/registry\.npmjs\.org\/?$/;
 /** True for a `with:` value that switches an install on (`run_install: true`, or a list of install settings); an expression counts as on. */
 const truthyInput = (value) => value !== undefined && !['', 'false', 'null', '0', 'no'].includes(value.trim().toLowerCase());
 /** `pnpm/action-setup` with `run_install` runs `pnpm install` itself, and with it every lifecycle script. */
@@ -12176,14 +12261,20 @@ const scanJob = ({ job, env }) => {
     /** Whether a command an action is given runs other code, judged as a `run:` line is. */
     const commandsRunCode = (text) => shell_commands_analyzeShell({ text, publishingScript }).runsOtherCode;
     const registryEnv = job.registryEnv || job.steps.some((step) => step.registryEnv);
+    // Set once an earlier step points the npm client at a registry other than npmjs.org (an `.npmrc` write,
+    // `npm config set`, an `export`, or `actions/setup-node` with another `registry-url`).
+    let registryMoved = false;
     const readShell = ({ text, baseDirs, actionPathVars }) => {
         runs.push(normalizeShell(text));
         const facts = shell_commands_analyzeShell({
             text,
             baseDirs,
             ...(actionPathVars === undefined ? {} : { actionPathVars }),
-            publishingScript
+            publishingScript,
+            registryMoved
         });
+        if (facts.movesRegistry === true)
+            registryMoved = true;
         if (facts.livePublishes)
             livePublish = true;
         noteText({ text, baseDirs, lookup: true, dry: facts.publishes && !facts.livePublishes });
@@ -12227,6 +12318,12 @@ const scanJob = ({ job, env }) => {
     for (const step of job.steps) {
         const dir = step.workingDirectory ?? job.workingDirectory;
         const baseDirs = dir === undefined ? [] : [dir];
+        if (step.uses !== undefined &&
+            !step.uses.local &&
+            step.uses.raw.split('@')[0]?.toLowerCase() === 'actions/setup-node' &&
+            step.with['registry-url'] !== undefined &&
+            !NPMJS_REGISTRY_URL.test(step.with['registry-url'].trim()))
+            registryMoved = true;
         if (step.run !== undefined) {
             readShell({ text: step.run, baseDirs });
             // A token written straight into a command (for example an `.npmrc` line) is still a credential.

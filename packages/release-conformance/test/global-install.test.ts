@@ -81,8 +81,112 @@ const registryErrors = ({
   );
 };
 
+const UPGRADE = 'npm install -g npm@11.5.1';
+
+/** The same job with raw step YAML ahead of the publish step, for registry changes made by earlier steps. */
+const stepsErrors = ({ kind, steps }: { kind: 'oidc' | 'token'; steps: string }): string[] =>
+  errorIds(
+    runChecks({
+      root: tree({ [WF]: `${kind === 'oidc' ? OIDC : TOKEN}${steps}${publish(kind)}` }),
+      profile: liveProfile(),
+      context: { defaultBranch: 'main', repository: 'acme/widget', today: '2030-01-01' }
+    })
+  );
+/** One `run: |` step holding several lines. */
+const script = (...lines: string[]): string =>
+  `      - run: |\n${lines.map((line) => `          ${line}\n`).join('')}`;
+const setupNode = (registryUrl: string): string =>
+  `      - uses: actions/setup-node@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v4\n        with:\n          registry-url: ${registryUrl}\n`;
+
 for (const kind of ['token', 'oidc'] as const) {
   void describe(`a global install in a publishing job (${kind})`, () => {
+    void it('a registry moved before the self-upgrade, in the script or an earlier step, makes it fire', () => {
+      for (const lines of [
+        ['export npm_config_registry=https://registry.example.com', UPGRADE],
+        ['export NPM_CONFIG_REGISTRY=https://registry.example.com', UPGRADE],
+        ['export Npm_Config_Registry=https://registry.example.com', UPGRADE],
+        ['export "npm_config_@acme:registry=https://registry.example.com"', UPGRADE],
+        [`export npm_config_registry=https://registry.example.com && ${UPGRADE}`],
+        ['echo registry=https://registry.example.com > .npmrc', UPGRADE],
+        ['echo registry=https://registry.example.com >> .npmrc', UPGRADE],
+        ['echo registry=https://registry.example.com >> ~/.npmrc', UPGRADE],
+        ['echo registry=https://registry.example.com >> "$NPM_CONFIG_USERCONFIG"', UPGRADE],
+        ['echo registry=https://registry.example.com | tee -a .npmrc', UPGRADE],
+        ['npm config set registry https://registry.example.com', UPGRADE],
+        ['npm config set @acme:registry https://registry.example.com', UPGRADE],
+        ['npm set registry https://registry.example.com', UPGRADE],
+        ['bash -c "export npm_config_registry=https://registry.example.com; ' + UPGRADE + '"']
+      ])
+        assert.deepEqual(
+          stepsErrors({ kind, steps: script(...lines) }),
+          FIRES[kind],
+          lines.join('; ')
+        );
+      for (const earlier of [
+        run('npm config set registry https://registry.example.com'),
+        run('echo registry=https://registry.example.com >> .npmrc'),
+        setupNode('https://registry.example.com'),
+        setupNode("'https://registry.npmjs.org.example.com'"),
+        setupNode("'${{ vars.REGISTRY }}'")
+      ])
+        assert.deepEqual(
+          stepsErrors({ kind, steps: `${earlier}${run(UPGRADE)}` }),
+          FIRES[kind],
+          earlier
+        );
+    });
+
+    void it('the same registry change after the self-upgrade, or setup-node on npmjs.org, passes', () => {
+      assert.deepEqual(
+        stepsErrors({
+          kind,
+          steps: script(UPGRADE, 'export npm_config_registry=https://registry.example.com')
+        }),
+        []
+      );
+      for (const url of [
+        'https://registry.npmjs.org',
+        'https://registry.npmjs.org/',
+        "'https://registry.npmjs.org/'"
+      ])
+        assert.deepEqual(stepsErrors({ kind, steps: `${setupNode(url)}${run(UPGRADE)}` }), [], url);
+    });
+
+    void it('each output-only flag may accompany the self-upgrade', () => {
+      for (const flag of [
+        '--no-fund',
+        '--no-audit',
+        '--silent',
+        '-s',
+        '--quiet',
+        '-q',
+        '--no-progress',
+        '--no-update-notifier',
+        '--no-fund --no-audit',
+        ...['silent', 'error', 'warn', 'notice', 'http', 'info', 'verbose', 'silly'].flatMap(
+          (level) => [`--loglevel ${level}`, `--loglevel=${level}`]
+        )
+      ])
+        for (const command of [`${UPGRADE} ${flag}`, `npm i -g ${flag} npm@11.5.1`])
+          assert.deepEqual(errorsFor({ kind, command }), [], command);
+    });
+
+    void it('any flag outside the output-only list, or a loglevel outside its values, fires', () => {
+      for (const flag of [
+        '--force',
+        '--prefer-online',
+        '-d',
+        '--loglevel=loud',
+        '--loglevel loud',
+        '--loglevel',
+        '--loglevel=',
+        '--no-fund=false',
+        '--silent=false',
+        '-f'
+      ])
+        assert.deepEqual(errorsFor({ kind, command: `${UPGRADE} ${flag}` }), FIRES[kind], flag);
+    });
+
     void it('an npm self-upgrade at an exact version and corepack enable pass', () => {
       for (const command of [
         'npm install -g npm@11.5.1',
@@ -117,7 +221,6 @@ for (const kind of ['token', 'oidc'] as const) {
       for (const command of [
         'npm install -g npm@11.5.1 -p some-tool',
         'npm install -g npm@11.5.1 -C some-tool',
-        'npm install -g npm@11.5.1 --no-fund',
         'npm install -g npm@11.5.1 "$@"',
         'npm install -g npm@11.5.1 $*',
         'npm install -g npm@11.5.1 --registry https://registry.example.com',
@@ -185,6 +288,7 @@ for (const kind of ['token', 'oidc'] as const) {
         'eval "echo hello"',
         'pnpm env use --global 22',
         'pnpm env use 22',
+        'pnpm env add --global 22',
         'npm link',
         'corepack prepare pnpm@9.0.0 --activate',
         'corepack install -g pnpm@9.0.0',

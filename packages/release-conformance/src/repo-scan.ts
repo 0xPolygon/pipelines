@@ -784,6 +784,9 @@ const INERT_ACTIONS = new Set([
   'actions/download-artifact'
 ]);
 
+/** The only `registry-url` that keeps the npm self-upgrade on the registry the job already trusts. */
+const NPMJS_REGISTRY_URL = /^https:\/\/registry\.npmjs\.org\/?$/;
+
 /** True for a `with:` value that switches an install on (`run_install: true`, or a list of install settings); an expression counts as on. */
 const truthyInput = (value: string | undefined): boolean =>
   value !== undefined && !['', 'false', 'null', '0', 'no'].includes(value.trim().toLowerCase());
@@ -1057,6 +1060,9 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     analyzeShell({ text, publishingScript }).runsOtherCode;
 
   const registryEnv = job.registryEnv || job.steps.some((step) => step.registryEnv);
+  // Set once an earlier step points the npm client at a registry other than npmjs.org (an `.npmrc` write,
+  // `npm config set`, an `export`, or `actions/setup-node` with another `registry-url`).
+  let registryMoved = false;
 
   const readShell = ({
     text,
@@ -1072,8 +1078,10 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       text,
       baseDirs,
       ...(actionPathVars === undefined ? {} : { actionPathVars }),
-      publishingScript
+      publishingScript,
+      registryMoved
     });
+    if (facts.movesRegistry === true) registryMoved = true;
     if (facts.livePublishes) livePublish = true;
     noteText({ text, baseDirs, lookup: true, dry: facts.publishes && !facts.livePublishes });
     if (facts.tooDeep) tooDeep = true;
@@ -1111,6 +1119,14 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
   for (const step of job.steps) {
     const dir = step.workingDirectory ?? job.workingDirectory;
     const baseDirs = dir === undefined ? [] : [dir];
+    if (
+      step.uses !== undefined &&
+      !step.uses.local &&
+      step.uses.raw.split('@')[0]?.toLowerCase() === 'actions/setup-node' &&
+      step.with['registry-url'] !== undefined &&
+      !NPMJS_REGISTRY_URL.test(step.with['registry-url'].trim())
+    )
+      registryMoved = true;
     if (step.run !== undefined) {
       readShell({ text: step.run, baseDirs });
       // A token written straight into a command (for example an `.npmrc` line) is still a credential.
