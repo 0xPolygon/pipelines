@@ -63,6 +63,8 @@ export interface StepModel {
   run?: string;
   with: Record<string, string>;
   envSecretRefs: EnvSecretRef[];
+  /** The step's `env` sets the npm registry (`npm_config_registry`, in any case). */
+  registryEnv: boolean;
   /** Literal `working-directory`, when the step sets one. */
   workingDirectory?: string;
   /** The step's `shell`, as written; unset means the runner's default (bash). */
@@ -86,6 +88,8 @@ export interface JobModel {
   /** YAML type of each `with` value: a quoted `'true'` is a string, an unquoted `true` a boolean. */
   withTypes: Record<string, 'boolean' | 'string' | 'other'>;
   envSecretRefs: EnvSecretRef[];
+  /** The job's or the workflow's `env` sets the npm registry (`npm_config_registry`, in any case). */
+  registryEnv: boolean;
   /** Secret references in `container.env` and `services.*.env`: code in those containers reads them. */
   containerEnvRefs: EnvSecretRef[];
   /** Literal `defaults.run.working-directory` of the job or the workflow, when set. */

@@ -1056,6 +1056,8 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
   const commandsRunCode = (text: string): boolean =>
     analyzeShell({ text, publishingScript }).runsOtherCode;
 
+  const registryEnv = job.registryEnv || job.steps.some((step) => step.registryEnv);
+
   const readShell = ({
     text,
     baseDirs,
@@ -1077,6 +1079,11 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     if (facts.tooDeep) tooDeep = true;
     if (facts.runsCode) runsCode = true;
     if (facts.runsOtherCode) runsOtherCode = true;
+    // A registry set in `env` can send the allowed npm self-upgrade to a package the check never saw.
+    if (facts.npmSelfUpgrade && registryEnv) {
+      runsCode = true;
+      runsOtherCode = true;
+    }
     for (const ref of facts.scripts) {
       const found = env.reader.lookup(ref);
       if (!found.defined && ref.optional !== true) unresolved.add(ref.name);

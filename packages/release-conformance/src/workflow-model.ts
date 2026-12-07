@@ -138,6 +138,10 @@ export const usesSecretsDynamically = (text: string): boolean => {
 /** Environment variable names the npm client reads its registry token from. */
 export const NPM_TOKEN_KEYS = new Set(['NODE_AUTH_TOKEN', 'NPM_TOKEN']);
 
+/** An `env` that points the npm client at another registry: `npm_config_registry` or a scoped `npm_config_@scope:registry`. */
+const setsRegistry = (env: unknown): boolean =>
+  isRecord(env) && Object.keys(env).some((key) => /^npm_config_(?:@[^:]+:)?registry$/i.test(key));
+
 /** Entries that reference a secret, plus every npm token variable whatever its value. */
 const envSecretRefs = (env: unknown): EnvSecretRef[] => {
   const refs: EnvSecretRef[] = [];
@@ -276,7 +280,8 @@ const parseSteps = ({
         lineOfKey(lines, ['jobs', jobId, 'steps']) ||
         lineOfKey(lines, ['jobs', jobId]),
       with: toStringMap(step['with']),
-      envSecretRefs: envSecretRefs(step['env'])
+      envSecretRefs: envSecretRefs(step['env']),
+      registryEnv: setsRegistry(step['env'])
     };
     if (uses) model.uses = uses;
     if (typeof step['run'] === 'string') model.run = step['run'];
@@ -291,12 +296,14 @@ const parseJobs = ({
   raw,
   topLevel,
   topLevelEnv,
+  topLevelRegistryEnv,
   topLevelDirectory,
   lines
 }: {
   raw: unknown;
   topLevel: Permissions;
   topLevelEnv: EnvSecretRef[];
+  topLevelRegistryEnv: boolean;
   topLevelDirectory?: string;
   lines: Lines;
 }): JobModel[] => {
@@ -327,6 +334,7 @@ const parseJobs = ({
       withTypes: toTypeMap(job['with']),
       // Workflow-level `env` reaches every job, so its secret references are held by each of them.
       envSecretRefs: [...topLevelEnv, ...envSecretRefs(job['env'])],
+      registryEnv: topLevelRegistryEnv || setsRegistry(job['env']),
       containerEnvRefs: containerEnvRefs(job),
       steps: parseSteps({ raw: job['steps'], lines, jobId: id })
     };
@@ -408,6 +416,7 @@ export const parseWorkflow = ({ file, text }: { file: string; text: string }): W
       raw: raw['jobs'],
       topLevel: permissions,
       topLevelEnv: envSecretRefs(raw['env']),
+      topLevelRegistryEnv: setsRegistry(raw['env']),
       ...(defaultWorkingDirectory(raw) === undefined
         ? {}
         : { topLevelDirectory: defaultWorkingDirectory(raw) }),
