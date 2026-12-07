@@ -1,0 +1,16 @@
+# Makes this directory the root of its own pnpm workspace, so an install here
+# never walks up to the repository around it (this repository's root, or a
+# consuming repository's checkout) and reads nothing from it. The supply chain
+# settings are those of this repository's root workspace.
+blockExoticSubdeps: true
+minimumReleaseAge: 10080
+minimumReleaseAgeExclude:
+  - '@polygonlabs/*'
+  - '@maticnetwork/*'
+  - '@agglayer/*'
+  - '@0xsequence/*'
+  - '@0xtrails/*'
+trustPolicy: no-downgrade
+# The pnpm that runs the install is the caller's; never fetch another one.
+managePackageManagerVersions: false
+pmOnFail: ignore

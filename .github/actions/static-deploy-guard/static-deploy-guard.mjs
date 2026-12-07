@@ -1,28 +1,33 @@
 // Checks run by the static deploy workflow, selected by CHECK:
 //
-//   context    fails unless this run may deploy to ENVIRONMENT. Production is
-//              accepted only from the release tag `<name>@<version>` of the
-//              package that owns the site; any other environment also from a
-//              push or manual run on the default branch.
-//   build-env  validates the `NAME=value` build-time lines and appends them to
-//              the file named by GITHUB_ENV. Values are never printed.
-//   config     fails when the wrangler configuration has a custom build
-//              command, which wrangler would run in the deploy step with the
-//              credential, when wrangler could read a configuration other
-//              than the one checked, when wrangler would load a `.env` file,
-//              when the lockfile has a patched package or a package that does
-//              not resolve from the registry with an integrity hash, or when
-//              the installed wrangler binary is missing; and removes any
-//              committed copy of the assets directory so that only the
-//              downloaded artifact is deployed.
+//   context       fails unless this run may deploy to ENVIRONMENT. Production is
+//                 accepted only from the release tag `<name>@<version>` of the
+//                 package that owns the site; any other environment also from a
+//                 push or manual run on the default branch. Exports the release
+//                 tag and the sparse-checkout patterns that name the wrangler
+//                 configuration files of WORKING_DIRECTORY.
+//   build-env     validates the `NAME=value` build-time lines and appends them to
+//                 the file named by GITHUB_ENV. Values are never printed.
+//   config        build job: fails when the wrangler configuration has a custom
+//                 build command, or when wrangler could read a configuration
+//                 other than the one checked. Exports the file's name and
+//                 whether it names a Worker entry (`main`).
+//   stage-config  deploy job: reads the wrangler configuration from the sparse
+//                 checkout, applies the same checks and copies that one file
+//                 into a new directory, ROOM_DIRECTORY, where the deploy runs.
+//   room          deploy job: fails unless ROOM_DIRECTORY holds only the
+//                 configuration, the assets directory and, when a Worker entry
+//                 is configured, the Worker bundle; no `.env` file wrangler would
+//                 load; and no package.json or tsconfig.json in it or in any
+//                 directory above it. Exports the bundle's entry module.
 //
-// It reads files and, in `config`, removes one directory. It executes nothing
-// from the repository. When a check is in doubt it fails: a deploy that did
-// not happen is cheaper than one that should not have.
+// It reads files and, in `stage-config`, creates one directory. It executes
+// nothing from the repository. When a check is in doubt it fails: a deploy that
+// did not happen is cheaper than one that should not have.
 
 import { randomUUID } from 'node:crypto';
 import * as nodeFs from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
@@ -59,11 +64,19 @@ export const wranglerEnvFiles = (environment) => [
 ];
 // The artifact replaces the assets directory, so it must not be a place that
 // tools read configuration or code from.
-const REFUSED_ASSETS_ROOTS = new Set(['.wrangler', '.git', '.github', '.pipelines']);
+const REFUSED_ASSETS_ROOTS = new Set([
+  '.wrangler',
+  '.git',
+  '.github',
+  '.pipelines',
+  '.worker-bundle'
+]);
 
 // Single-line rendering for values that appear in a log line, so an input can
 // never start a new line (and with it a workflow command).
 const show = (value) => JSON.stringify(value);
+
+const CONTROL_CHARACTER = /[\x00-\x1f\x7f]/;
 
 const segmentsOf = (path) => path.split('/').filter((s) => s !== '' && s !== '.');
 
@@ -71,6 +84,7 @@ const segmentsOf = (path) => path.split('/').filter((s) => s !== '' && s !== '.'
 export function pathProblem(value) {
   if (value.startsWith('/') || /^[A-Za-z]:/.test(value)) return 'is an absolute path';
   if (value.includes('\\')) return 'contains a backslash';
+  if (CONTROL_CHARACTER.test(value)) return 'contains a control character';
   if (value.split('/').includes('..')) return "has a '..' segment";
   return null;
 }
@@ -106,6 +120,10 @@ function checkDirectories({ env, log, names }) {
 
 // The `<name>@<version>` release tag of the package, or an error message.
 function releaseTag({ env, fs, cwd }) {
+  // The deploy job holds no package.json, so it is given the tag the build job
+  // read from it at the same commit.
+  const expected = env.EXPECTED_RELEASE_TAG ?? '';
+  if (expected !== '') return { tag: expected };
   const directory = env.PACKAGE_DIRECTORY || env.WORKING_DIRECTORY || '.';
   const file = join(directory, 'package.json');
   let manifest;
@@ -122,13 +140,33 @@ function releaseTag({ env, fs, cwd }) {
   return { tag: `${name}@${version}` };
 }
 
-export function checkContext({ env, log, fs, cwd }) {
+// The sparse-checkout patterns that select the wrangler configuration files of
+// a directory and nothing else. Glob characters in a name are escaped.
+export function sparsePatterns(workingDirectory) {
+  const directory = segmentsOf(workingDirectory).map((s) => s.replace(/[\\*?[\]]/g, '\\$&'));
+  return WRANGLER_CONFIG_FILES.map((name) => `/${[...directory, name].join('/')}`).join('\n');
+}
+
+export function checkContext({ env, log, fs, cwd, newDelimiter = randomDelimiter }) {
   const environment = env.ENVIRONMENT ?? '';
   const production = env.PRODUCTION_ENVIRONMENT ?? '';
   const eventName = env.EVENT_NAME ?? '';
   const ref = env.REF ?? '';
   const defaultBranch = env.DEFAULT_BRANCH ?? '';
   const buildScript = env.BUILD_SCRIPT ?? '';
+  const contextOutputs = ({ tag }) =>
+    writeOutputs({
+      env,
+      log,
+      fs,
+      newDelimiter,
+      values: {
+        'release-tag': tag,
+        'sparse-checkout': sparsePatterns(env.WORKING_DIRECTORY || '.')
+      }
+    })
+      ? 0
+      : 1;
 
   for (const [name, value] of [
     ['ENVIRONMENT', environment],
@@ -161,7 +199,7 @@ export function checkContext({ env, log, fs, cwd }) {
   const isProduction = environment.toLowerCase() === production.toLowerCase();
   if (!isProduction && ref === `refs/heads/${defaultBranch}`) {
     log(`Static deploy context ok: ${environment} from ${ref}`);
-    return 0;
+    return contextOutputs({ tag: '' });
   }
 
   const allowed = isProduction
@@ -184,7 +222,7 @@ export function checkContext({ env, log, fs, cwd }) {
     return 1;
   }
   log(`Static deploy context ok: ${environment} from the release tag ${tag}`);
-  return 0;
+  return contextOutputs({ tag });
 }
 
 // Parses BUILD_ENV into [{ name, value }], or returns { error }. The error
@@ -511,106 +549,128 @@ export function configProblem({ file, text }) {
   return null;
 }
 
-const LOCKFILE = 'pnpm-lock.yaml';
-const WRANGLER_BINARY = ['node_modules', '.bin', 'wrangler'];
-const LOCKFILE_VERSION = /^lockfileVersion: '?9\.\d+'?$/;
-// A registry resolution: an integrity hash and nothing else. A directory,
-// git, tarball or any other resolution carries another key.
-const REGISTRY_RESOLUTION = /^\{integrity: [A-Za-z0-9]+-[A-Za-z0-9+/]+={0,2}\}$/;
+// The name of the directory, inside the deploy directory, that holds the
+// Worker bundle the build job made.
+export const BUNDLE_DIRECTORY = '.worker-bundle';
+const MANIFESTS = ['package.json', 'tsconfig.json'];
+const ENTRY_FILE = /^[A-Za-z0-9][A-Za-z0-9._-]*\.m?js$/;
 
-// Returns why a pnpm lockfile (version 9) is refused, or null: a
-// patchedDependencies section, a patched package, or a package whose
-// resolution is not a registry resolution with an integrity hash. It reads the
-// lines of the file without a YAML parser, because the guard runs with no
-// installed dependencies, and refuses whatever it cannot classify.
-export function lockfileProblem(text) {
-  if (/[\r\t]/.test(text)) return 'has a carriage return or a tab, which a lockfile does not';
-  const lines = text.split('\n');
-  if (!lines.some((line) => LOCKFILE_VERSION.test(line))) {
-    return 'is not a version 9 pnpm lockfile';
+const randomDelimiter = () => `EOF_${randomUUID()}`;
+
+// Appends step outputs in the multi-line form, so a value can never start
+// another output. Returns false (after logging) when it cannot.
+function writeOutputs({ env, log, fs, newDelimiter, values }) {
+  const target = env.GITHUB_OUTPUT ?? '';
+  if (target === '') {
+    log('::error::GITHUB_OUTPUT is not set, so the check result cannot be exported.');
+    return false;
   }
-  let section = '';
-  let entry = null;
-  let entries = 0;
-  const unresolved = () =>
-    entry === null ? null : `has the package ${show(entry)} with no resolution`;
-  for (const [index, line] of lines.entries()) {
-    if (line === '' || line.startsWith('#')) continue;
-    if (!line.startsWith(' ')) {
-      const key = /^([A-Za-z][A-Za-z0-9]*):/.exec(line);
-      if (!key) return `has a line that cannot be read (line ${index + 1})`;
-      if (section === 'packages' && entry !== null) return unresolved();
-      section = key[1];
-      if (section === 'patchedDependencies') return 'has a patchedDependencies section';
-      continue;
-    }
-    if (line.includes('patch_hash=')) return 'has a patched package';
-    if (section !== 'packages') continue;
-    const header = /^ {2}(\S.*):$/.exec(line);
-    if (header) {
-      if (entry !== null) return unresolved();
-      entry = header[1].replace(/^'(.*)'$/, '$1');
-      entries += 1;
-      continue;
-    }
-    if (/^ {2}\S/.test(line)) return `has a line that cannot be read (line ${index + 1})`;
-    const resolution = /^ {4}resolution: (.*)$/.exec(line);
-    if (resolution) {
-      if (entry === null || !REGISTRY_RESOLUTION.test(resolution[1])) {
-        return `has the package ${show(entry ?? '')} that does not resolve from the registry with an integrity hash`;
-      }
-      entry = null;
-    }
+  let out = '';
+  for (const [name, value] of Object.entries(values)) {
+    let delimiter = newDelimiter();
+    while (value.includes(delimiter)) delimiter = newDelimiter();
+    out += `${name}<<${delimiter}\n${value}\n${delimiter}\n`;
   }
-  if (entry !== null) return unresolved();
-  if (entries === 0) return 'has no packages';
-  return null;
+  fs.appendFileSync(target, out);
+  return true;
 }
 
-// The first symbolic link on the way from `root` down through `segments`, or
-// null. Stops at the first component that does not exist.
-function symlinkOnPath({ fs, root, segments }) {
-  let current = root;
-  for (const segment of segments) {
-    current = join(current, segment);
-    let stat;
+// True when the path exists, including as a dangling link. Any other failure
+// to look (a permission error, say) throws, so a check never reads an
+// unreadable place as an empty one.
+function exists({ fs, path }) {
+  try {
+    fs.lstatSync(path);
+    return true;
+  } catch (err) {
+    if (err.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+// Whether the configuration names a Worker entry (`main`) for this environment:
+// at the top level, or in the table of the environment that is deployed.
+export function namesMain({ file, text, environment }) {
+  if (file.endsWith('.toml')) {
+    return tomlKeyPaths(text).some(
+      (path) =>
+        (path.length === 1 && path[0] === 'main') ||
+        (path.length === 3 && path[0] === 'env' && path[1] === environment && path[2] === 'main')
+    );
+  }
+  const config = JSON.parse(stripJsonc(text));
+  const scoped = isObject(config.env) ? config.env[environment] : undefined;
+  return Object.hasOwn(config, 'main') || (isObject(scoped) && Object.hasOwn(scoped, 'main'));
+}
+
+// Reads the one wrangler configuration file in `directory` and validates it,
+// or returns { error }. Each candidate is opened without following a link and
+// read through that handle, so the file that was checked is the file that is
+// read.
+function loadConfig({ fs, directory, label, environment }) {
+  const found = [];
+  for (const name of WRANGLER_CONFIG_FILES) {
+    let fd;
     try {
-      stat = fs.lstatSync(current);
-    } catch {
-      return null;
+      fd = fs.openSync(join(directory, name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    } catch (err) {
+      if (err.code === 'ENOENT') continue;
+      return {
+        error: `${name} cannot be opened (${err.code}); it must be a regular file, not a link.`
+      };
     }
-    if (stat.isSymbolicLink()) return current;
+    try {
+      if (!fs.fstatSync(fd).isFile()) return { error: `${name} is not a regular file.` };
+      found.push({ file: name, data: fs.readFileSync(fd) });
+    } finally {
+      fs.closeSync(fd);
+    }
   }
-  return null;
+  if (found.length !== 1) {
+    return {
+      error:
+        `${show(label)} must hold exactly one of ${WRANGLER_CONFIG_FILES.join(', ')}; ` +
+        `found ${found.length}.`
+    };
+  }
+  const [{ file, data }] = found;
+  const text = data.toString('utf8');
+  const problem = configProblem({ file, text });
+  if (problem) {
+    return {
+      error:
+        `${file} ${problem}. wrangler would run it in the deploy step, which holds ` +
+        'the credential; build the site in the build script instead.'
+    };
+  }
+  let hasMain;
+  try {
+    hasMain = namesMain({ file, text, environment });
+  } catch (err) {
+    return { error: `${file} cannot be read (${err.message}).` };
+  }
+  return { file, data, hasMain };
 }
 
-export function checkConfig({ env, log, fs, cwd }) {
-  if (!checkDirectories({ env, log, names: ['WORKING_DIRECTORY', 'ASSETS_DIRECTORY'] })) return 1;
-  const workingDirectory = env.WORKING_DIRECTORY || '.';
-  const assetsDirectory = env.ASSETS_DIRECTORY ?? '';
+function checkWranglerEnvironment({ env, log }) {
   const wranglerEnvironment = env.WRANGLER_ENVIRONMENT ?? '';
   if (!NAME_PATTERN.test(wranglerEnvironment)) {
     log(
       `::error::WRANGLER_ENVIRONMENT ${show(wranglerEnvironment)} is empty or not a valid ` +
         'environment name.'
     );
-    return 1;
+    return null;
   }
+  return wranglerEnvironment;
+}
 
-  // wrangler loads `.env` files from the directory it runs in.
-  for (const name of wranglerEnvFiles(wranglerEnvironment)) {
-    const file = [...segmentsOf(workingDirectory), name].join('/');
-    try {
-      fs.lstatSync(join(cwd, file));
-    } catch {
-      continue;
-    }
-    log(
-      `::error::${show(file)} exists; wrangler deploy would load it into its environment ` +
-        'alongside the credential. Remove it from the repository.'
-    );
-    return 1;
-  }
+// Build job. The configuration is the one the Worker bundle step reads, so it
+// is held to the same rules as the one the deploy uses.
+export function checkConfig({ env, log, fs, cwd, newDelimiter = randomDelimiter }) {
+  if (!checkDirectories({ env, log, names: ['WORKING_DIRECTORY', 'ASSETS_DIRECTORY'] })) return 1;
+  const workingDirectory = env.WORKING_DIRECTORY || '.';
+  const wranglerEnvironment = checkWranglerEnvironment({ env, log });
+  if (wranglerEnvironment === null) return 1;
 
   // wrangler looks for its configuration in the working directory and every
   // directory above it, so the file checked below is the one it reads only
@@ -641,78 +701,173 @@ export function checkConfig({ env, log, fs, cwd }) {
     }
   }
 
-  const present = WRANGLER_CONFIG_FILES.filter((f) =>
-    fs.existsSync(resolve(cwd, workingDirectory, f))
-  );
-  if (present.length !== 1) {
-    log(
-      `::error::${show(workingDirectory)} must hold exactly one of ` +
-        `${WRANGLER_CONFIG_FILES.join(', ')}; found ${present.length}.`
-    );
+  const loaded = loadConfig({
+    fs,
+    directory: resolve(cwd, workingDirectory),
+    label: workingDirectory,
+    environment: wranglerEnvironment
+  });
+  if (loaded.error) {
+    log(`::error::${loaded.error}`);
     return 1;
   }
-  const file = present[0];
-  let text;
+  const values = { 'config-file': loaded.file, 'has-main': String(loaded.hasMain) };
+  if (!writeOutputs({ env, log, fs, newDelimiter, values })) return 1;
+  log(`Wrangler configuration ok: ${loaded.file} has no custom build command`);
+  return 0;
+}
+
+const isAbsoluteDirectory = (value) => isAbsolute(value) && !CONTROL_CHARACTER.test(value);
+
+// Deploy job. Copies the one configuration file out of the sparse checkout
+// into a new directory, which then holds everything the deploy runs from.
+export function stageConfig({ env, log, fs, cwd, newDelimiter = randomDelimiter }) {
+  if (!checkDirectories({ env, log, names: ['WORKING_DIRECTORY', 'ASSETS_DIRECTORY'] })) return 1;
+  if (!checkDirectories({ env, log, names: ['REPO_DIRECTORY'] })) return 1;
+  const room = env.ROOM_DIRECTORY ?? '';
+  if (!isAbsoluteDirectory(room)) {
+    log(`::error::ROOM_DIRECTORY ${show(room)} is not an absolute path.`);
+    return 1;
+  }
+  const wranglerEnvironment = checkWranglerEnvironment({ env, log });
+  if (wranglerEnvironment === null) return 1;
+  const workingDirectory = env.WORKING_DIRECTORY || '.';
+
+  const loaded = loadConfig({
+    fs,
+    directory: resolve(cwd, env.REPO_DIRECTORY || '.', workingDirectory),
+    label: workingDirectory,
+    environment: wranglerEnvironment
+  });
+  if (loaded.error) {
+    log(`::error::${loaded.error}`);
+    return 1;
+  }
   try {
-    text = fs.readFileSync(resolve(cwd, workingDirectory, file), 'utf8');
-  } catch {
-    log(`::error::${file} cannot be read.`);
-    return 1;
-  }
-  const problem = configProblem({ file, text });
-  if (problem) {
+    fs.mkdirSync(room);
+    fs.writeFileSync(join(room, loaded.file), loaded.data, { flag: 'wx' });
+  } catch (err) {
     log(
-      `::error::${file} ${problem}. wrangler would run it in the deploy step, which holds ` +
-        'the credential; build the site in the build script instead.'
+      `::error::${show(room)} cannot be created with the configuration in it (${err.code ?? err.message}); ` +
+        'it must not exist yet.'
     );
     return 1;
+  }
+  const values = { 'config-file': loaded.file, 'has-main': String(loaded.hasMain) };
+  if (!writeOutputs({ env, log, fs, newDelimiter, values })) return 1;
+  log(`Staged ${loaded.file} in ${room}`);
+  return 0;
+}
+
+function roomProblem({ fs, room, assetsDirectory, wranglerEnvironment }) {
+  const loaded = loadConfig({ fs, directory: room, label: room, environment: wranglerEnvironment });
+  if (loaded.error) return { error: loaded.error };
+  const { file, hasMain } = loaded;
+
+  // wrangler loads `.env` files from the directory it runs in.
+  for (const name of wranglerEnvFiles(wranglerEnvironment)) {
+    if (exists({ fs, path: join(room, name) })) {
+      return {
+        error:
+          `${show(name)} exists in the deploy directory; wrangler deploy would load it into ` +
+          'its environment alongside the credential.'
+      };
+    }
   }
 
-  // The install has already run, from this lockfile. What it holds decides
-  // which code the deploy step runs.
-  let lockfile;
-  try {
-    lockfile = fs.readFileSync(join(cwd, LOCKFILE), 'utf8');
-  } catch {
-    log(`::error::${LOCKFILE} cannot be read.`);
-    return 1;
+  const assetsTop = segmentsOf(assetsDirectory)[0];
+  const expected = new Set([file, assetsTop, ...(hasMain ? [BUNDLE_DIRECTORY] : [])]);
+  const names = fs.readdirSync(room);
+  const unexpected = names.filter((name) => !expected.has(name));
+  const missing = [...expected].filter((name) => !names.includes(name));
+  if (unexpected.length > 0 || missing.length > 0) {
+    return {
+      error:
+        'the deploy directory must hold only the wrangler configuration, the assets directory ' +
+        (hasMain ? 'and the Worker bundle' : '(no Worker entry is configured, so no bundle)') +
+        `; unexpected: [${unexpected.map(show).join(', ')}], missing: [${missing.map(show).join(', ')}].`
+    };
   }
-  const lockfileIssue = lockfileProblem(lockfile);
-  if (lockfileIssue) {
-    log(
-      `::error::${LOCKFILE} ${lockfileIssue}. The deploy step runs the installed dependencies, ` +
-        'so each must be a registry release with an integrity hash and none may be patched.'
-    );
-    return 1;
-  }
-
-  // The deploy step runs this file directly, without a package manager.
-  const binary = [...segmentsOf(workingDirectory), ...WRANGLER_BINARY].join('/');
-  try {
-    fs.lstatSync(join(cwd, binary));
-  } catch {
-    log(
-      `::error::${show(binary)} does not exist. Add wrangler as a devDependency of the package ` +
-        'in the working directory so the install creates it.'
-    );
-    return 1;
+  for (const name of [assetsTop, ...(hasMain ? [BUNDLE_DIRECTORY] : [])]) {
+    if (!fs.lstatSync(join(room, name)).isDirectory()) {
+      return { error: `${show(name)} in the deploy directory is not a plain directory.` };
+    }
   }
 
-  const segments = [...segmentsOf(workingDirectory), ...segmentsOf(assetsDirectory)];
-  const link = symlinkOnPath({ fs, root: cwd, segments });
-  if (link) {
-    log(
-      `::error::${show(segments.join('/'))} passes through a symbolic link; ` +
-        'the assets directory must be a plain directory in the checkout.'
-    );
+  let entry = '';
+  if (hasMain) {
+    const bundle = join(room, BUNDLE_DIRECTORY);
+    const files = fs.readdirSync(bundle);
+    const modules = files.filter((name) => /\.m?js$/.test(name));
+    if (modules.length !== 1 || !ENTRY_FILE.test(modules[0])) {
+      return {
+        error:
+          `${show(BUNDLE_DIRECTORY)} must hold exactly one .js or .mjs module with a plain name; ` +
+          `found ${modules.length === 1 ? show(modules[0]) : modules.length}.`
+      };
+    }
+    for (const name of files) {
+      if (!fs.lstatSync(join(bundle, name)).isFile()) {
+        return { error: `${show(`${BUNDLE_DIRECTORY}/${name}`)} is not a regular file.` };
+      }
+    }
+    entry = `${BUNDLE_DIRECTORY}/${modules[0]}`;
+  }
+
+  // Even with a bundle given, wrangler runs esbuild, which reads the nearest
+  // package.json and tsconfig.json upward from the directory it runs in and
+  // from the entry. Neither may exist in the deploy directory, the bundle
+  // directory or any directory above them.
+  const chain = new Set(hasMain ? [join(room, BUNDLE_DIRECTORY)] : []);
+  for (const start of [room, fs.realpathSync(room)]) {
+    for (let dir = start; ; dir = dirname(dir)) {
+      chain.add(dir);
+      if (dirname(dir) === dir) break;
+    }
+  }
+  for (const dir of chain) {
+    for (const name of MANIFESTS) {
+      if (exists({ fs, path: join(dir, name) })) {
+        return {
+          error:
+            `${show(join(dir, name))} exists; wrangler reads it when it runs in the deploy ` +
+            'directory, so none may exist there or above it.'
+        };
+      }
+    }
+  }
+  return { file, entry };
+}
+
+// Deploy job, after the artifacts are downloaded and before the deploy step.
+export function checkRoom({ env, log, fs, newDelimiter = randomDelimiter }) {
+  if (!checkDirectories({ env, log, names: ['ASSETS_DIRECTORY'] })) return 1;
+  const room = env.ROOM_DIRECTORY ?? '';
+  if (!isAbsoluteDirectory(room)) {
+    log(`::error::ROOM_DIRECTORY ${show(room)} is not an absolute path.`);
     return 1;
   }
-  const assetsPath = join(cwd, ...segments);
-  if (fs.existsSync(assetsPath)) {
-    fs.rmSync(assetsPath, { recursive: true, force: true });
-    log(`Removed the committed ${segments.join('/')} from the checkout; the artifact replaces it.`);
+  const wranglerEnvironment = checkWranglerEnvironment({ env, log });
+  if (wranglerEnvironment === null) return 1;
+  let result;
+  try {
+    result = roomProblem({
+      fs,
+      room,
+      assetsDirectory: env.ASSETS_DIRECTORY,
+      wranglerEnvironment
+    });
+  } catch (err) {
+    log(`::error::the deploy directory cannot be checked (${err.code ?? err.message}).`);
+    return 1;
   }
-  log(`Wrangler configuration ok: ${file} has no custom build command`);
+  if (result.error) {
+    log(`::error::${result.error}`);
+    return 1;
+  }
+  const values = { 'config-file': result.file, 'bundle-entry': result.entry };
+  if (!writeOutputs({ env, log, fs, newDelimiter, values })) return 1;
+  log(`Deploy directory ok: ${result.file}${result.entry ? `, Worker ${result.entry}` : ''}`);
   return 0;
 }
 
@@ -725,13 +880,19 @@ export function main({
 } = {}) {
   switch (env.CHECK ?? '') {
     case 'context':
-      return checkContext({ env, log, fs, cwd });
+      return checkContext({ env, log, fs, cwd, newDelimiter });
     case 'build-env':
       return checkBuildEnv({ env, log, fs, newDelimiter });
     case 'config':
-      return checkConfig({ env, log, fs, cwd });
+      return checkConfig({ env, log, fs, cwd, newDelimiter });
+    case 'stage-config':
+      return stageConfig({ env, log, fs, cwd, newDelimiter });
+    case 'room':
+      return checkRoom({ env, log, fs, newDelimiter });
     default:
-      log(`::error::CHECK ${show(env.CHECK ?? '')} is not one of context, build-env, config.`);
+      log(
+        `::error::CHECK ${show(env.CHECK ?? '')} is not one of context, build-env, config, stage-config, room.`
+      );
       return 1;
   }
 }
