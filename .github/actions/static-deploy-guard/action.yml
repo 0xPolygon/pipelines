@@ -3,9 +3,11 @@ description: >
   Checks run by the static deploy workflow. `check: context` fails unless the
   run may deploy to the named environment. `check: build-env` validates the
   build-time values and exports them. `check: config` fails when the wrangler
-  configuration has a custom build command, and removes any committed copy of
-  the assets directory. Reads files only; nothing from the repository is
-  executed.
+  configuration has a custom build command, wrangler would load a `.env`
+  file, the lockfile has a patched package or a package that does not resolve
+  from the registry with an integrity hash, or the installed wrangler binary
+  is missing, and removes any committed copy of the assets directory. Reads
+  files only; nothing from the repository is executed.
 
 inputs:
   check:
@@ -31,6 +33,10 @@ inputs:
     description: Directory, relative to the working directory, that wrangler uploads.
     required: false
     default: 'dist'
+  wrangler-environment:
+    description: Value passed to `wrangler deploy --env`; names the `.env.<environment>` files wrangler would load.
+    required: false
+    default: ''
   build-script:
     description: Name of the package.json script that builds the site.
     required: false
@@ -55,6 +61,7 @@ runs:
         WORKING_DIRECTORY: ${{ inputs.working-directory }}
         PACKAGE_DIRECTORY: ${{ inputs.package-directory }}
         ASSETS_DIRECTORY: ${{ inputs.assets-directory }}
+        WRANGLER_ENVIRONMENT: ${{ inputs.wrangler-environment }}
         BUILD_SCRIPT: ${{ inputs.build-script }}
         BUILD_ENV: ${{ inputs.build-env }}
         EVENT_NAME: ${{ github.event_name }}

@@ -97,9 +97,12 @@ expect "every job grants exactly contents: read" '[{"contents":"read"},{"content
 
 # --- Secrets ---
 expect "declared secrets are exactly the two Cloudflare credentials" '["CLOUDFLARE_ACCOUNT_ID","CLOUDFLARE_API_TOKEN"]' 'out(Object.keys(w.on?.workflow_call?.secrets ?? {}).sort())'
+# A secret that is not required lets a caller omit it and the deploy start
+# with an empty credential.
+expect "each declared secret is required" '{"CLOUDFLARE_ACCOUNT_ID":true,"CLOUDFLARE_API_TOKEN":true}' 'out(Object.fromEntries(Object.entries(w.on?.workflow_call?.secrets ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, v?.required])))'
 expect "the build job references no secret" 'false' 'out(hasSecret(build))'
 expect "exactly one step references secrets, and it is in the deploy job" '[0,1]' 'out([steps(build).filter(hasSecret).length, steps(deploy).filter(hasSecret).length])'
-expect "the step holding the secrets is the wrangler deploy step, and they are in its env only" 'true' 'const s = steps(deploy).find(hasSecret) ?? {}; out(/^pnpm exec wrangler deploy /.test((s.run ?? "").trim()) && !hasSecret(s.with) && !hasSecret(s.run) && hasSecret(s.env) && !hasSecret({ ...deploy, steps: undefined }))'
+expect "the step holding the secrets is the wrangler deploy step, and they are in its env only" 'true' 'const s = steps(deploy).find(hasSecret) ?? {}; out(/^node_modules\/\.bin\/wrangler deploy /.test((s.run ?? "").trim()) && !hasSecret(s.with) && !hasSecret(s.run) && hasSecret(s.env) && !hasSecret({ ...deploy, steps: undefined }))'
 
 expect "no secrets reference outside the deploy step env and the declaration" 'false' 'const c = structuredClone(w); delete c.on?.workflow_call?.secrets; const last = (c.jobs?.deploy?.steps ?? []).at(-1); if (last) delete last.env; out(hasSecret(c))'
 
@@ -116,12 +119,20 @@ expect "a running deploy is never cancelled" 'false' 'out(deploy.concurrency?.["
 expect "the deploy concurrency is exactly one group per site and environment" '{"group":"static-deploy-${{ github.repository }}-${{ inputs.working_directory }}-${{ inputs.environment }}","cancel-in-progress":false}' 'out(deploy.concurrency ?? null)'
 
 # --- What runs in each job ---
+# The Deploy step holds the credential and runs the installed binary itself.
+# A package manager there (or in any run step after the install) would load
+# the repository's package-manager configuration beside the credential.
+expect "the Deploy step runs the installed wrangler binary directly, with no package manager" '"node_modules/.bin/wrangler deploy --env \"$WRANGLER_ENVIRONMENT\""' 'out((steps(deploy).at(-1)?.run ?? "").trim())'
+expect "no run step after the deploy job install calls pnpm, npm, npx, corepack or yarn" '[]' 'const d = steps(deploy); const i = d.findIndex((s) => /^pnpm install( |$)/.test((s.run ?? "").trim())); out(i < 0 ? ["no install step"] : d.slice(i + 1).filter((s) => typeof s.run === "string" && /(^|[^A-Za-z0-9_.\/-])(pnpm|pnpx|npm|npx|corepack|yarn)([^A-Za-z0-9_-]|$)/.test(s.run)).map((s) => s.run))'
+# The install in the job that holds the credential loads no pnpmfile and runs
+# no install script. Its comment-free line is held to both flags.
+expect "the deploy job install carries --ignore-scripts and --ignore-pnpmfile" 'true' 'const i = runs(deploy).find((r) => /^pnpm install( |$)/.test(r)) ?? ""; out(/(^| )--ignore-scripts( |$)/.test(i) && /(^| )--ignore-pnpmfile( |$)/.test(i))'
 expect "the build job runs the install and the build script" '["pnpm install --frozen-lockfile","pnpm run \"$BUILD_SCRIPT\""]' 'out(runs(build))'
-expect "the deploy job runs a scriptless install and wrangler, nothing else" '["pnpm install --frozen-lockfile --ignore-scripts","pnpm exec wrangler deploy --env \"$WRANGLER_ENVIRONMENT\""]' 'out(runs(deploy))'
+expect "the deploy job runs a scriptless install and the installed wrangler binary, nothing else" '["pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile","node_modules/.bin/wrangler deploy --env \"$WRANGLER_ENVIRONMENT\""]' 'out(runs(deploy))'
 expect "each job runs the expected actions and run steps, in order" '[["actions/checkout","pnpm/action-setup","actions/setup-node","run","actions/checkout","./.pipelines/.github/actions/static-deploy-guard","./.pipelines/.github/actions/static-deploy-guard","run","actions/upload-artifact"],["actions/checkout","pnpm/action-setup","actions/setup-node","run","actions/checkout","./.pipelines/.github/actions/static-deploy-guard","./.pipelines/.github/actions/static-deploy-guard","actions/download-artifact","run"]]' 'out([steps(build).map(kind), steps(deploy).map(kind)])'
 expect "an action step carries only uses: and with:" '[]' 'out(allSteps.filter((s) => typeof s.uses === "string").flatMap((s) => Object.keys(s).filter((k) => k !== "uses" && k !== "with")))'
 expect "the build job run steps are exactly the install and the build, with no other key" '[{"run":"pnpm install --frozen-lockfile"},{"name":"Build","working-directory":"${{ inputs.working_directory }}","env":{"BUILD_SCRIPT":"${{ inputs.build_script }}"},"run":"pnpm run \"$BUILD_SCRIPT\""}]' 'out(runSteps(build))'
-expect "the deploy job run steps are exactly the scriptless install and the deploy, with no other key" '[{"run":"pnpm install --frozen-lockfile --ignore-scripts"},{"name":"Deploy","working-directory":"${{ inputs.working_directory }}","env":{"WRANGLER_ENVIRONMENT":"${{ inputs.wrangler_environment || inputs.environment }}","CLOUDFLARE_ACCOUNT_ID":"${{ secrets.CLOUDFLARE_ACCOUNT_ID }}","CLOUDFLARE_API_TOKEN":"${{ secrets.CLOUDFLARE_API_TOKEN }}"},"run":"pnpm exec wrangler deploy --env \"$WRANGLER_ENVIRONMENT\""}]' 'out(runSteps(deploy))'
+expect "the deploy job run steps are exactly the scriptless install and the deploy, with no other key" '[{"run":"pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile"},{"name":"Deploy","working-directory":"${{ inputs.working_directory }}","env":{"WRANGLER_ENVIRONMENT":"${{ inputs.wrangler_environment || inputs.environment }}","CLOUDFLARE_ACCOUNT_ID":"${{ secrets.CLOUDFLARE_ACCOUNT_ID }}","CLOUDFLARE_API_TOKEN":"${{ secrets.CLOUDFLARE_API_TOKEN }}"},"run":"node_modules/.bin/wrangler deploy --env \"$WRANGLER_ENVIRONMENT\""}]' 'out(runSteps(deploy))'
 expect "no run: text holds a workflow expression" '[]' 'out(allSteps.filter((s) => typeof s.run === "string" && s.run.includes("${{")).map((s) => s.run))'
 
 ! grep -nE '(^|[^[:alnum:]_-])(npx|pnpx|bunx|bun x|npm exec|npm x|pnpm dlx|yarn dlx|(npm|pnpm|yarn|bun) create|npm init)([^[:alnum:]_-]|$)' "$WORK/deploy.yml" "$WORK/trigger.yml" >"$WORK/out"
@@ -133,7 +144,7 @@ expect "the build job checks the context before it builds" 'true' 'const b = ste
 
 # --- What the guard is told ---
 expect "the build job guard steps get exactly the expected inputs" '[{"check":"context","environment":"${{ inputs.environment }}","production-environment":"${{ inputs.production_environment }}","working-directory":"${{ inputs.working_directory }}","package-directory":"${{ inputs.package_directory }}","assets-directory":"${{ inputs.assets_directory }}","build-script":"${{ inputs.build_script }}"},{"check":"build-env","build-env":"${{ inputs.build_env }}"}]' 'out(withOf(build, /static-deploy-guard$/))'
-expect "the deploy job guard steps get exactly the expected inputs" '[{"check":"context","environment":"${{ inputs.environment }}","production-environment":"${{ inputs.production_environment }}","working-directory":"${{ inputs.working_directory }}","package-directory":"${{ inputs.package_directory }}","assets-directory":"${{ inputs.assets_directory }}","build-script":"${{ inputs.build_script }}"},{"check":"config","working-directory":"${{ inputs.working_directory }}","assets-directory":"${{ inputs.assets_directory }}"}]' 'out(withOf(deploy, /static-deploy-guard$/))'
+expect "the deploy job guard steps get exactly the expected inputs" '[{"check":"context","environment":"${{ inputs.environment }}","production-environment":"${{ inputs.production_environment }}","working-directory":"${{ inputs.working_directory }}","package-directory":"${{ inputs.package_directory }}","assets-directory":"${{ inputs.assets_directory }}","build-script":"${{ inputs.build_script }}"},{"check":"config","working-directory":"${{ inputs.working_directory }}","assets-directory":"${{ inputs.assets_directory }}","wrangler-environment":"${{ inputs.wrangler_environment || inputs.environment }}"}]' 'out(withOf(deploy, /static-deploy-guard$/))'
 
 # --- Artifact ---
 expect "one artifact, uploaded by build and downloaded by deploy, with the same name and path" 'true' 'const up = steps(build).filter((s) => /^actions\/upload-artifact@/.test(s.uses ?? "")); const down = steps(deploy).filter((s) => /^actions\/download-artifact@/.test(s.uses ?? "")); out(up.length === 1 && down.length === 1 && steps(deploy).every((s) => !/upload-artifact@/.test(s.uses ?? "")) && steps(build).every((s) => !/download-artifact@/.test(s.uses ?? "")) && up[0].with?.name === down[0].with?.name && up[0].with?.path === down[0].with?.path)'

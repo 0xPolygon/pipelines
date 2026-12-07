@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 
-import { main, stripJsonc } from './static-deploy-guard.mjs';
+import { lockfileProblem, main, pathProblem, stripJsonc } from './static-deploy-guard.mjs';
 
 const roots = [];
 after(() => {
@@ -30,7 +30,49 @@ const checkout = (files = {}) => {
   return root;
 };
 
-const run = ({ env, cwd = checkout(), newDelimiter }) => {
+// What an install leaves behind: a registry-only lockfile and the wrangler
+// binary in the working directory.
+const cleanLockfile = [
+  "lockfileVersion: '9.0'",
+  '',
+  'importers:',
+  '',
+  '  .:',
+  '    devDependencies:',
+  '      wrangler:',
+  '        specifier: ^4.78.0',
+  '        version: 4.99.0',
+  '',
+  'packages:',
+  '',
+  '  wrangler@4.99.0:',
+  '    resolution: {integrity: sha512-AbC+/dEf0123==}',
+  "    engines: {node: '>=20.0.0'}",
+  '    hasBin: true',
+  '',
+  "  '@scope/pkg@1.0.0':",
+  '    resolution: {integrity: sha512-Zm9v+/zz==}',
+  '',
+  'snapshots:',
+  '',
+  '  wrangler@4.99.0: {}',
+  ''
+].join('\n');
+
+// A `config` run gets both, unless the test passes `bare` or supplies its own.
+const installed = ({ env, cwd }) => {
+  if (env.CHECK !== 'config' || pathProblem(env.WORKING_DIRECTORY ?? '.')) return;
+  const lock = join(cwd, 'pnpm-lock.yaml');
+  if (!existsSync(lock)) writeFileSync(lock, cleanLockfile);
+  const binary = join(cwd, env.WORKING_DIRECTORY || '.', 'node_modules/.bin/wrangler');
+  if (!existsSync(binary)) {
+    mkdirSync(join(binary, '..'), { recursive: true });
+    writeFileSync(binary, '#!/bin/sh\n');
+  }
+};
+
+const run = ({ env, cwd = checkout(), newDelimiter, bare = false }) => {
+  if (!bare) installed({ env, cwd });
   const lines = [];
   const code = main({ env, cwd, log: (l) => lines.push(l), newDelimiter });
   return { code, out: lines.join('\n') };
@@ -378,6 +420,7 @@ describe('static deploy guard: config', () => {
     CHECK: 'config',
     WORKING_DIRECTORY: '.',
     ASSETS_DIRECTORY: 'dist',
+    WRANGLER_ENVIRONMENT: 'staging',
     ...overrides
   });
   const toml = (text) => checkout({ 'wrangler.toml': text });
@@ -686,6 +729,176 @@ describe('static deploy guard: config', () => {
         assert.equal(code, 0, `${env.CHECK} ${ASSETS_DIRECTORY}: ${out}`);
       }
     }
+  });
+
+  it('E1: fails when a .env file wrangler would load is present, whichever it is', () => {
+    for (const name of ['.env', '.env.local', '.env.staging', '.env.staging.local']) {
+      const cwd = checkout({ 'wrangler.toml': ok, [name]: 'CLOUDFLARE_API_BASE_URL=x' });
+      const { code, out } = run({ env: config(), cwd });
+      assert.equal(code, 1, name);
+      assert.equal(out.split('\n').length, 1, out);
+      assert.match(
+        out,
+        new RegExp(
+          `^::error::"${name.replaceAll('.', '\\.')}" exists; wrangler deploy would load it`
+        )
+      );
+    }
+  });
+
+  it('E1: looks in the working directory, and names the file with its path', () => {
+    const cwd = checkout({ 'apps/site/wrangler.toml': ok, 'apps/site/.env': 'A=1' });
+    const { code, out } = run({ env: config({ WORKING_DIRECTORY: 'apps/site' }), cwd });
+    assert.equal(code, 1);
+    assert.match(out, /^::error::"apps\/site\/\.env" exists/);
+  });
+
+  it('E1: fails on a symbolic link or a directory with the name of a .env file', () => {
+    const link = checkout({ 'wrangler.toml': ok });
+    symlinkSync('/nonexistent/target', join(link, '.env'));
+    assert.equal(run({ env: config(), cwd: link }).code, 1);
+    const directory = checkout({ 'wrangler.toml': ok, '.env.local/x': 'A=1' });
+    assert.equal(run({ env: config(), cwd: directory }).code, 1);
+  });
+
+  it('E1: passes when no .env file is present, and ignores files wrangler does not load', () => {
+    const cwd = checkout({
+      'wrangler.toml': ok,
+      '.env.production': 'A=1',
+      '.env.example': 'A=',
+      '.dev.vars': 'A=1',
+      'sub/.env': 'A=1',
+      'apps/.env': 'A=1'
+    });
+    const { code, out } = run({ env: config(), cwd });
+    assert.equal(code, 0, out);
+  });
+
+  it('E1: the environment file is the one named by WRANGLER_ENVIRONMENT', () => {
+    const cwd = checkout({ 'wrangler.toml': ok, '.env.production.local': 'A=1' });
+    assert.equal(run({ env: config({ WRANGLER_ENVIRONMENT: 'staging' }), cwd }).code, 0);
+    assert.equal(run({ env: config({ WRANGLER_ENVIRONMENT: 'production' }), cwd }).code, 1);
+  });
+
+  it('E2: fails closed on an empty or invalid WRANGLER_ENVIRONMENT', () => {
+    for (const WRANGLER_ENVIRONMENT of ['', 'stag/ing', '-x', 'a b', 'x\ny']) {
+      const { code, out } = run({ env: config({ WRANGLER_ENVIRONMENT }), cwd: toml(ok) });
+      assert.equal(code, 1, WRANGLER_ENVIRONMENT);
+      assert.match(
+        out,
+        /^::error::WRANGLER_ENVIRONMENT ".*" is empty or not a valid environment name/
+      );
+    }
+    const unset = config();
+    delete unset.WRANGLER_ENVIRONMENT;
+    assert.equal(run({ env: unset, cwd: toml(ok) }).code, 1);
+  });
+});
+
+describe('static deploy guard: lockfile and wrangler binary', () => {
+  const config = {
+    CHECK: 'config',
+    WORKING_DIRECTORY: '.',
+    ASSETS_DIRECTORY: 'dist',
+    WRANGLER_ENVIRONMENT: 'staging'
+  };
+  const ok = 'name = "site"\nmain = "src/worker.ts"\n';
+  const goodResolution = 'resolution: {integrity: sha512-Zm9v+/zz==}';
+  const withResolution = (resolution) => cleanLockfile.replace(goodResolution, resolution);
+  const bad = {
+    patched: cleanLockfile.replace(
+      "lockfileVersion: '9.0'\n",
+      "lockfileVersion: '9.0'\n\npatchedDependencies:\n  wrangler@4.99.0:\n    hash: abc123\n    path: patches/wrangler@4.99.0.patch\n"
+    ),
+    'a patched package': cleanLockfile.replace(
+      'wrangler@4.99.0: {}',
+      'wrangler@4.99.0(patch_hash=abc123): {}'
+    ),
+    directory: withResolution('resolution: {directory: ../local, type: directory}'),
+    git: withResolution(
+      'resolution: {commit: 0123abc, repo: https://github.com/x/y.git, type: git}'
+    ),
+    tarball: withResolution('resolution: {tarball: https://example.com/p.tgz}'),
+    'a tarball with an integrity hash': withResolution(
+      'resolution: {integrity: sha512-Zm9v+/zz==, tarball: https://example.com/p.tgz}'
+    ),
+    'an empty resolution': withResolution('resolution:'),
+    'a resolution that is not a flow map': withResolution('resolution: sha512-Zm9v+/zz=='),
+    'a package with no resolution': withResolution('engines: {node: ">=20"}'),
+    'a lockfile of another version': cleanLockfile.replace("'9.0'", "'6.0'"),
+    'a line it cannot read': `${cleanLockfile}\n- stray`,
+    'no packages': "lockfileVersion: '9.0'\n\npackages: {}\n",
+    'a tab': cleanLockfile.replace('  .:', '\t.:')
+  };
+
+  it('L1: the clean lockfile passes', () => {
+    assert.equal(lockfileProblem(cleanLockfile), null);
+  });
+
+  it('L1: fails on a patched, directory, git or tarball lockfile, and on anything it cannot classify', () => {
+    for (const [name, text] of Object.entries(bad)) {
+      assert.notEqual(lockfileProblem(text), null, name);
+      const cwd = checkout({ 'wrangler.toml': ok, 'pnpm-lock.yaml': text });
+      const { code, out } = run({ env: config, cwd });
+      assert.equal(code, 1, name);
+      assert.match(out, /^::error::pnpm-lock\.yaml (has|is not)/, name);
+    }
+  });
+
+  it('L1: names the package or section it refuses', () => {
+    assert.match(lockfileProblem(bad.patched), /patchedDependencies section/);
+    assert.match(
+      lockfileProblem(bad.directory),
+      /package "@scope\/pkg@1\.0\.0" that does not resolve/
+    );
+    assert.match(lockfileProblem(bad.git), /package "@scope\/pkg@1\.0\.0" that does not resolve/);
+    assert.match(
+      lockfileProblem(bad.tarball),
+      /package "@scope\/pkg@1\.0\.0" that does not resolve/
+    );
+  });
+
+  it('L2: fails when the lockfile is missing', () => {
+    const cwd = checkout({ 'wrangler.toml': ok });
+    const { code, out } = run({ env: config, cwd, bare: true });
+    assert.equal(code, 1);
+    assert.equal(out, '::error::pnpm-lock.yaml cannot be read.');
+  });
+
+  it('L3: fails when the installed wrangler binary is missing, in the working directory', () => {
+    const cwd = checkout({ 'wrangler.toml': ok, 'pnpm-lock.yaml': cleanLockfile });
+    const { code, out } = run({ env: config, cwd, bare: true });
+    assert.equal(code, 1);
+    assert.match(out, /^::error::"node_modules\/\.bin\/wrangler" does not exist/);
+    const nested = checkout({
+      'apps/site/wrangler.toml': ok,
+      'pnpm-lock.yaml': cleanLockfile,
+      'node_modules/.bin/wrangler': ''
+    });
+    const result = run({
+      env: { ...config, WORKING_DIRECTORY: 'apps/site' },
+      cwd: nested,
+      bare: true
+    });
+    assert.equal(result.code, 1);
+    assert.match(
+      result.out,
+      /^::error::"apps\/site\/node_modules\/\.bin\/wrangler" does not exist/
+    );
+  });
+
+  it('L3: passes with a clean lockfile and the binary in the working directory', () => {
+    const cwd = checkout({
+      'apps/site/wrangler.toml': ok,
+      'pnpm-lock.yaml': cleanLockfile,
+      'apps/site/node_modules/.bin/wrangler': ''
+    });
+    const { code, out } = run({
+      env: { ...config, WORKING_DIRECTORY: 'apps/site' },
+      cwd,
+      bare: true
+    });
+    assert.equal(code, 0, out);
   });
 });
 

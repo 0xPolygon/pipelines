@@ -10,7 +10,8 @@ name: Static deploy
 #           environment's rules (reviewers, allowed branches and tags) apply
 #           before the job starts. It builds nothing: it installs wrangler
 #           from the lockfile without running any install script, downloads
-#           the artifact and runs `wrangler deploy`. The Cloudflare credential
+#           the artifact and runs the installed `wrangler deploy` binary
+#           directly, with no package manager. The Cloudflare credential
 #           is given to that one step only.
 #
 # Neither job restores a dependency cache: both install from the committed
@@ -161,8 +162,10 @@ jobs:
   deploy:
     # Holds the Cloudflare credential, so it runs no dependency install script
     # and no build, and restores no cache. It runs wrangler at the version in
-    # the lockfile. Files committed to the repository are still read here: the
-    # wrangler configuration and the package manager's own configuration.
+    # the lockfile, as the installed binary and without a package manager.
+    # Files committed to the repository are still read here: the wrangler
+    # configuration, and the package manager's own configuration during the
+    # install.
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -190,7 +193,9 @@ jobs:
 
       # --ignore-scripts: wrangler must be installed, but no install-time
       # script of the repository or of a dependency runs in this job.
-      - run: pnpm install --frozen-lockfile --ignore-scripts
+      # --ignore-pnpmfile: the install does not load the repository's
+      # .pnpmfile.cjs, so no repository hook code runs in the install.
+      - run: pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -214,25 +219,31 @@ jobs:
       # Fails when the wrangler configuration has a custom build command:
       # wrangler would run it in the deploy step, with the credential. Fails
       # too when wrangler would read a configuration file other than the one
-      # checked. Also removes any committed copy of the assets directory, so
-      # the deploy uploads the artifact and nothing else.
+      # checked, and when it would load a .env file from the working
+      # directory. Fails when the lockfile has a patched dependency or a
+      # dependency that does not come from the registry with an integrity
+      # hash, and when the installed wrangler binary is missing. Also removes
+      # any committed copy of the assets directory, so the deploy uploads the
+      # artifact and nothing else.
       - uses: ./.pipelines/.github/actions/static-deploy-guard
         with:
           check: config
           working-directory: ${{ inputs.working_directory }}
           assets-directory: ${{ inputs.assets_directory }}
+          wrangler-environment: ${{ inputs.wrangler_environment || inputs.environment }}
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: static-site
           path: ${{ inputs.working_directory }}/${{ inputs.assets_directory }}
 
-      # `pnpm exec` runs the wrangler recorded in the lockfile. The Cloudflare
-      # credential reaches this step and no other.
+      # Runs the installed wrangler binary directly, with no package manager:
+      # the config check above has already failed unless it exists. The
+      # Cloudflare credential reaches this step and no other.
       - name: Deploy
         working-directory: ${{ inputs.working_directory }}
         env:
           WRANGLER_ENVIRONMENT: ${{ inputs.wrangler_environment || inputs.environment }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: pnpm exec wrangler deploy --env "$WRANGLER_ENVIRONMENT"
+        run: node_modules/.bin/wrangler deploy --env "$WRANGLER_ENVIRONMENT"

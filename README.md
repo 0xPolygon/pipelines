@@ -71,7 +71,7 @@ system state automatically.
 | `actions/check-version-script` | When the version hook is enabled, fail unless the root `package.json` defines `ci:version` | No — dependency-free Node script |
 | `actions/check-release-head` | Report whether a release run with changesets pending has been replaced by a newer push to its branch, so it leaves the release PR alone | No — dependency-free Node script |
 | `actions/release-guard` | Fail unless the run is a push to the repository's default branch | No — dependency-free Node script |
-| `actions/static-deploy-guard` | Checks used by `apps-static-deploy.yml`: the run may deploy to the named environment (production only from the release tag `<name>@<version>`), the build-time values are well formed, and the wrangler configuration has no custom build command | No — dependency-free Node script |
+| `actions/static-deploy-guard` | Checks used by `apps-static-deploy.yml`: the run may deploy to the named environment (production only from the release tag `<name>@<version>`), the build-time values are well formed, and the wrangler configuration has no custom build command, no `.env` file for wrangler to load, no patched or non-registry dependency in `pnpm-lock.yaml`, and the installed wrangler binary exists | No — dependency-free Node script |
 | `actions/check-release-tags` | Confirm the end state of a release run, read through the GitHub REST API: every package in `manifest.json` and every created tag has its git tag and, where a changelog applies, a GitHub Release. Created tags come from the `publishedPackages` output of `changesets/action` on 2.x (private packages included, validated strictly, never read from a local clone: `changeset tag` creates annotated tags that git refuses without a committer identity, and the CLI reports the tag either way) and from the tags file on 3.x; each must be on the remote at the run's commit. On `@changesets/cli` 3.x also every expected tag, and a package published in the run must be tagged at the run's commit | No — dependency-free Node script |
 | `actions/check-cli-major` | Fail unless the detected `@changesets/cli` major is exactly 2 or 3 (and, when given an `expected` major, equal to it), so an empty or unexpected detector output cannot select no arm | No — dependency-free Node script |
 | `actions/release-conformance` | Check a repository's npm release workflow files against the shared release standard; reads files only | Yes — ncc bundle |
@@ -391,16 +391,22 @@ it only skips the run in this repository and is always true in yours.
   `CLOUDFLARE_ACCOUNT_ID` or `CLOUDFLARE_API_TOKEN` takes precedence inside the deploy job. Environment
   secrets are recommended: the value is then released only to the job that runs in that environment, and
   never to the build job.
-- **wrangler.** `wrangler` must be a devDependency of the package in `working_directory`; the workflow
-  runs it with `pnpm exec`. The wrangler configuration must not define a custom build command: the
+- **wrangler.** `wrangler` must be a devDependency of the package in `working_directory`; the deploy
+  step runs the installed `node_modules/.bin/wrangler` of that package directly, with no package manager,
+  and the deploy job fails when that file is missing. The wrangler configuration must not define a custom build command: the
   workflow builds in its own job, and the deploy job fails if wrangler is configured to build. It also
   fails when wrangler would read a file other than the one in `working_directory`: a `wrangler.json`,
   `wrangler.jsonc` or `wrangler.toml` in a directory above it, or a committed
   `.wrangler/deploy/config.json`.
-- **What runs beside the credential.** The deploy job runs no dependency install script and no build.
-  Files committed to your repository are still read there: the wrangler configuration, the package
-  manager's configuration (`.npmrc`, a `.pnpmfile.cjs`) and a `.env` file in `working_directory`. Review
-  changes to them as you review the workflow.
+- **What runs beside the credential.** The deploy job runs no dependency install script and no build,
+  its install ignores pnpmfiles, and the deploy step runs wrangler without a package manager. Files
+  committed to your repository are still read there: the wrangler configuration, and the package
+  manager's configuration (`.npmrc`, `pnpm-workspace.yaml`) during the install. The deploy job fails when
+  `working_directory` holds a `.env` file that wrangler would load (`.env`, `.env.local`,
+  `.env.<wrangler environment>` or `.env.<wrangler environment>.local`), and when `pnpm-lock.yaml` has a
+  `patchedDependencies` section or a package that does not resolve from the registry with an integrity
+  hash (a directory, git or tarball dependency). Review changes to the files that are read as you review
+  the workflow.
 - **Build-time values.** The build job receives no secret. Pass public build-time values (for example
   `VITE_*`) from repository variables: add a `build_env:` entry to the trigger's `with:` block, one
   `NAME=value` per line (the canonical trigger has none). They are visible in the built site.

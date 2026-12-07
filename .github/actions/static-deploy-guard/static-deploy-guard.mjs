@@ -8,10 +8,13 @@
 //              the file named by GITHUB_ENV. Values are never printed.
 //   config     fails when the wrangler configuration has a custom build
 //              command, which wrangler would run in the deploy step with the
-//              credential, or when wrangler could read a configuration other
-//              than the one checked; and removes any committed copy of the
-//              assets directory so that only the downloaded artifact is
-//              deployed.
+//              credential, when wrangler could read a configuration other
+//              than the one checked, when wrangler would load a `.env` file,
+//              when the lockfile has a patched package or a package that does
+//              not resolve from the registry with an integrity hash, or when
+//              the installed wrangler binary is missing; and removes any
+//              committed copy of the assets directory so that only the
+//              downloaded artifact is deployed.
 //
 // It reads files and, in `config`, removes one directory. It executes nothing
 // from the repository. When a check is in doubt it fails: a deploy that did
@@ -43,6 +46,17 @@ const WRANGLER_CONFIG_FILES = ['wrangler.toml', 'wrangler.json', 'wrangler.jsonc
 // `wrangler deploy` follows this file, in the working directory or any
 // directory above it, to a different configuration.
 const WRANGLER_REDIRECT_FILE = ['.wrangler', 'deploy', 'config.json'];
+// wrangler reads these files from the directory it runs in, for every
+// command including `deploy`, and merges their values into its process
+// environment. Values already in the environment win, so a file cannot replace
+// the credential, but it can set any other variable wrangler reads, such as
+// the API base URL.
+export const wranglerEnvFiles = (environment) => [
+  '.env',
+  '.env.local',
+  `.env.${environment}`,
+  `.env.${environment}.local`
+];
 // The artifact replaces the assets directory, so it must not be a place that
 // tools read configuration or code from.
 const REFUSED_ASSETS_ROOTS = new Set(['.wrangler', '.git', '.github', '.pipelines']);
@@ -497,6 +511,62 @@ export function configProblem({ file, text }) {
   return null;
 }
 
+const LOCKFILE = 'pnpm-lock.yaml';
+const WRANGLER_BINARY = ['node_modules', '.bin', 'wrangler'];
+const LOCKFILE_VERSION = /^lockfileVersion: '?9\.\d+'?$/;
+// A registry resolution: an integrity hash and nothing else. A directory,
+// git, tarball or any other resolution carries another key.
+const REGISTRY_RESOLUTION = /^\{integrity: [A-Za-z0-9]+-[A-Za-z0-9+/]+={0,2}\}$/;
+
+// Returns why a pnpm lockfile (version 9) is refused, or null: a
+// patchedDependencies section, a patched package, or a package whose
+// resolution is not a registry resolution with an integrity hash. It reads the
+// lines of the file without a YAML parser, because the guard runs with no
+// installed dependencies, and refuses whatever it cannot classify.
+export function lockfileProblem(text) {
+  if (/[\r\t]/.test(text)) return 'has a carriage return or a tab, which a lockfile does not';
+  const lines = text.split('\n');
+  if (!lines.some((line) => LOCKFILE_VERSION.test(line))) {
+    return 'is not a version 9 pnpm lockfile';
+  }
+  let section = '';
+  let entry = null;
+  let entries = 0;
+  const unresolved = () =>
+    entry === null ? null : `has the package ${show(entry)} with no resolution`;
+  for (const [index, line] of lines.entries()) {
+    if (line === '' || line.startsWith('#')) continue;
+    if (!line.startsWith(' ')) {
+      const key = /^([A-Za-z][A-Za-z0-9]*):/.exec(line);
+      if (!key) return `has a line that cannot be read (line ${index + 1})`;
+      if (section === 'packages' && entry !== null) return unresolved();
+      section = key[1];
+      if (section === 'patchedDependencies') return 'has a patchedDependencies section';
+      continue;
+    }
+    if (line.includes('patch_hash=')) return 'has a patched package';
+    if (section !== 'packages') continue;
+    const header = /^ {2}(\S.*):$/.exec(line);
+    if (header) {
+      if (entry !== null) return unresolved();
+      entry = header[1].replace(/^'(.*)'$/, '$1');
+      entries += 1;
+      continue;
+    }
+    if (/^ {2}\S/.test(line)) return `has a line that cannot be read (line ${index + 1})`;
+    const resolution = /^ {4}resolution: (.*)$/.exec(line);
+    if (resolution) {
+      if (entry === null || !REGISTRY_RESOLUTION.test(resolution[1])) {
+        return `has the package ${show(entry ?? '')} that does not resolve from the registry with an integrity hash`;
+      }
+      entry = null;
+    }
+  }
+  if (entry !== null) return unresolved();
+  if (entries === 0) return 'has no packages';
+  return null;
+}
+
 // The first symbolic link on the way from `root` down through `segments`, or
 // null. Stops at the first component that does not exist.
 function symlinkOnPath({ fs, root, segments }) {
@@ -518,6 +588,29 @@ export function checkConfig({ env, log, fs, cwd }) {
   if (!checkDirectories({ env, log, names: ['WORKING_DIRECTORY', 'ASSETS_DIRECTORY'] })) return 1;
   const workingDirectory = env.WORKING_DIRECTORY || '.';
   const assetsDirectory = env.ASSETS_DIRECTORY ?? '';
+  const wranglerEnvironment = env.WRANGLER_ENVIRONMENT ?? '';
+  if (!NAME_PATTERN.test(wranglerEnvironment)) {
+    log(
+      `::error::WRANGLER_ENVIRONMENT ${show(wranglerEnvironment)} is empty or not a valid ` +
+        'environment name.'
+    );
+    return 1;
+  }
+
+  // wrangler loads `.env` files from the directory it runs in.
+  for (const name of wranglerEnvFiles(wranglerEnvironment)) {
+    const file = [...segmentsOf(workingDirectory), name].join('/');
+    try {
+      fs.lstatSync(join(cwd, file));
+    } catch {
+      continue;
+    }
+    log(
+      `::error::${show(file)} exists; wrangler deploy would load it into its environment ` +
+        'alongside the credential. Remove it from the repository.'
+    );
+    return 1;
+  }
 
   // wrangler looks for its configuration in the working directory and every
   // directory above it, so the file checked below is the one it reads only
@@ -571,6 +664,36 @@ export function checkConfig({ env, log, fs, cwd }) {
     log(
       `::error::${file} ${problem}. wrangler would run it in the deploy step, which holds ` +
         'the credential; build the site in the build script instead.'
+    );
+    return 1;
+  }
+
+  // The install has already run, from this lockfile. What it holds decides
+  // which code the deploy step runs.
+  let lockfile;
+  try {
+    lockfile = fs.readFileSync(join(cwd, LOCKFILE), 'utf8');
+  } catch {
+    log(`::error::${LOCKFILE} cannot be read.`);
+    return 1;
+  }
+  const lockfileIssue = lockfileProblem(lockfile);
+  if (lockfileIssue) {
+    log(
+      `::error::${LOCKFILE} ${lockfileIssue}. The deploy step runs the installed dependencies, ` +
+        'so each must be a registry release with an integrity hash and none may be patched.'
+    );
+    return 1;
+  }
+
+  // The deploy step runs this file directly, without a package manager.
+  const binary = [...segmentsOf(workingDirectory), ...WRANGLER_BINARY].join('/');
+  try {
+    fs.lstatSync(join(cwd, binary));
+  } catch {
+    log(
+      `::error::${show(binary)} does not exist. Add wrangler as a devDependency of the package ` +
+        'in the working directory so the install creates it.'
     );
     return 1;
   }
