@@ -83,10 +83,11 @@ void describe('what counts as repository code', () => {
   const errorsFor = (command: string): string[] =>
     errorIds(check({ [WF]: workflow(`${runStep(`'${command}'`)}${runStep('npm publish')}`) }));
 
-  void it('a global tool install and a version print are not repository code', () => {
+  void it('an exact-version npm self-upgrade, corepack enable and a version print are not repository code', () => {
     for (const command of [
-      'npm install -g npm@latest',
-      'npm i -g npm@latest',
+      'npm install -g npm@11.5.1',
+      'npm i -g npm@11.5.1',
+      'corepack enable',
       'node --version',
       'node -v'
     ]) {

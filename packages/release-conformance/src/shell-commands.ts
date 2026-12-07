@@ -117,6 +117,11 @@ export interface ShellFacts {
   runnerSites: { runner: string; segment: string }[];
   /** A command nests wrappers deeper than the parser follows; it is treated as publishing and running code. */
   tooDeep?: boolean;
+  /**
+   * The one global change a publishing job may make: an npm self-upgrade at an exact version, or
+   * `corepack enable`. Any other global install runs the installed package's code and counts as code.
+   */
+  allowedGlobal?: boolean;
 }
 
 /**
@@ -224,6 +229,21 @@ const CODE_SUBCOMMANDS = new Set([
   'rebuild',
   'rb'
 ]);
+/** Subcommands that put a package on the machine's global path (or change one already there). */
+const GLOBAL_CHANGE_SUBCOMMANDS = new Set([
+  'install',
+  'i',
+  'add',
+  'install-test',
+  'it',
+  'update',
+  'up',
+  'upgrade',
+  'link',
+  'ln'
+]);
+/** An npm self-upgrade names npm at one exact version, so what installs is fixed and reviewable. */
+const EXACT_NPM_SELF_UPGRADE = /^npm@\d+\.\d+\.\d+$/;
 const CODE_SCRIPTS = /^(?:build|test|lint|prepublishOnly|prepublish|prepare|prepack)(?::.*)?$/;
 const RUN_SUBCOMMANDS = new Set(['run', 'run-script']);
 const EXEC_SUBCOMMANDS = new Set(['exec', 'dlx', 'x']);
@@ -593,6 +613,8 @@ const commandWords = (segment: string): string[] => {
   let overridden = false;
   while (index < raw.length) {
     const token = raw[index] ?? '';
+    // `corepack enable` is judged as itself (it only writes shims); other corepack words run the manager that follows.
+    if (token === 'corepack' && raw[index + 1] === 'enable') break;
     if (SHELL_KEYWORDS.has(token)) {
       index += 1;
       continue;
@@ -843,11 +865,15 @@ const classify = ({
   const inner = (next: string[]): ShellFacts =>
     next.length === 0 ? noFacts() : classify({ words: next, dirs, depth: depth + 1 });
   /** A command that always runs something: its own facts, with `runsOther` forced on. */
-  const alwaysRuns = (next: string[]): ShellFacts => ({ ...inner(next), runsOther: true });
+  const alwaysRuns = (next: string[]): ShellFacts => ({
+    ...inner(next),
+    runsOther: true,
+    allowedGlobal: false
+  });
   if (PACKAGE_MANAGERS.has(name)) {
     const facts = classifyManager({ manager: name, rest, dirs, depth });
     // A path-prefixed manager (`./tools/npm`) is repository code that only carries the manager's name.
-    return first.includes('/') ? { ...facts, runsOther: true } : facts;
+    return first.includes('/') ? { ...facts, runsOther: true, allowedGlobal: false } : facts;
   }
   if (BINARY_RUNNERS.has(name)) return classifyExec({ rest, dirs, depth, runner: name });
   if (name === 'changeset' || name === 'changesets' || CHANGESETS_CLI.test(first)) {
@@ -864,6 +890,8 @@ const classify = ({
   if (name === 'su' || name === 'script' || name === 'nix')
     return alwaysRuns(afterCommandFlag(rest));
   if (name === 'command' && (rest[0] === '-v' || rest[0] === '-V')) return noFacts();
+  if (name === 'corepack' && rest[0] === 'enable')
+    return { ...noFacts(), runsOther: true, allowedGlobal: true };
   if (WRAPPER_VALUE_FLAGS.has(name) || name === 'corepack') {
     const next = wrappedCommand({ name, rest });
     return next.length === 0
@@ -1103,11 +1131,24 @@ const classifyManagerWords = ({
       ...(runner === undefined ? {} : { runner })
     });
   }
-  if (sub === 'global') return facts;
+  // `yarn global add <package>` installs a package and runs its lifecycle scripts.
+  if (sub === 'global') {
+    facts.runsCode = true;
+    return facts;
+  }
+  // `pnpm fetch` downloads the lockfile's packages to the store ahead of an install.
+  if (manager === 'pnpm' && sub === 'fetch') {
+    facts.runsCode = true;
+    return facts;
+  }
+  if (global && GLOBAL_CHANGE_SUBCOMMANDS.has(sub)) {
+    if (manager === 'npm' && words.length === 2 && EXACT_NPM_SELF_UPGRADE.test(second ?? ''))
+      facts.allowedGlobal = true;
+    // Any other global install runs the installed package's own lifecycle scripts.
+    else facts.runsCode = true;
+    return facts;
+  }
   if (CODE_SUBCOMMANDS.has(sub) || CODE_SCRIPTS.test(sub)) {
-    // A global install runs the installed package's own lifecycle scripts, so the token can reach code
-    // (`runsOther` stays on); it installs none of the repository's dependencies, so `runsCode` stays off.
-    if (INSTALL_SUBCOMMANDS.has(sub) && global) return facts;
     facts.runsCode = true;
     // An install that reads neither lifecycle scripts nor (for pnpm) the pnpmfile cannot reach the token.
     // Only npm and pnpm are known to honour that; any other manager is never confined.
@@ -1613,6 +1654,7 @@ export const analyzeShell = ({
     if (trapHandlerIsRisky({ segment, functions })) found.runsOther = true;
     found.runsOtherCode =
       found.runsOther &&
+      found.allowedGlobal !== true &&
       !found.publishes &&
       !(
         publishingScript !== undefined &&
