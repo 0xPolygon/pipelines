@@ -14,11 +14,13 @@ name: Static deploy
 #           before the job starts. It builds nothing and runs nothing from the
 #           site's repository. It installs the wrangler this repository pins
 #           from this repository's own lockfile, with the pnpm and the Node
-#           this repository pins, copies the one wrangler configuration file
-#           out of a sparse checkout into a new directory,
-#           downloads the artifacts into it, and deploys from there with that
-#           wrangler. The directory holds only the configuration, the built
-#           assets and the bundled Worker, and no package.json or tsconfig.json
+#           this repository pins, writes a fresh wrangler.json from the
+#           settings of the site's configuration that pass an allow-list into
+#           a new directory, downloads the artifacts into it, and deploys from
+#           there with that wrangler. The site's own configuration is never
+#           given to wrangler. The directory holds only the fresh
+#           configuration, the built assets and the bundled Worker, and no
+#           package.json or tsconfig.json
 #           exists in it or above it. The Cloudflare credential is given to the
 #           deploy step only.
 #
@@ -155,8 +157,16 @@ jobs:
           check: build-env
           build-env: ${{ inputs.build_env }}
 
-      # Fails when the wrangler configuration has a custom build command, and
-      # says whether it names a Worker entry that has to be bundled.
+      # The wrangler this repository pins, installed from its own lockfile with
+      # no install script and no pnpmfile. The directory is its own pnpm
+      # workspace, so nothing from the site's repository is read. The guard
+      # takes its configuration parsers from this install.
+      - name: Install wrangler
+        working-directory: .pipelines/.github/actions/static-deploy-guard/wrangler
+        run: pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+
+      # Fails unless the wrangler configuration uses only settings a static site
+      # may use, and says whether it names a Worker entry that has to be bundled.
       - id: config
         uses: ./.pipelines/.github/actions/static-deploy-guard
         with:
@@ -170,14 +180,6 @@ jobs:
         env:
           BUILD_SCRIPT: ${{ inputs.build_script }}
         run: pnpm run "$BUILD_SCRIPT"
-
-      # The wrangler this repository pins, installed from its own lockfile
-      # with no install script and no pnpmfile. The directory is its own pnpm
-      # workspace, so nothing from the site's repository is read.
-      - name: Install wrangler
-        if: steps.config.outputs.has-main == 'true'
-        working-directory: .pipelines/.github/actions/static-deploy-guard/wrangler
-        run: pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
 
       # Bundles the Worker without deploying it. The bundle is the only thing
       # the deploy job takes from this step; it holds no credential.
@@ -214,10 +216,10 @@ jobs:
   deploy:
     # Holds the Cloudflare credential, so it runs nothing that comes from the
     # site's repository: no install, no build, no cache. It checks out only the
-    # wrangler configuration files and package.json, copies the one configuration
-    # file into a new directory under the runner's temporary directory, puts the
-    # artifacts there and deploys from that directory with the wrangler this
-    # repository pins. The pnpm and the Node that run it are pinned here too.
+    # wrangler configuration files and package.json, writes a fresh configuration
+    # from the settings that pass an allow-list into a new directory under the
+    # runner's temporary directory, puts the artifacts there and deploys from
+    # that directory with the wrangler this repository pins. The pnpm and the Node that run it are pinned here too.
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -279,7 +281,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .pipelines/.github/actions/static-deploy-guard/wrangler/.nvmrc
-          check-latest: true
+          check-latest: false
           package-manager-cache: false
 
       # The only install in this job: the wrangler this repository pins, from
@@ -290,7 +292,9 @@ jobs:
         run: pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
 
       # Fails unless the checkout holds exactly one wrangler configuration file
-      # with no custom build command, then copies that file into a new directory.
+      # that uses only settings a static site may use. Writes those settings, and
+      # nothing else, as a fresh wrangler.json in a new directory. The site's own
+      # file stays in the checkout and is never given to wrangler.
       - id: stage
         uses: ./.pipelines/.github/actions/static-deploy-guard
         with:
@@ -312,20 +316,22 @@ jobs:
           name: static-worker
           path: ${{ runner.temp }}/static-deploy-room/.worker-bundle
 
-      # Fails unless the directory holds only the configuration, the assets and
-      # the bundle, wrangler would load no .env file from it, and no
+      # Fails unless the directory holds only the fresh wrangler.json, the assets
+      # and a directory with only the bundle, wrangler would load no .env file
+      # from it, and no
       # package.json or tsconfig.json exists in it or in any directory above it.
       - id: room
         uses: ./.pipelines/.github/actions/static-deploy-guard
         with:
           check: room
           room-directory: ${{ runner.temp }}/static-deploy-room
+          has-main: ${{ steps.stage.outputs.has-main }}
           assets-directory: ${{ inputs.assets_directory }}
           wrangler-environment: ${{ inputs.wrangler_environment || inputs.environment }}
 
       # Runs the pinned wrangler by its absolute path, in the directory above,
-      # with that directory's configuration named explicitly. A bundled Worker
-      # is passed as the entry and is not bundled again. The Cloudflare
+      # with the fresh wrangler.json named explicitly as its only configuration.
+      # A bundled Worker is passed as the entry and is not bundled again. The Cloudflare
       # credential reaches this step and no other.
       - name: Deploy
         working-directory: ${{ runner.temp }}/static-deploy-room

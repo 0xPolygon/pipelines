@@ -61,7 +61,7 @@ system state automatically.
 |--------|---------|-------------------|
 | `actions/ci` | Checkout, install, lint, typecheck, test | No — pure shell |
 | `actions/check-dockerfile` | Pre-flight gate: resolve a changeset tag and report whether the package ships a Dockerfile | No — pure shell |
-| `actions/check-workspace-protocol` | Fail when a workspace package depends on a sibling through a plain version range instead of `workspace:` | No — dependency-free Node script |
+| `actions/check-workspace-protocol` | Fail when a workspace package depends on a sibling through a plain version range instead of `workspace:` | No — a Node script; its configuration parsers come from the pinned wrangler package's install |
 | `actions/docker-test` | Resolve service from tag, build image, start container, run tests, stop | No — pure shell |
 | `actions/npm-pack` | Pack every public workspace package whose version is not on npm into tarballs and write `manifest.json`; holds no publish credential | No — dependency-free Node script |
 | `actions/npm-publish-tarballs` | Publish the tarballs listed in `manifest.json` after checking each file's SHA-256 and the npm client version, then verify every publish by reading all versions back from the registry (staged publishing is not supported yet), so tags and GitHub Releases are created only after the version is readable from the registry; needs no checkout or install | No — dependency-free Node script |
@@ -71,7 +71,7 @@ system state automatically.
 | `actions/check-version-script` | When the version hook is enabled, fail unless the root `package.json` defines `ci:version` | No — dependency-free Node script |
 | `actions/check-release-head` | Report whether a release run with changesets pending has been replaced by a newer push to its branch, so it leaves the release PR alone | No — dependency-free Node script |
 | `actions/release-guard` | Fail unless the run is a push to the repository's default branch | No — dependency-free Node script |
-| `actions/static-deploy-guard` | Checks used by `apps-static-deploy.yml`: the run may deploy to the named environment (production only from the release tag `<name>@<version>`), the build-time values are well formed, the wrangler configuration has no custom build command, and the directory the deploy runs in holds only the configuration, the built site and the bundled Worker, with no `.env` file for wrangler to load and no `package.json` or `tsconfig.json` in it or above it | No — dependency-free Node script |
+| `actions/static-deploy-guard` | Checks used by `apps-static-deploy.yml`: the run may deploy to the named environment (production only from the release tag `<name>@<version>`), the build-time values are well formed, the wrangler configuration uses only settings a static site may use, and the directory the deploy runs in holds only a configuration the guard wrote from them, the built site and the bundled Worker, with no `.env` file for wrangler to load and no `package.json` or `tsconfig.json` in it or above it | No — dependency-free Node script |
 | `actions/check-release-tags` | Confirm the end state of a release run, read through the GitHub REST API: every package in `manifest.json` and every created tag has its git tag and, where a changelog applies, a GitHub Release. Created tags come from the `publishedPackages` output of `changesets/action` on 2.x (private packages included, validated strictly, never read from a local clone: `changeset tag` creates annotated tags that git refuses without a committer identity, and the CLI reports the tag either way) and from the tags file on 3.x; each must be on the remote at the run's commit. On `@changesets/cli` 3.x also every expected tag, and a package published in the run must be tagged at the run's commit | No — dependency-free Node script |
 | `actions/check-cli-major` | Fail unless the detected `@changesets/cli` major is exactly 2 or 3 (and, when given an `expected` major, equal to it), so an empty or unexpected detector output cannot select no arm | No — dependency-free Node script |
 | `actions/release-conformance` | Check a repository's npm release workflow files against the shared release standard; reads files only | Yes — ncc bundle |
@@ -396,9 +396,15 @@ it only skips the run in this repository and is always true in yours.
   install and run it are pinned by this repository too. A wrangler in your repository is for local development only:
   the deploy neither installs nor runs it, so your repository's `.npmrc`, `pnpm-workspace.yaml`, lockfile, pnpm, Node
   and wrangler version do not affect the deploy. The wrangler configuration must be exactly one of
-  `wrangler.toml`, `wrangler.json` or `wrangler.jsonc` in `working_directory`, and a regular file. It must not define
-  a custom build command: the workflow builds in its own job, and fails if wrangler is configured to build. The deploy
-  names that one file explicitly, so no other configuration, and no committed `.wrangler/deploy/config.json`, is read.
+  `wrangler.toml`, `wrangler.json` or `wrangler.jsonc` in `working_directory`, and a regular file. It may use only these
+  settings, at the top level and under each `env.<name>`: `name`, `main`, `compatibility_date`, `compatibility_flags`,
+  `placement` (`mode`, `hint`), `workers_dev`, `preview_urls`, `send_metrics`, `assets` (`directory`, `binding`,
+  `not_found_handling`, `html_handling`, `run_worker_first`), `routes`, `route`, `vars` and `observability`. The deploy
+  fails on any other setting (settings that name files, modules, rules, a build or a container among them), on a key defined
+  twice, on a file that does not parse, and when `assets.directory` is not `assets_directory`. The deploy does not give your
+  file to wrangler: it writes the settings that passed, without `main`, as a new `wrangler.json`, and names that file
+  explicitly, so no other configuration and no committed `.wrangler/deploy/config.json` is read. The configuration is read
+  with parsers that the pinned wrangler package installs.
 - **Worker entry.** When the configuration names a Worker entry (`main`, at the top level or for the environment that
   is deployed), the build job bundles it with the pinned wrangler, without deploying, and the deploy job deploys that
   bundle. The build job runs on the Node version of your `.nvmrc`, which must meet the pinned wrangler's requirement
@@ -406,10 +412,10 @@ it only skips the run in this repository and is always true in yours.
 - **What runs beside the credential.** The deploy job runs nothing from your repository: no install, no build and no
   script. It checks out only the wrangler configuration files of `working_directory` and the `package.json` of the released
   package, as exact paths built from the two inputs, and reads that `package.json` as data to check the release tag.
-  It copies the one configuration file into a new directory under the
+  It writes the new `wrangler.json` into a new directory under the
   runner's temporary directory, puts the built site and the bundled Worker there, and runs the pinned wrangler from
-  that directory with the configuration named explicitly. The job fails unless that directory holds only the
-  configuration, the built site and the bundle; when it holds a `.env` file that wrangler would load (`.env`,
+  that directory with that file named explicitly. The job fails unless that directory holds only the
+  new configuration, the built site and a directory that holds only the bundle; when it holds a `.env` file that wrangler would load (`.env`,
   `.env.local`, `.env.<wrangler environment>` or `.env.<wrangler environment>.local`); and when a `package.json` or
   `tsconfig.json` exists in it or in any directory above it, because wrangler reads them while it prepares the
   Worker. Review changes to the wrangler configuration as you review the workflow. `working_directory` and `package_directory`

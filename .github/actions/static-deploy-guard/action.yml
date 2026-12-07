@@ -2,13 +2,14 @@ name: Static deploy guard
 description: >
   Checks run by the static deploy workflow. `check: context` fails unless the
   run may deploy to the named environment. `check: build-env` validates the
-  build-time values and exports them. `check: config` (build job) fails when
-  the wrangler configuration has a custom build command. `check: stage-config`
-  (deploy job) copies the one wrangler configuration file from the sparse
-  checkout into a new directory. `check: room` (deploy job) fails unless that
-  directory holds only the configuration, the assets and the Worker bundle,
-  with no `.env` file wrangler would load and no package.json or tsconfig.json
-  in it or above it. Reads files only; nothing from the repository is executed.
+  build-time values and exports them. `check: config` (build job) fails unless
+  the wrangler configuration uses only settings a static site may use.
+  `check: stage-config` (deploy job) holds that configuration to the same list
+  and writes the settings that passed as a fresh wrangler.json in a new
+  directory. `check: room` (deploy job) fails unless that directory holds only
+  that file, the assets and the Worker bundle, with no `.env` file wrangler
+  would load and no package.json or tsconfig.json in it or above it. Reads
+  files only; nothing from the repository is executed.
 
 inputs:
   check:
@@ -36,6 +37,10 @@ inputs:
     description: Absolute path of the directory the deploy runs in.
     required: false
     default: ''
+  has-main:
+    description: "'true' when the configuration names a Worker entry, so the directory holds a bundle."
+    required: false
+    default: ''
   package-directory:
     description: Directory of the package whose release tag deploys production.
     required: false
@@ -59,7 +64,7 @@ inputs:
 
 outputs:
   config-file:
-    description: 'config, stage-config, room: name of the one wrangler configuration file.'
+    description: "config: name of the site's wrangler configuration file. stage-config, room: the file the deploy runs with."
     value: ${{ steps.guard.outputs.config-file }}
   has-main:
     description: "config, stage-config: 'true' when the configuration names a Worker entry."
@@ -84,6 +89,7 @@ runs:
         WORKING_DIRECTORY: ${{ inputs.working-directory }}
         REPO_DIRECTORY: ${{ inputs.repo-directory }}
         ROOM_DIRECTORY: ${{ inputs.room-directory }}
+        HAS_MAIN: ${{ inputs.has-main }}
         PACKAGE_DIRECTORY: ${{ inputs.package-directory }}
         ASSETS_DIRECTORY: ${{ inputs.assets-directory }}
         WRANGLER_ENVIRONMENT: ${{ inputs.wrangler-environment }}

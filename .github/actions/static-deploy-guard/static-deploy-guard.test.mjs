@@ -12,8 +12,14 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
-import { main, pathProblem, plainPathProblem, stripJsonc } from './static-deploy-guard.mjs';
+import { main, pathProblem, plainPathProblem } from './static-deploy-guard.mjs';
+import { checkWranglerConfig, loadParsers } from './wrangler-config.mjs';
+
+// The parsers come from the pinned package's install when the guard runs; here
+// they come from the repository's own install of the same exact versions.
+const parsersFrom = fileURLToPath(new URL('../../../package.json', import.meta.url));
 
 const roots = [];
 after(() => {
@@ -63,7 +69,8 @@ const run = ({ env, cwd = checkout(), newDelimiter }) => {
     env: { GITHUB_OUTPUT: outputFile, ...env },
     cwd,
     log: (l) => lines.push(l),
-    newDelimiter
+    newDelimiter,
+    parsersFrom
   });
   return { code, out: lines.join('\n'), outputs: readOutputs(outputFile) };
 };
@@ -543,108 +550,13 @@ describe('static deploy guard: config', () => {
     assert.equal(run({ env: config({ WORKING_DIRECTORY: 'apps' }), cwd }).code, 1);
   });
 
-  it('F2: fails on a [build] table, top level or under an environment', () => {
-    for (const text of [
-      `${ok}[build]\ncommand = "pnpm run build"\n`,
-      `${ok}[build.upload]\nformat = "x"\n`,
-      `${ok}[env.staging.build]\ncommand = "x"\n`,
-      `${ok}[ env . "staging" . build ]\ncommand = "x"\n`,
-      `${ok}[[build]]\ncommand = "x"\n`,
-      `${ok}["build"]\ncommand = "x"\n`,
-      `${ok}["\\u0062uild"]\ncommand = "x"\n`
-    ]) {
-      const { code, out } = run({ env: config(), cwd: toml(text) });
-      assert.equal(code, 1, text);
-      assert.match(out, /^::error::wrangler.toml sets ".*", a custom build command/);
-    }
-  });
-
-  it('F2: fails on build keys, dotted keys and inline tables', () => {
-    for (const text of [
-      `build = { command = "x" }\n${ok}`,
-      `build.command = "x"\n${ok}`,
-      `env.staging.build.command = "x"\n${ok}`,
-      `env = { staging = { build = { command = "x" } } }\n${ok}`,
-      `${ok}[env.staging]\nbuild = { command = "x" }\n`,
-      `${ok}[env.staging]\nbuild.command = "x"\n`,
-      `${ok}[env]\nstaging.build.command = "x"\n`,
-      `${ok}[env]\nstaging = {\n  build = { command = "x" },\n}\n`
-    ]) {
-      assert.equal(run({ env: config(), cwd: toml(text) }).code, 1, text);
-    }
-  });
-
-  it('F2: ignores comments and strings, and build keys in other tables', () => {
-    const text =
-      '# [build]\n' +
-      '#build = "x"\n' +
-      `${ok}` +
-      'compatibility_flags = [\n  "nodejs_compat", # build = "x"\n]\n' +
-      'note = """\n[build]\nbuild = "x"\n"""\n' +
-      "raw = '''\n[build]\n'''\n" +
-      'quoted = "[build] build = 1"\n' +
-      '[vars]\nbuild = "1"\nBUILD_ID = "x"\n' +
-      '[env.staging]\nname = "site-staging"\nvars = { build = "1" }\n' +
-      '[env.staging.vars]\nbuild = "1"\n' +
-      'when = 1979-05-27 07:32:00Z\n';
-    const { code, out } = run({ env: config(), cwd: toml(text) });
-    assert.equal(code, 0, out);
-  });
-
-  it('F2: keeps table context across multi-line strings', () => {
-    const text = `${ok}[vars]\nnote = """\n[other]\n"""\n[env.staging]\nbuild = "x"\n`;
-    assert.equal(run({ env: config(), cwd: toml(text) }).code, 1);
-    const escaped = `note = """a \\""" [vars] """\nbuild = "x"\n${ok}`;
-    assert.equal(run({ env: config(), cwd: toml(escaped) }).code, 1);
-  });
-
-  it('F2: fails when the TOML cannot be read', () => {
-    for (const text of [
-      `${ok}[build\n`,
-      'name = "unterminated\n',
-      'a = """\nopen\n',
-      'name site\n'
-    ]) {
-      const { code, out } = run({ env: config(), cwd: toml(text) });
-      assert.equal(code, 1, text);
-      assert.match(out, /cannot be read/);
-    }
-  });
-
-  it('F3: fails on a build key in wrangler.json, top level or under an environment', () => {
-    for (const text of [
-      '{"name":"s","build":{"command":"x"}}',
-      '{"name":"s","env":{"staging":{"build":{"command":"x"}}}}',
-      '{"name":"s","\\u0062uild":{}}',
-      '{"name":"s","build":null}'
-    ]) {
-      const { code, out } = run({ env: config(), cwd: checkout({ 'wrangler.json': text }) });
-      assert.equal(code, 1, text);
-      assert.match(out, /a custom build command/);
-    }
-  });
-
-  it('F3: reads JSONC comments and trailing commas', () => {
-    const text =
-      '{\n  // "build": {},\n  /* "build": {} */\n  "name": "s // not a comment",\n' +
-      '  "env": { "staging": { "vars": { "build": "1" }, }, },\n}\n';
-    const cwd = checkout({ 'wrangler.jsonc': text });
-    assert.equal(run({ env: config(), cwd }).code, 0);
-    const withBuild = text.replace('"name"', '"build": { "command": "x" },\n  "name"');
-    assert.equal(run({ env: config(), cwd: checkout({ 'wrangler.jsonc': withBuild }) }).code, 1);
-  });
-
-  it('F3: fails when the JSON does not parse or is not an object', () => {
-    for (const text of ['{ "name": ', '[]', '"x"', '{ /* open ']) {
-      const { code } = run({ env: config(), cwd: checkout({ 'wrangler.jsonc': text }) });
-      assert.equal(code, 1, text);
-    }
-  });
-
   it('F5: passes a plain configuration with no assets directory present', () => {
     const { code, out } = run({ env: config(), cwd: toml(ok) });
     assert.equal(code, 0);
-    assert.equal(out, 'Wrangler configuration ok: wrangler.toml has no custom build command');
+    assert.equal(
+      out,
+      'Wrangler configuration ok: wrangler.toml uses only settings a static site may use'
+    );
   });
 
   it('F6: reads only the working directory, whatever sits above it or a redirect beside it', () => {
@@ -668,37 +580,11 @@ describe('static deploy guard: config', () => {
     }
   });
 
-  // The sample a reviewer found: wrangler's parser ends the line comment at
-  // the lone carriage return, so `build` is a real key.
-  const loneCrSample =
-    '{\n  "name": "x", // note\r  "build": { "command": "echo pwned" },\n  "main": "a.js"\n}';
-
-  it('F8: a JSONC line comment ends at a carriage return', () => {
-    const parsed = JSON.parse(stripJsonc(loneCrSample));
-    assert.equal(Object.hasOwn(parsed, 'build'), true);
-    assert.equal(stripJsonc('// a\r\n1'), '\r\n1');
-  });
-
-  it('F8: fails on a carriage return not followed by a line feed', () => {
-    for (const [file, text] of [
-      ['wrangler.jsonc', loneCrSample],
-      ['wrangler.json', '{"name":"s",\r"main":"a.js"}'],
-      ['wrangler.toml', `# note\rbuild = "x"\n${ok}`],
-      ['wrangler.toml', `${ok}\r`]
-    ]) {
-      const { code, out } = run({ env: config(), cwd: checkout({ [file]: text }) });
-      assert.equal(code, 1, JSON.stringify(text));
-      assert.match(
-        out,
-        /^::error::wrangler\.(toml|json|jsonc) has a carriage return that is not followed by a line feed/
-      );
-    }
-  });
-
-  it('F8: accepts CRLF line endings', () => {
+  it('F8: accepts CRLF line endings, comments and a byte order mark', () => {
     for (const [file, text] of [
       ['wrangler.toml', `# note\r\n${ok.replaceAll('\n', '\r\n')}`],
-      ['wrangler.jsonc', '{\r\n  // note\r\n  "name": "s",\r\n}\r\n']
+      ['wrangler.jsonc', '{\r\n  // note\r\n  "name": "s",\r\n}\r\n'],
+      ['wrangler.json', String.fromCharCode(0xfeff) + '{"name":"s"}']
     ]) {
       const { code, out } = run({ env: config(), cwd: checkout({ [file]: text }) });
       assert.equal(code, 0, out);
@@ -737,11 +623,364 @@ describe('static deploy guard: config', () => {
       'dist',
       'public/.well-known'
     ]) {
+      const text = `name = "site"\n[assets]\ndirectory = "./${ASSETS_DIRECTORY}"\n`;
       for (const env of [config({ ASSETS_DIRECTORY }), context({ ASSETS_DIRECTORY })]) {
-        const { code, out } = run({ env, cwd: checkout({ ...site, 'wrangler.toml': ok }) });
+        const { code, out } = run({ env, cwd: checkout({ ...site, 'wrangler.toml': text }) });
         assert.equal(code, 0, `${env.CHECK} ${ASSETS_DIRECTORY}: ${out}`);
       }
     }
+  });
+});
+
+// The settings a static site may use, and what is written from them. Static
+// text, comments removed, of a real site's configuration.
+const siteToml = `name = "polygon-static"
+main = "worker/worker.ts"
+compatibility_date = "2026-06-24"
+placement = { mode = "smart" }
+workers_dev = false
+preview_urls = false
+send_metrics = false
+
+[assets]
+directory = "./dist"
+not_found_handling = "none"
+binding = "ASSETS"
+run_worker_first = true
+
+[env.staging]
+routes = [{ pattern = "static-staging.polygon.technology", custom_domain = true }]
+
+[env.production]
+routes = [{ pattern = "static.polygon.technology", custom_domain = true }]
+`;
+const siteEmitted = {
+  name: 'polygon-static',
+  compatibility_date: '2026-06-24',
+  placement: { mode: 'smart' },
+  workers_dev: false,
+  preview_urls: false,
+  send_metrics: false,
+  assets: {
+    directory: './dist',
+    binding: 'ASSETS',
+    not_found_handling: 'none',
+    run_worker_first: true
+  },
+  env: {
+    staging: {
+      routes: [{ pattern: 'static-staging.polygon.technology', custom_domain: true }]
+    },
+    production: {
+      routes: [{ pattern: 'static.polygon.technology', custom_domain: true }]
+    }
+  }
+};
+
+describe('static deploy guard: the allow-list', () => {
+  const parsers = loadParsers({ from: parsersFrom });
+  const check = (text, file = 'wrangler.toml', overrides = {}) =>
+    checkWranglerConfig({
+      file,
+      text,
+      parsers,
+      assetsDirectory: 'dist',
+      environment: 'staging',
+      allowMain: true,
+      ...overrides
+    });
+  const base = 'name = "site"\n[assets]\ndirectory = "./dist"\n';
+
+  it('A1: a real site configuration passes and is written without main', () => {
+    const { json, hasMain, error } = check(siteToml);
+    assert.equal(error, undefined);
+    assert.equal(hasMain, true);
+    assert.equal(json, `${JSON.stringify(siteEmitted, null, 2)}\n`);
+    assert.equal(Object.hasOwn(JSON.parse(json), 'main'), false);
+  });
+
+  it('A1: the same settings in JSON with comments are written the same way', () => {
+    const jsonc = `{
+      // comment
+      "name": "polygon-static",
+      "main": "worker/worker.ts",
+      "compatibility_date": "2026-06-24",
+      "placement": { "mode": "smart" },
+      "workers_dev": false,
+      "preview_urls": false,
+      "send_metrics": false,
+      "assets": {
+        "directory": "dist/",
+        "not_found_handling": "none",
+        "binding": "ASSETS",
+        "run_worker_first": true,
+      },
+      "env": {
+        "production": { "routes": [{ "pattern": "static.polygon.technology", "custom_domain": true }] },
+        "staging": { "routes": [{ "pattern": "static-staging.polygon.technology", "custom_domain": true }] },
+      },
+    }`;
+    const { json, error } = check(jsonc, 'wrangler.jsonc');
+    assert.equal(error, undefined);
+    assert.deepEqual(JSON.parse(json), siteEmitted);
+  });
+
+  it('A2: every setting on the list passes, at the top level and under an environment', () => {
+    const settings = {
+      name: 'x',
+      compatibility_date: '2026-01-01',
+      compatibility_flags: ['nodejs_compat'],
+      placement: { mode: 'smart', hint: 'weur' },
+      workers_dev: true,
+      preview_urls: false,
+      send_metrics: false,
+      routes: [
+        'example.com/*',
+        { pattern: 'a.example.com', custom_domain: true, zone_name: 'example.com', zone_id: 'z' }
+      ],
+      route: 'b.example.com/*',
+      vars: { A: 'x', B: 1, C: true, D: null, E: [1, 'a', { f: 2 }], G: { h: { i: 'j' } } },
+      observability: {
+        enabled: true,
+        head_sampling_rate: 0.5,
+        logs: { enabled: true, head_sampling_rate: 1, persist: true, invocation_logs: false }
+      },
+      assets: {
+        directory: './dist',
+        binding: 'ASSETS',
+        not_found_handling: '404-page',
+        html_handling: 'auto-trailing-slash',
+        run_worker_first: ['/api/*']
+      }
+    };
+    const document = {
+      main: 'w.ts',
+      ...settings,
+      env: { staging: { main: 'e.ts', ...settings }, other: { name: 'y' } }
+    };
+    const { json, error, hasMain } = check(JSON.stringify(document), 'wrangler.json');
+    assert.equal(error, undefined);
+    assert.equal(hasMain, true);
+    assert.deepEqual(JSON.parse(json), {
+      ...settings,
+      env: { staging: settings, other: { name: 'y' } }
+    });
+  });
+
+  const refused = [
+    ['text_blobs', '[text_blobs]\nT = "../outside/x.txt"\n', '{"text_blobs":{"T":"../x"}}'],
+    ['data_blobs', '[data_blobs]\nD = "../x.bin"\n', '{"data_blobs":{"D":"../x"}}'],
+    ['wasm_modules', '[wasm_modules]\nW = "../x.wasm"\n', '{"wasm_modules":{"W":"../x"}}'],
+    ['base_dir', 'base_dir = "../outside"\n', '{"base_dir":"../outside"}'],
+    [
+      'rules',
+      '[[rules]]\ntype = "Text"\nglobs = ["**/*"]\n',
+      '{"rules":[{"type":"Text","globs":["**/*"]}]}'
+    ],
+    [
+      'find_additional_modules',
+      'find_additional_modules = true\n',
+      '{"find_additional_modules":true}'
+    ],
+    [
+      'containers',
+      '[[containers]]\nclass_name = "C"\nimage = "./Dockerfile"\n',
+      '{"containers":[{"class_name":"C","image":"./Dockerfile"}]}'
+    ],
+    ['build', '[build]\ncommand = "pnpm run build"\n', '{"build":{"command":"x"}}'],
+    ['site', '[site]\nbucket = "./public"\n', '{"site":{"bucket":"./public"}}'],
+    ['tsconfig', 'tsconfig = "../tsconfig.json"\n', '{"tsconfig":"../tsconfig.json"}'],
+    ['alias', '[alias]\nfoo = "../bar.js"\n', '{"alias":{"foo":"../bar.js"}}'],
+    ['an unknown setting', 'something_new = 1\n', '{"something_new":1}'],
+    ['$schema', '', '{"$schema":"node_modules/wrangler/config-schema.json"}'],
+    [
+      'd1_databases',
+      '[[d1_databases]]\nbinding = "DB"\nmigrations_dir = "../m"\n',
+      '{"d1_databases":[{"binding":"DB"}]}'
+    ],
+    ['define', '[define]\nX = "1"\n', '{"define":{"X":"1"}}'],
+    ['no_bundle', 'no_bundle = false\n', '{"no_bundle":false}'],
+    ['upload_source_maps', 'upload_source_maps = true\n', '{"upload_source_maps":true}']
+  ];
+
+  it('A3: each setting that names a file, a rule, a build or a container is refused, at every level', () => {
+    for (const [name, tomlText, jsonText] of refused) {
+      const cases = [];
+      if (tomlText !== '') {
+        cases.push([
+          'wrangler.toml',
+          tomlText.startsWith('[')
+            ? `${base}${tomlText}`
+            : `name = "site"\n${tomlText}[assets]\ndirectory = "./dist"\n`
+        ]);
+        const scoped = tomlText.startsWith('[')
+          ? tomlText.replace(/^(\[\[?)/gm, '$1env.staging.')
+          : `[env.staging]\n${tomlText}`;
+        cases.push(['wrangler.toml', `${base}${scoped}`]);
+      }
+      cases.push(['wrangler.json', jsonText.replace(/^\{/, '{"name":"s",')]);
+      cases.push(['wrangler.json', `{"name":"s","env":{"staging":${jsonText}}}`]);
+      cases.push(['wrangler.json', `{"name":"s","env":{"other":${jsonText}}}`]);
+      for (const [file, text] of cases) {
+        const { error } = check(text, file);
+        assert.match(
+          error ?? '',
+          /^wrangler\.(toml|json) (env\.(staging|other)\.)?[a-z_$0-9]+ is not a setting a static site may use$/,
+          `${name}: ${text}`
+        );
+      }
+    }
+  });
+
+  it('A3: the refusal names the setting', () => {
+    assert.match(
+      check(`${base}[build]\ncommand = "x"\n`).error,
+      /^wrangler\.toml build is not a setting a static site may use$/
+    );
+    assert.match(
+      check('{"name":"s","env":{"staging":{"rules":[]}}}', 'wrangler.json').error,
+      /^wrangler\.json env\.staging\.rules is not a setting a static site may use$/
+    );
+    assert.match(check(`${base}[assets.extra]\nx = 1\n`).error, /assets\.extra is not a setting/);
+    assert.match(
+      check(`name = "s"\n[placement]\nregion = "x"\n`).error,
+      /placement\.region is not a setting/
+    );
+  });
+
+  it('A4: a key defined twice is refused, in TOML and in JSON, at any depth', () => {
+    for (const [file, text] of [
+      ['wrangler.toml', 'name = "a"\nname = "b"\n'],
+      ['wrangler.toml', `${base}[assets]\nbinding = "X"\n`],
+      ['wrangler.toml', 'name = "a"\n[env.staging]\nname = "b"\n[env.staging]\nname = "c"\n'],
+      ['wrangler.toml', 'a.b = 1\n[a]\nb = 2\n'],
+      ['wrangler.json', '{"name":"a","name":"b"}'],
+      ['wrangler.jsonc', '{"name":"a", /* c */ "name":"a"}'],
+      ['wrangler.json', '{"name":"s","assets":{"directory":"dist","directory":"dist"}}'],
+      ['wrangler.json', '{"name":"s","env":{"staging":{"name":"a"},"staging":{"name":"b"}}}'],
+      ['wrangler.json', '{"name":"s","vars":{"A":1,"A":2}}']
+    ]) {
+      const { error } = check(text, file);
+      assert.ok(error, text);
+    }
+    assert.match(check('{"name":"a","name":"b"}', 'wrangler.json').error, /name is defined twice/);
+  });
+
+  it('A5: a document that does not parse is refused', () => {
+    for (const [file, text] of [
+      ['wrangler.toml', 'name = "unterminated\n'],
+      ['wrangler.toml', 'name site\n'],
+      ['wrangler.toml', 'a = """\nopen\n'],
+      ['wrangler.toml', '# x\rbuild = "x"\n'],
+      ['wrangler.json', '{ "name": '],
+      ['wrangler.json', '[]'],
+      ['wrangler.json', '"x"'],
+      ['wrangler.json', ''],
+      ['wrangler.json', '{"name":"a"} {"name":"b"}'],
+      ['wrangler.jsonc', '{ /* open ']
+    ]) {
+      assert.ok(check(text, file).error, JSON.stringify(text));
+    }
+  });
+
+  it('A6: a value of the wrong type or that is not plain data is refused', () => {
+    for (const [file, text] of [
+      ['wrangler.toml', 'name = 1\n'],
+      ['wrangler.toml', 'workers_dev = "yes"\n'],
+      ['wrangler.toml', 'compatibility_flags = [1]\n'],
+      ['wrangler.toml', 'vars = { D = 1979-05-27T07:32:00Z }\n'],
+      ['wrangler.toml', 'placement = "smart"\n'],
+      ['wrangler.toml', 'routes = "a"\n'],
+      ['wrangler.toml', 'assets = "dist"\n'],
+      ['wrangler.toml', 'env = []\n'],
+      ['wrangler.json', '{"vars":[]}'],
+      ['wrangler.json', '{"env":{"a":{"env":{"b":{}}}}}'],
+      ['wrangler.json', '{"observability":{"logs":{"x":1}}}'],
+      ['wrangler.json', '{"routes":[{"pattern":"a","extra":1}]}'],
+      ['wrangler.json', '{"assets":{"run_worker_first":"yes","directory":"dist"}}']
+    ]) {
+      assert.ok(check(text, file).error, text);
+    }
+  });
+
+  it('A7: assets.directory must be the assets_directory input, top level or under an environment', () => {
+    for (const directory of ['../outside', '/etc', 'other', 'dist/..', './dist/x', 'dis']) {
+      for (const text of [
+        `{"assets":{"directory":${JSON.stringify(directory)}}}`,
+        `{"env":{"staging":{"assets":{"directory":${JSON.stringify(directory)}}}}}`
+      ]) {
+        const { error } = check(text, 'wrangler.json');
+        assert.match(error ?? '', /is ".*", not the assets_directory input "dist"/, text);
+      }
+    }
+    for (const directory of ['dist', './dist', 'dist/', './dist/', '././dist']) {
+      const { json, error } = check(
+        `{"assets":{"directory":${JSON.stringify(directory)}}}`,
+        'wrangler.json'
+      );
+      assert.equal(error, undefined, directory);
+      assert.equal(JSON.parse(json).assets.directory, './dist');
+    }
+  });
+
+  it('A8: main is read to know whether a Worker is configured, and is never written', () => {
+    const cases = [
+      ['name = "s"\nmain = "w.ts"\n', 'staging', true],
+      ['name = "s"\n[env.staging]\nmain = "w.ts"\n', 'staging', true],
+      ['name = "s"\n[env.production]\nmain = "w.ts"\n', 'staging', false],
+      ['name = "s"\n[env.production]\nmain = "w.ts"\n', 'production', true],
+      ['name = "s"\n[vars]\nmain = "w.ts"\n', 'staging', false],
+      ['name = "s"\n', 'staging', false]
+    ];
+    for (const [text, environment, expected] of cases) {
+      const { json, hasMain, error } = check(text, 'wrangler.toml', { environment });
+      assert.equal(error, undefined, text);
+      assert.equal(hasMain, expected, `${text} ${environment}`);
+      const written = JSON.parse(json);
+      assert.equal(Object.hasOwn(written, 'main'), false);
+      for (const scoped of Object.values(written.env ?? {})) {
+        assert.equal(Object.hasOwn(scoped, 'main'), false);
+      }
+    }
+  });
+
+  it('A9: a configuration with main is refused when main is not allowed (the deploy directory)', () => {
+    const { error } = check('{"name":"s","main":"w.js"}', 'wrangler.json', { allowMain: false });
+    assert.match(error, /main is not written to the deploy configuration/);
+  });
+
+  it('A10: the parsers are the exact versions the pinned package names', () => {
+    const read = (path) => JSON.parse(readFileSync(path, 'utf8'));
+    const pinned = read(new URL('./wrangler/package.json', import.meta.url)).dependencies;
+    const root = read(new URL('../../../package.json', import.meta.url)).devDependencies;
+    for (const name of ['smol-toml', 'jsonc-parser']) {
+      assert.match(
+        pinned[name],
+        /^\d+\.\d+\.\d+$/,
+        `${name} is pinned exactly in the pinned package`
+      );
+      assert.equal(root[name], pinned[name], `${name} is the same version in both`);
+    }
+    assert.match(pinned.wrangler, /^\d+\.\d+\.\d+$/);
+  });
+
+  it('A11: the parsers cannot be loaded from a place that does not hold them', () => {
+    assert.throws(() => loadParsers({ from: join(scratch(), 'package.json') }));
+    const lines = [];
+    const code = main({
+      env: {
+        CHECK: 'config',
+        WORKING_DIRECTORY: '.',
+        ASSETS_DIRECTORY: 'dist',
+        WRANGLER_ENVIRONMENT: 'staging',
+        GITHUB_OUTPUT: join(scratch(), 'o')
+      },
+      cwd: checkout({ 'wrangler.toml': base }),
+      log: (l) => lines.push(l),
+      parsersFrom: join(scratch(), 'package.json')
+    });
+    assert.equal(code, 1);
+    assert.match(lines.join('\n'), /the configuration parsers cannot be loaded/);
   });
 });
 
@@ -784,7 +1023,6 @@ describe('static deploy guard: config outputs and links', () => {
       ['wrangler.toml', 'name = "s"\n[assets]\ndirectory = "./dist"\n'],
       ['wrangler.toml', 'name = "s"\n[env.production]\nmain = "w.ts"\n'],
       ['wrangler.toml', 'name = "s"\n[vars]\nmain = "w.ts"\n'],
-      ['wrangler.toml', 'name = "s"\n[assets]\nmain = "x"\n'],
       ['wrangler.json', '{"env":{"production":{"main":"w.ts"}}}'],
       ['wrangler.json', '{"vars":{"main":"w.ts"}}']
     ]) {
@@ -817,15 +1055,30 @@ describe('static deploy guard: config outputs and links', () => {
   it('M3: fails when GITHUB_OUTPUT is not set', () => {
     const lines = [];
     const cwd = checkout({ 'wrangler.toml': 'name = "s"\n' });
-    const code = main({ env: config(), cwd, log: (l) => lines.push(l) });
+    const code = main({ env: config(), cwd, log: (l) => lines.push(l), parsersFrom });
     assert.equal(code, 1);
     assert.match(lines.join('\n'), /GITHUB_OUTPUT is not set/);
+  });
+
+  it('M4: a setting off the list fails the build job check as it does the deploy job', () => {
+    for (const text of [
+      'name = "s"\n[build]\ncommand = "x"\n',
+      'name = "s"\nbase_dir = "../x"\n'
+    ]) {
+      const { code, out } = run({ env: config(), cwd: checkout({ 'wrangler.toml': text }) });
+      assert.equal(code, 1, text);
+      assert.match(
+        out,
+        /^::error::wrangler\.toml (build|base_dir) is not a setting a static site may use$/
+      );
+    }
   });
 });
 
 describe('static deploy guard: stage-config', () => {
   const assetsOnly = 'name = "site"\n[assets]\ndirectory = "./dist"\n';
   const withMain = 'name = "site"\nmain = "worker/worker.ts"\n[assets]\ndirectory = "./dist"\n';
+  const assetsOnlyEmitted = `${JSON.stringify({ name: 'site', assets: { directory: './dist' } }, null, 2)}\n`;
   const stage = (room, overrides = {}) => ({
     CHECK: 'stage-config',
     REPO_DIRECTORY: 'repo',
@@ -837,9 +1090,9 @@ describe('static deploy guard: stage-config', () => {
   });
   const newRoom = () => join(scratch(), 'room');
 
-  it('S1: copies the configuration, and nothing else, into a new directory', () => {
+  it('S1: writes a fresh wrangler.json, and nothing else, into a new directory', () => {
     const cwd = checkout({
-      'repo/wrangler.jsonc': '{"name":"s","main":"w.ts"}\n',
+      'repo/wrangler.jsonc': '{"name":"s","main":"w.ts","vars":{"A":"1"}}\n',
       'repo/package.json': '{}',
       'repo/.env': 'A=1',
       'repo/node_modules/.bin/wrangler': '#!/bin/sh\n'
@@ -847,12 +1100,33 @@ describe('static deploy guard: stage-config', () => {
     const room = newRoom();
     const { code, out, outputs } = run({ env: stage(room), cwd });
     assert.equal(code, 0, out);
-    assert.deepEqual(readdirSync(room), ['wrangler.jsonc']);
+    assert.deepEqual(readdirSync(room), ['wrangler.json']);
     assert.equal(
-      readFileSync(join(room, 'wrangler.jsonc'), 'utf8'),
-      '{"name":"s","main":"w.ts"}\n'
+      readFileSync(join(room, 'wrangler.json'), 'utf8'),
+      `${JSON.stringify({ name: 's', vars: { A: '1' } }, null, 2)}\n`
     );
-    assert.equal(outputs['config-file'], 'wrangler.jsonc');
+    assert.equal(outputs['config-file'], 'wrangler.json');
+    assert.equal(outputs['has-main'], 'true');
+  });
+
+  it('S1: the original configuration is left where it was, and its bytes are not copied', () => {
+    const text = `# a comment that must not travel\n${withMain}`;
+    const cwd = checkout({ 'repo/wrangler.toml': text });
+    const room = newRoom();
+    assert.equal(run({ env: stage(room), cwd }).code, 0);
+    assert.equal(readFileSync(join(cwd, 'repo/wrangler.toml'), 'utf8'), text);
+    assert.doesNotMatch(readFileSync(join(room, 'wrangler.json'), 'utf8'), /comment|main|worker/);
+  });
+
+  it('S1: a real site configuration is written as the expected JSON', () => {
+    const cwd = checkout({ 'repo/wrangler.toml': siteToml });
+    const room = newRoom();
+    const { code, out, outputs } = run({ env: stage(room), cwd });
+    assert.equal(code, 0, out);
+    assert.equal(
+      readFileSync(join(room, 'wrangler.json'), 'utf8'),
+      `${JSON.stringify(siteEmitted, null, 2)}\n`
+    );
     assert.equal(outputs['has-main'], 'true');
   });
 
@@ -864,7 +1138,7 @@ describe('static deploy guard: stage-config', () => {
     const room = newRoom();
     const { code, outputs } = run({ env: stage(room, { WORKING_DIRECTORY: 'apps/site' }), cwd });
     assert.equal(code, 0);
-    assert.equal(readFileSync(join(room, 'wrangler.toml'), 'utf8'), assetsOnly);
+    assert.equal(readFileSync(join(room, 'wrangler.json'), 'utf8'), assetsOnlyEmitted);
     assert.equal(outputs['has-main'], 'false');
   });
 
@@ -877,7 +1151,7 @@ describe('static deploy guard: stage-config', () => {
     assert.deepEqual(readdirSync(room), ['keep.txt']);
   });
 
-  it('S3: fails on no configuration, two, a custom build command, a link or a directory', () => {
+  it('S3: fails on no configuration, two, a setting off the list, a link or a directory, and makes no directory', () => {
     const target = checkout({ 'real.toml': assetsOnly });
     const linked = checkout();
     mkdirSync(join(linked, 'repo'));
@@ -886,6 +1160,9 @@ describe('static deploy guard: stage-config', () => {
       { 'repo/package.json': '{}' },
       { 'repo/wrangler.toml': assetsOnly, 'repo/wrangler.json': '{}' },
       { 'repo/wrangler.toml': assetsOnly + '[build]\ncommand = "x"\n' },
+      { 'repo/wrangler.toml': assetsOnly + 'base_dir = "../x"\n' },
+      { 'repo/wrangler.toml': 'name = "s"\n[assets]\ndirectory = "../other"\n' },
+      { 'repo/wrangler.toml': 'name = "a"\nname = "b"\n' },
       { 'repo/wrangler.toml/x': 'a' }
     ].map((files) => checkout(files));
     for (const cwd of [...cases, linked]) {
@@ -895,20 +1172,6 @@ describe('static deploy guard: stage-config', () => {
       assert.match(out, /^::error::/);
       assert.deepEqual(readdirSync(join(room, '..')), [], 'no directory is made on failure');
     }
-  });
-
-  it('S5: a redirect or a configuration above the working directory is never copied', () => {
-    const cwd = checkout({
-      'repo/apps/site/wrangler.toml': assetsOnly,
-      'repo/apps/wrangler.json': '{"build":{"command":"x"}}',
-      'repo/wrangler.jsonc': '{}',
-      'repo/.wrangler/deploy/config.json': '{"configPath":"../x.json"}',
-      'repo/apps/site/.wrangler/deploy/config.json': '{}'
-    });
-    const room = newRoom();
-    const { code, out } = run({ env: stage(room, { WORKING_DIRECTORY: 'apps/site' }), cwd });
-    assert.equal(code, 0, out);
-    assert.deepEqual(readdirSync(room), ['wrangler.toml']);
   });
 
   it('S4: fails on a relative or empty room, a repository directory outside the workspace, and a bad environment', () => {
@@ -925,15 +1188,28 @@ describe('static deploy guard: stage-config', () => {
       assert.equal(run({ env, cwd }).code, 1, JSON.stringify(overrides));
     }
   });
+
+  it('S5: a redirect or a configuration above the working directory is never read or written', () => {
+    const cwd = checkout({
+      'repo/apps/site/wrangler.toml': assetsOnly,
+      'repo/apps/wrangler.json': '{"build":{"command":"x"}}',
+      'repo/wrangler.jsonc': '{}',
+      'repo/.wrangler/deploy/config.json': '{"configPath":"../x.json"}',
+      'repo/apps/site/.wrangler/deploy/config.json': '{}'
+    });
+    const room = newRoom();
+    const { code, out } = run({ env: stage(room, { WORKING_DIRECTORY: 'apps/site' }), cwd });
+    assert.equal(code, 0, out);
+    assert.deepEqual(readdirSync(room), ['wrangler.json']);
+  });
 });
 
 describe('static deploy guard: room', () => {
-  const assetsOnly = 'name = "site"\n[assets]\ndirectory = "./dist"\n';
-  const withMain = 'name = "site"\nmain = "worker/worker.ts"\n[assets]\ndirectory = "./dist"\n';
-  const site = { 'wrangler.toml': assetsOnly, 'dist/index.html': '<html></html>' };
+  const emit = (settings) => `${JSON.stringify(settings, null, 2)}\n`;
+  const siteJson = emit({ name: 'site', assets: { directory: './dist' } });
+  const site = { 'wrangler.json': siteJson, 'dist/index.html': '<html></html>' };
   const worker = {
-    'wrangler.toml': withMain,
-    'dist/index.html': '<html></html>',
+    ...site,
     '.worker-bundle/worker.js': 'export default {}',
     '.worker-bundle/worker.js.map': '{}',
     '.worker-bundle/README.md': 'x'
@@ -960,34 +1236,91 @@ describe('static deploy guard: room', () => {
     ROOM_DIRECTORY: dir,
     ASSETS_DIRECTORY: 'dist',
     WRANGLER_ENVIRONMENT: 'staging',
+    HAS_MAIN: 'false',
     ...overrides
   });
+  const withBundle = (dir, overrides = {}) => env(dir, { HAS_MAIN: 'true', ...overrides });
   const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
   it('R1: passes an assets-only directory and exports no bundle entry', () => {
     const { code, out, outputs } = run({ env: env(room(site).dir) });
     assert.equal(code, 0, out);
-    assert.equal(outputs['config-file'], 'wrangler.toml');
+    assert.equal(outputs['config-file'], 'wrangler.json');
     assert.equal(outputs['bundle-entry'], '');
   });
 
   it('R1: passes a directory with a bundled Worker and exports its entry', () => {
-    const { code, out, outputs } = run({ env: env(room(worker).dir) });
+    const { code, out, outputs } = run({ env: withBundle(room(worker).dir) });
     assert.equal(code, 0, out);
     assert.equal(outputs['bundle-entry'], '.worker-bundle/worker.js');
   });
 
   it('R1: accepts a nested assets directory and an .mjs entry', () => {
     const files = {
-      ...without(worker, 'dist/index.html', '.worker-bundle/worker.js'),
+      ...without(
+        worker,
+        'dist/index.html',
+        '.worker-bundle/worker.js',
+        '.worker-bundle/worker.js.map'
+      ),
+      'wrangler.json': emit({ name: 'site', assets: { directory: './build/client' } }),
       'build/client/index.html': 'x',
       '.worker-bundle/index.mjs': 'export default {}'
     };
     const { code, out, outputs } = run({
-      env: env(room(files).dir, { ASSETS_DIRECTORY: 'build/client' })
+      env: withBundle(room(files).dir, { ASSETS_DIRECTORY: 'build/client' })
     });
     assert.equal(code, 0, out);
     assert.equal(outputs['bundle-entry'], '.worker-bundle/index.mjs');
+  });
+
+  it('G1: the configuration must be exactly what the guard writes: a setting off the list, a comment, another name or other formatting fails', () => {
+    for (const [files, pattern] of [
+      [{ 'wrangler.json': emit({ name: 's', build: { command: 'x' } }) }, /build is not a setting/],
+      [{ 'wrangler.json': emit({ name: 's', base_dir: '../x' }) }, /base_dir is not a setting/],
+      [{ 'wrangler.json': emit({ name: 's', main: 'w.js' }) }, /main is not written/],
+      [
+        { 'wrangler.json': emit({ name: 's', text_blobs: { T: '../x' } }) },
+        /text_blobs is not a setting/
+      ],
+      [
+        { 'wrangler.json': emit({ name: 's', assets: { directory: '../x' } }) },
+        /not the assets_directory input/
+      ],
+      [{ 'wrangler.json': '// c\n' + siteJson }, /not the one the guard wrote/],
+      [{ 'wrangler.json': siteJson.replace(/\n$/, '') }, /not the one the guard wrote/],
+      [
+        {
+          'wrangler.json': JSON.stringify({ name: 'site', assets: { directory: './dist' } }) + '\n'
+        },
+        /not the one the guard wrote/
+      ],
+      [
+        { 'wrangler.json': emit({ assets: { directory: './dist' }, name: 'site' }) },
+        /not the one the guard wrote/
+      ],
+      [{ 'wrangler.json': '{"name":"a","name":"b"}\n' }, /name is defined twice/],
+      [{ 'wrangler.jsonc': siteJson }, /not the one the guard wrote/],
+      [
+        { 'wrangler.toml': 'name = "site"\n[assets]\ndirectory = "./dist"\n' },
+        /not the one the guard wrote/
+      ]
+    ]) {
+      const dir = room({ ...without(site, 'wrangler.json'), ...files }).dir;
+      const { code, out } = run({ env: env(dir) });
+      assert.equal(code, 1, JSON.stringify(files));
+      assert.match(out, pattern, JSON.stringify(files));
+    }
+  });
+
+  it('G1: fails when HAS_MAIN is missing or not true or false', () => {
+    const { dir } = room(site);
+    for (const HAS_MAIN of ['', 'yes', 'True']) {
+      assert.match(run({ env: env(dir, { HAS_MAIN }) }).out, /^::error::HAS_MAIN/);
+    }
+    const unset = env(dir);
+    delete unset.HAS_MAIN;
+    assert.equal(run({ env: unset }).code, 1);
   });
 
   it('E1: fails when a .env file wrangler would load is present, whichever it is', () => {
@@ -1040,7 +1373,9 @@ describe('static deploy guard: room', () => {
       { 'node_modules/x/index.js': 'x' },
       { '.env.example': 'A=' },
       { '.dev.vars': 'A=1' },
-      { 'wrangler.json': '{}' }
+      { 'wrangler.toml': 'name = "x"\n' },
+      { '.wrangler/deploy/config.json': '{"configPath":"../x.json"}' },
+      { '.wrangler/state/x': 'a' }
     ]) {
       const { code, out } = run({ env: env(room({ ...site, ...extra }).dir) });
       assert.equal(code, 1, JSON.stringify(extra));
@@ -1049,26 +1384,26 @@ describe('static deploy guard: room', () => {
   });
 
   it('D1: names what is unexpected and what is missing', () => {
-    const { out } = run({ env: env(room({ 'wrangler.toml': assetsOnly, 'extra.txt': 'x' }).dir) });
+    const { out } = run({ env: env(room({ 'wrangler.json': siteJson, 'extra.txt': 'x' }).dir) });
     assert.match(out, /unexpected: \["extra\.txt"\], missing: \["dist"\]/);
   });
 
   it('D1: a bundle directory without a configured Worker, or a Worker without its bundle, fails', () => {
     const unwanted = room({ ...site, '.worker-bundle/worker.js': 'x' });
     assert.match(run({ env: env(unwanted.dir) }).out, /unexpected: \["\.worker-bundle"\]/);
-    const missing = room({ 'wrangler.toml': withMain, 'dist/index.html': 'x' });
-    assert.match(run({ env: env(missing.dir) }).out, /missing: \["\.worker-bundle"\]/);
+    const missing = room(site);
+    assert.match(run({ env: withBundle(missing.dir) }).out, /missing: \["\.worker-bundle"\]/);
   });
 
   it('D1: fails when the assets directory is a link or a file', () => {
     const outside = checkout({ 'index.html': 'x' });
-    const linked = room({ 'wrangler.toml': assetsOnly });
+    const linked = room({ 'wrangler.json': siteJson });
     symlinkSync(outside, join(linked.dir, 'dist'));
     assert.match(
       run({ env: env(linked.dir) }).out,
       /"dist" in the deploy directory is not a plain directory/
     );
-    const file = room({ 'wrangler.toml': assetsOnly, dist: 'not a directory' });
+    const file = room({ 'wrangler.json': siteJson, dist: 'not a directory' });
     assert.equal(run({ env: env(file.dir) }).code, 1);
   });
 
@@ -1081,8 +1416,11 @@ describe('static deploy guard: room', () => {
       [['x;y.js'], '"x;y.js"']
     ]) {
       const bundle = Object.fromEntries(names.map((name) => [`.worker-bundle/${name}`, 'x']));
-      const files = { ...without(worker, '.worker-bundle/worker.js'), ...bundle };
-      const { code, out } = run({ env: env(room(files).dir) });
+      const files = {
+        ...without(worker, '.worker-bundle/worker.js', '.worker-bundle/worker.js.map'),
+        ...bundle
+      };
+      const { code, out } = run({ env: withBundle(room(files).dir) });
       assert.equal(code, 1, names.join());
       assert.match(
         out,
@@ -1091,13 +1429,30 @@ describe('static deploy guard: room', () => {
     }
   });
 
-  it('B1: fails when a bundle entry is a link or a directory is inside the bundle', () => {
+  it('B1: the bundle directory holds the bundle and nothing else', () => {
+    for (const extra of [
+      '.worker-bundle/data.txt',
+      '.worker-bundle/other.wasm',
+      '.worker-bundle/worker.js.map.bak',
+      '.worker-bundle/package.json.txt',
+      '.worker-bundle/sub/x.js'
+    ]) {
+      const { code, out } = run({ env: withBundle(room({ ...worker, [extra]: 'x' }).dir) });
+      assert.equal(code, 1, extra);
+      assert.match(out, /is not part of the bundle, or not a regular file/);
+    }
+    const mapOnly = room(without(worker, '.worker-bundle/README.md'));
+    assert.equal(run({ env: withBundle(mapOnly.dir) }).code, 0);
+  });
+
+  it('B1: fails when a bundle entry is a link', () => {
     const outside = checkout({ 'real.js': 'x' });
     const linked = room(without(worker, '.worker-bundle/worker.js'));
     symlinkSync(join(outside, 'real.js'), join(linked.dir, '.worker-bundle/worker.js'));
-    assert.match(run({ env: env(linked.dir) }).out, /is not a regular file/);
-    const nested = room({ ...worker, '.worker-bundle/chunks/a.js': 'x' });
-    assert.match(run({ env: env(nested.dir) }).out, /is not a regular file/);
+    assert.match(
+      run({ env: withBundle(linked.dir) }).out,
+      /is not part of the bundle, or not a regular file/
+    );
   });
 
   it('A1: fails when a package.json or tsconfig.json exists in a directory above', () => {
@@ -1127,10 +1482,13 @@ describe('static deploy guard: room', () => {
   it('A1: fails when the bundle directory holds a package.json or tsconfig.json', () => {
     for (const name of ['package.json', 'tsconfig.json']) {
       const { code, out } = run({
-        env: env(room({ ...worker, [`.worker-bundle/${name}`]: '{}' }).dir)
+        env: withBundle(room({ ...worker, [`.worker-bundle/${name}`]: '{}' }).dir)
       });
       assert.equal(code, 1, name);
-      assert.match(out, new RegExp(`worker-bundle/${escape(name)}" exists`));
+      assert.match(
+        out,
+        /is not part of the bundle|worker-bundle\/(package|tsconfig)\.json" exists/
+      );
     }
   });
 
@@ -1152,33 +1510,11 @@ describe('static deploy guard: room', () => {
       env: { GITHUB_OUTPUT: outputFile, ...env(dir) },
       fs,
       cwd: dir,
-      log: (l) => lines.push(l)
+      log: (l) => lines.push(l),
+      parsersFrom
     });
     assert.equal(code, 1);
     assert.match(lines.join('\n'), /cannot be checked \(EACCES\)/);
-  });
-
-  it('R2: fails on a configuration with a custom build command, none, or a link', () => {
-    const build = room({ ...site, 'wrangler.toml': assetsOnly + '[build]\ncommand = "x"\n' });
-    assert.match(run({ env: env(build.dir) }).out, /^::error::wrangler\.toml sets "build"/);
-    const none = room({ 'dist/index.html': 'x' });
-    assert.match(run({ env: env(none.dir) }).out, /found 0/);
-    const outside = checkout({ 'real.toml': assetsOnly });
-    const linked = room({ 'dist/index.html': 'x' });
-    symlinkSync(join(outside, 'real.toml'), join(linked.dir, 'wrangler.toml'));
-    assert.match(run({ env: env(linked.dir) }).out, /wrangler\.toml cannot be opened/);
-  });
-
-  it('R5: fails when a deploy redirect or a second configuration is in the directory', () => {
-    for (const extra of [
-      { '.wrangler/deploy/config.json': '{"configPath":"../x.json"}' },
-      { '.wrangler/state/x': 'a' },
-      { 'wrangler.jsonc': '{}' }
-    ]) {
-      const { code, out } = run({ env: env(room({ ...site, ...extra }).dir) });
-      assert.equal(code, 1, JSON.stringify(extra));
-      assert.match(out, /^::error::/);
-    }
   });
 
   it('R3: fails on a relative or empty directory, or a missing one', () => {
