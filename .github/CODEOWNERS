@@ -43,6 +43,7 @@
 /.github/actions/release-conformance/         @0xPolygon/product-applications
 /.github/actions/release-guard/                @0xPolygon/product-applications
 /.github/actions/slack-notify/                 @0xPolygon/product-applications
+/.github/actions/static-deploy-guard/          @0xPolygon/product-applications
 /.github/actions/tag-and-release/              @0xPolygon/product-applications
 /.github/actions/upsert-changeset-comment/     @0xPolygon/product-applications
 /.github/actions/workspace-patterns/           @0xPolygon/product-applications

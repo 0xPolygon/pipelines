@@ -34,6 +34,7 @@ in its own separate GitHub Actions job with its own runner.
 | `apps-npm-release.yml` | Changesets release pipeline in jobs `version` (release PR), `build` (pack tarballs), `publish` (approval-gated npm publish via the `npm-publish` environment), `collect-tags` (3.x only: create the local tags with no write token), `finalize` (git tags and GitHub Releases), plus on-demand snapshot publish via the `snapshot_tag` input and an opt-in `version_script` input. See [npm release](#npm-release-what-a-consuming-repository-must-configure) | `CHANGESET_RELEASE_BOT_APP_ID`, `CHANGESET_RELEASE_BOT_APP_PRIVATE_KEY` |
 | `apps-release-conformance.yml` | PR and merge-queue gate: checks that a repository's npm release workflows follow the shared release standard. Also callable with `workflow_call`. See [Release workflow conformance](#release-workflow-conformance) | _(none)_ |
 | `apps-docker-release.yml` | GCP image push on version tag (delegates to `gcp_pipeline_release_image.yaml`) | `build_params_gh_secret_keys` |
+| `apps-static-deploy.yml` | Build a static site and deploy it to Cloudflare Workers with wrangler, in two jobs: `build` (no secret; uploads the built assets) and `deploy` (runs in the GitHub environment named by the caller; the Cloudflare credential reaches the deploy step only). Production deploys only from a release tag. See [Static deploy](#static-deploy-what-a-consuming-repository-must-configure) | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` |
 | `apps-pr-labeler.yml` | Labels `.github/`-only PRs as `do-not-notify`; removes label when non-`.github/` changes are added | _(none)_ |
 | `apps-slack-merge-notify.yml` | Posts a Slack Block Kit message when a PR is merged | `SLACK_WEBHOOK_URL` |
 | `apps-claude-code-review.yml` | Automated Claude Code PR review | `CLAUDE_API_KEY` |
@@ -70,6 +71,7 @@ system state automatically.
 | `actions/check-version-script` | When the version hook is enabled, fail unless the root `package.json` defines `ci:version` | No — dependency-free Node script |
 | `actions/check-release-head` | Report whether a release run with changesets pending has been replaced by a newer push to its branch, so it leaves the release PR alone | No — dependency-free Node script |
 | `actions/release-guard` | Fail unless the run is a push to the repository's default branch | No — dependency-free Node script |
+| `actions/static-deploy-guard` | Checks used by `apps-static-deploy.yml`: the run may deploy to the named environment (production only from the release tag `<name>@<version>`), the build-time values are well formed, and the wrangler configuration has no custom build command | No — dependency-free Node script |
 | `actions/check-release-tags` | Confirm the end state of a release run, read through the GitHub REST API: every package in `manifest.json` and every created tag has its git tag and, where a changelog applies, a GitHub Release. Created tags come from the `publishedPackages` output of `changesets/action` on 2.x (private packages included, validated strictly, never read from a local clone: `changeset tag` creates annotated tags that git refuses without a committer identity, and the CLI reports the tag either way) and from the tags file on 3.x; each must be on the remote at the run's commit. On `@changesets/cli` 3.x also every expected tag, and a package published in the run must be tagged at the run's commit | No — dependency-free Node script |
 | `actions/check-cli-major` | Fail unless the detected `@changesets/cli` major is exactly 2 or 3 (and, when given an `expected` major, equal to it), so an empty or unexpected detector output cannot select no arm | No — dependency-free Node script |
 | `actions/release-conformance` | Check a repository's npm release workflow files against the shared release standard; reads files only | Yes — ncc bundle |
@@ -362,6 +364,56 @@ CLI, so a repository moves by changing its own dependencies and config.
   major. The tag list is produced by a job that runs the repository's
   dependencies; `finalize` validates every entry against the repository before
   creating tags.
+
+### Static deploy: what a consuming repository must configure
+
+`apps-static-deploy.yml` builds a static site and deploys it with wrangler. Copy
+`apps-static-deploy-trigger.yml` to `.github/workflows/static-deploy-trigger.yml`, replace the local
+`./.github/...` reference with `0xPolygon/pipelines/.github/workflows/apps-static-deploy.yml@main`, set
+the tag pattern to your package name, and change `main` under `branches:` to your default branch if it
+has another name (staging never deploys otherwise). Leave the `if:` line of the `deploy` job as it is:
+it only skips the run in this repository and is always true in yours.
+
+- **When it deploys.** A push to the default branch deploys `staging`. The release tag
+  `<package>@<version>` deploys `production`. A manual run deploys the environment you choose; a manual
+  production run must be started from a release tag, which is also how you roll back.
+- **Environments.** Create a GitHub environment for each stage you deploy. The deploy job runs in it, so
+  its reviewers and its allowed branches and tags apply before the credential is used. Limit
+  `production` to your release-tag pattern. That limit alone does not stop someone who can push a tag:
+  the workflow checks the tag's name against `package.json` at the tagged commit, not who made the tag
+  or which branch the commit is on. The real control is required reviewers on the `production`
+  environment together with a tag ruleset that restricts who can create tags matching the release
+  pattern; configure both. The workflow does not create or configure environments or rulesets.
+- **Secrets.** The trigger passes the Cloudflare account ID and API token to the workflow, where they
+  are named `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`. The names on the right-hand side in the
+  trigger (`CF_WORKER_ACCOUNT_ID`, `CF_WORKER_API_TOKEN`) are read in the calling job, which has no
+  environment, so they must exist as repository or organization secrets. An ENVIRONMENT secret named
+  `CLOUDFLARE_ACCOUNT_ID` or `CLOUDFLARE_API_TOKEN` takes precedence inside the deploy job. Environment
+  secrets are recommended: the value is then released only to the job that runs in that environment, and
+  never to the build job.
+- **wrangler.** `wrangler` must be a devDependency of the package in `working_directory`; the workflow
+  runs it with `pnpm exec`. The wrangler configuration must not define a custom build command: the
+  workflow builds in its own job, and the deploy job fails if wrangler is configured to build. It also
+  fails when wrangler would read a file other than the one in `working_directory`: a `wrangler.json`,
+  `wrangler.jsonc` or `wrangler.toml` in a directory above it, or a committed
+  `.wrangler/deploy/config.json`.
+- **What runs beside the credential.** The deploy job runs no dependency install script and no build.
+  Files committed to your repository are still read there: the wrangler configuration, the package
+  manager's configuration (`.npmrc`, a `.pnpmfile.cjs`) and a `.env` file in `working_directory`. Review
+  changes to them as you review the workflow.
+- **Build-time values.** The build job receives no secret. Pass public build-time values (for example
+  `VITE_*`) from repository variables: add a `build_env:` entry to the trigger's `with:` block, one
+  `NAME=value` per line (the canonical trigger has none). They are visible in the built site.
+- **What is deployed.** Only `assets_directory`, as built by the build job. A committed copy of that
+  directory is ignored. `assets_directory` may not contain a `node_modules` segment or start with
+  `.wrangler`, `.git`, `.github` or `.pipelines`.
+- **Inputs.** `environment` (required), `production_environment`, `wrangler_environment`,
+  `working_directory`, `package_directory` (when the released package is not the directory that holds the
+  wrangler configuration), `build_script`, `assets_directory`, `build_env`. The workflow file documents
+  each.
+
+`scripts/test-static-deploy-workflow.sh` asserts this shape and runs in `pnpm test`. Change the test in
+the same commit as the workflow.
 
 ### Release workflow conformance
 
