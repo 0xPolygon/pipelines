@@ -38,9 +38,8 @@ import * as nodeFs from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { checkWranglerConfig, loadParsers } from './wrangler-config.mjs';
+import { NAME_PATTERN, checkWranglerConfig, loadParsers } from './wrangler-config.mjs';
 
-const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const BUILD_SCRIPT_PATTERN = /^[A-Za-z0-9:_.-]+$/;
 const BUILD_ENV_NAME_PATTERN = /^[A-Z][A-Z0-9_]*$/;
 const RESERVED_PREFIXES = [

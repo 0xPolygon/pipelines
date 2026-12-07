@@ -15,7 +15,12 @@ import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { main, pathProblem, plainPathProblem } from './static-deploy-guard.mjs';
-import { checkWranglerConfig, loadParsers } from './wrangler-config.mjs';
+import {
+  checkWranglerConfig,
+  loadParsers,
+  parseDocument,
+  validateDocument
+} from './wrangler-config.mjs';
 
 // The parsers come from the pinned package's install when the guard runs; here
 // they come from the repository's own install of the same exact versions.
@@ -632,9 +637,9 @@ describe('static deploy guard: config', () => {
   });
 });
 
-// The settings a static site may use, and what is written from them. Static
-// text, comments removed, of a real site's configuration.
-const siteToml = `name = "polygon-static"
+// The settings a static site may use, and what is written from them: the text
+// of a typical site configuration, with its comments removed.
+const siteToml = `name = "example-site"
 main = "worker/worker.ts"
 compatibility_date = "2026-06-24"
 placement = { mode = "smart" }
@@ -649,13 +654,13 @@ binding = "ASSETS"
 run_worker_first = true
 
 [env.staging]
-routes = [{ pattern = "static-staging.polygon.technology", custom_domain = true }]
+routes = [{ pattern = "staging.example.com", custom_domain = true }]
 
 [env.production]
-routes = [{ pattern = "static.polygon.technology", custom_domain = true }]
+routes = [{ pattern = "www.example.com", custom_domain = true }]
 `;
 const siteEmitted = {
-  name: 'polygon-static',
+  name: 'example-site',
   compatibility_date: '2026-06-24',
   placement: { mode: 'smart' },
   workers_dev: false,
@@ -669,10 +674,10 @@ const siteEmitted = {
   },
   env: {
     staging: {
-      routes: [{ pattern: 'static-staging.polygon.technology', custom_domain: true }]
+      routes: [{ pattern: 'staging.example.com', custom_domain: true }]
     },
     production: {
-      routes: [{ pattern: 'static.polygon.technology', custom_domain: true }]
+      routes: [{ pattern: 'www.example.com', custom_domain: true }]
     }
   }
 };
@@ -691,7 +696,7 @@ describe('static deploy guard: the allow-list', () => {
     });
   const base = 'name = "site"\n[assets]\ndirectory = "./dist"\n';
 
-  it('A1: a real site configuration passes and is written without main', () => {
+  it('A1: a typical site configuration passes and is written without main', () => {
     const { json, hasMain, error } = check(siteToml);
     assert.equal(error, undefined);
     assert.equal(hasMain, true);
@@ -702,7 +707,7 @@ describe('static deploy guard: the allow-list', () => {
   it('A1: the same settings in JSON with comments are written the same way', () => {
     const jsonc = `{
       // comment
-      "name": "polygon-static",
+      "name": "example-site",
       "main": "worker/worker.ts",
       "compatibility_date": "2026-06-24",
       "placement": { "mode": "smart" },
@@ -716,8 +721,8 @@ describe('static deploy guard: the allow-list', () => {
         "run_worker_first": true,
       },
       "env": {
-        "production": { "routes": [{ "pattern": "static.polygon.technology", "custom_domain": true }] },
-        "staging": { "routes": [{ "pattern": "static-staging.polygon.technology", "custom_domain": true }] },
+        "production": { "routes": [{ "pattern": "www.example.com", "custom_domain": true }] },
+        "staging": { "routes": [{ "pattern": "staging.example.com", "custom_domain": true }] },
       },
     }`;
     const { json, error } = check(jsonc, 'wrangler.jsonc');
@@ -949,6 +954,186 @@ describe('static deploy guard: the allow-list', () => {
     assert.match(error, /main is not written to the deploy configuration/);
   });
 
+  const prototypeKeys = ['__proto__', 'constructor', 'prototype'];
+  const refusedName = /is not a name a configuration may use$/;
+  // Every place a key is read: the top level, an environment name, a key inside
+  // an environment, `vars` (also nested), `assets`, and a table that is not on the list.
+  const prototypeCases = (key) => [
+    ['wrangler.json', `{"name":"s","${key}":1}`],
+    ['wrangler.json', `{"name":"s","${key}":{"x":1}}`],
+    ['wrangler.toml', `name = "s"\n${key} = 1\n`],
+    ['wrangler.toml', `name = "s"\n[${key}]\nx = 1\n`],
+    ['wrangler.toml', `name = "s"\n${key} = { x = 1 }\n`],
+    ['wrangler.json', `{"env":{"${key}":{"name":"x"}}}`],
+    ['wrangler.json', `{"env":{"${key}":{"vars":{"build":{"command":"x"}}}}}`],
+    ['wrangler.toml', `[env.${key}]\nname = "x"\n`],
+    ['wrangler.toml', `[env.${key}.vars.build]\ncommand = "x"\n`],
+    ['wrangler.json', `{"env":{"staging":{"${key}":1}}}`],
+    ['wrangler.toml', `[env.staging]\n${key} = 1\n`],
+    ['wrangler.json', `{"vars":{"${key}":1}}`],
+    ['wrangler.json', `{"vars":{"A":{"${key}":1}}}`],
+    ['wrangler.json', `{"env":{"staging":{"vars":{"${key}":1}}}}`],
+    ['wrangler.toml', `[vars]\n${key} = 1\n`],
+    ['wrangler.toml', `[vars.A]\n${key} = 1\n`],
+    ['wrangler.json', `{"assets":{"directory":"dist","${key}":1}}`],
+    ['wrangler.toml', `[assets]\ndirectory = "./dist"\n${key} = 1\n`],
+    ['wrangler.json', `{"placement":{"${key}":"x"}}`],
+    ['wrangler.json', `{"routes":[{"pattern":"a","${key}":1}]}`]
+  ];
+
+  it('A12: a key that names a prototype is refused at every level, in JSON and TOML', () => {
+    for (const key of prototypeKeys) {
+      for (const [file, text] of prototypeCases(key)) {
+        const { error } = check(text, file);
+        assert.match(error ?? '', refusedName, `${key}: ${text}`);
+      }
+    }
+  });
+
+  it('A12: a key spelled with an escape is refused the same way', () => {
+    const escaped = `__pro${String.fromCharCode(92)}u0074o__`;
+    for (const text of [
+      `{"env":{"${escaped}":{"vars":{"A":"1"}}}}`,
+      `{"vars":{"${escaped}":"1"}}`,
+      `{"${escaped}":{}}`
+    ]) {
+      assert.match(check(text, 'wrangler.json').error ?? '', refusedName, text);
+    }
+    const toml = check('"__pro' + 'to__" = 1\n').error ?? '';
+    assert.match(toml, refusedName);
+  });
+
+  it('A12: the deployed environment named vars cannot reach free-form data through env.__proto__', () => {
+    // The configuration that made wrangler read a vars table as an environment.
+    const document =
+      '{"name":"probe","assets":{"directory":"./dist"},"env":{"__proto__":{"vars":{"build":{"command":"touch x"}}}}}';
+    for (const environment of ['vars', 'staging']) {
+      const { error } = check(document, 'wrangler.json', { environment });
+      assert.match(error ?? '', refusedName, environment);
+    }
+    const run1 = (CHECK, cwd, extra = {}) =>
+      run({
+        env: {
+          CHECK,
+          WORKING_DIRECTORY: '.',
+          ASSETS_DIRECTORY: 'dist',
+          WRANGLER_ENVIRONMENT: 'vars',
+          REPO_DIRECTORY: 'repo',
+          ROOM_DIRECTORY: join(scratch(), 'room'),
+          ...extra
+        },
+        cwd
+      });
+    const stage = run1('stage-config', checkout({ 'repo/wrangler.json': document }));
+    assert.equal(stage.code, 1);
+    assert.match(stage.out, refusedName);
+    assert.equal(
+      run1('config', checkout({ 'repo/wrangler.json': document }), { REPO_DIRECTORY: '.' }).code,
+      1
+    );
+  });
+
+  it('A13: an environment is named with letters, digits, - and _, and never as a setting', () => {
+    const settingNames = [
+      'name',
+      'main',
+      'compatibility_date',
+      'compatibility_flags',
+      'placement',
+      'workers_dev',
+      'preview_urls',
+      'send_metrics',
+      'assets',
+      'routes',
+      'route',
+      'vars',
+      'observability',
+      'env'
+    ];
+    for (const name of settingNames) {
+      for (const [file, text] of [
+        ['wrangler.json', `{"env":{"${name}":{"name":"x"}}}`],
+        ['wrangler.toml', `[env.${name}]\nname = "x"\n`]
+      ]) {
+        assert.match(
+          check(text, file).error ?? '',
+          /is not an environment name a static site may use$/,
+          `${name} in ${file}`
+        );
+      }
+    }
+    for (const name of ['', '-x', '_x', 'a b', 'a.b', 'a/b', 'é', 'x\n']) {
+      const { error } = check(JSON.stringify({ env: { [name]: { name: 'x' } } }), 'wrangler.json');
+      assert.match(
+        error ?? '',
+        /is not an environment name a static site may use$/,
+        JSON.stringify(name)
+      );
+    }
+    for (const name of ['staging', 'production', 'prod-1', 'a_b', 'Prod2', '9a']) {
+      const { error } = check(JSON.stringify({ env: { [name]: { name: 'x' } } }), 'wrangler.json');
+      assert.equal(error, undefined, name);
+    }
+  });
+
+  it('A14: a variable is named with letters, digits and _, and not starting with a digit', () => {
+    for (const key of ['a-b', 'a.b', 'a b', '1a', '', 'a$', 'é', 'a/b']) {
+      for (const text of [
+        JSON.stringify({ vars: { [key]: 'x' } }),
+        JSON.stringify({ env: { staging: { vars: { [key]: 'x' } } } })
+      ]) {
+        assert.match(
+          check(text, 'wrangler.json').error ?? '',
+          /is not a valid variable name$/,
+          `${JSON.stringify(key)} in ${text}`
+        );
+      }
+    }
+    assert.match(
+      check('[vars]\n"a-b" = "x"\n').error ?? '',
+      /vars\.a-b is not a valid variable name$/
+    );
+    assert.match(check('[vars]\n"a.b" = "x"\n').error ?? '', /is not a valid variable name$/);
+    assert.match(
+      check('[env.staging.vars]\n"a-b" = "x"\n').error ?? '',
+      /env\.staging\.vars\.a-b is not a valid variable name$/
+    );
+    for (const key of ['A', '_a', 'a1_B', '_', 'API_URL']) {
+      assert.equal(
+        check(JSON.stringify({ vars: { [key]: 'x' } }), 'wrangler.json').error,
+        undefined,
+        key
+      );
+    }
+    // Nested keys are data: only the names of the variables themselves are held.
+    assert.equal(check('{"vars":{"A":{"some-key":{"a.b":1}}}}', 'wrangler.json').error, undefined);
+  });
+
+  it('A15: every table written has no prototype, so a key can only be an own key', () => {
+    const walk = (value, path = '') => {
+      if (Array.isArray(value)) return value.forEach((entry, i) => walk(entry, `${path}[${i}]`));
+      if (typeof value !== 'object' || value === null) return;
+      assert.equal(Object.getPrototypeOf(value), null, `${path || 'top'} has a prototype`);
+      for (const key of Object.keys(value)) walk(value[key], `${path}.${key}`);
+    };
+    const document = parseDocument({ file: 'wrangler.toml', text: siteToml, parsers });
+    const { emitted } = validateDocument({
+      document,
+      assetsDirectory: 'dist',
+      environment: 'staging'
+    });
+    walk(emitted);
+    const withVars = parseDocument({
+      file: 'wrangler.json',
+      text: '{"vars":{"A":{"b":[{"c":1}]}},"env":{"staging":{"vars":{"D":"x"}}}}',
+      parsers
+    });
+    walk(
+      validateDocument({ document: withVars, assetsDirectory: 'dist', environment: 'staging' })
+        .emitted
+    );
+  });
+
   it('A10: the parsers are the exact versions the pinned package names', () => {
     const read = (path) => JSON.parse(readFileSync(path, 'utf8'));
     const pinned = read(new URL('./wrangler/package.json', import.meta.url)).dependencies;
@@ -1118,7 +1303,7 @@ describe('static deploy guard: stage-config', () => {
     assert.doesNotMatch(readFileSync(join(room, 'wrangler.json'), 'utf8'), /comment|main|worker/);
   });
 
-  it('S1: a real site configuration is written as the expected JSON', () => {
+  it('S1: a typical site configuration is written as the expected JSON', () => {
     const cwd = checkout({ 'repo/wrangler.toml': siteToml });
     const room = newRoom();
     const { code, out, outputs } = run({ env: stage(room), cwd });

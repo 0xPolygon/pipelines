@@ -25,6 +25,18 @@ export function loadParsers({ from = PINNED_PACKAGE } = {}) {
   return { toml: require('smol-toml'), jsonc: require('jsonc-parser') };
 }
 
+// The name a user of wrangler may give an environment: the same pattern the
+// guard holds the deployed environment's name to.
+export const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+// The name of a variable in `vars`.
+const VARIABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+// Keys that name a prototype. wrangler reads the file we write with a parser
+// that assigns by key, so on its side `__proto__` would change what a lookup
+// finds instead of adding a key. They are refused wherever a key is read.
+const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 class ConfigError extends Error {}
 
 const at = (path, key) => (path === '' ? key : `${path}.${key}`);
@@ -51,7 +63,7 @@ function nodeValue(node, path) {
         seen.add(key.value);
         entries.push([key.value, nodeValue(value, at(path, key.value))]);
       }
-      return Object.fromEntries(entries);
+      return dictionary(entries);
     }
     case 'array':
       return (node.children ?? []).map((child, i) => nodeValue(child, `${path}[${i}]`));
@@ -92,6 +104,33 @@ export function parseDocument({ file, text, parsers }) {
 
 // --- The allow-list ----------------------------------------------------------
 
+// A table with no prototype, so that a key can only ever be an own key.
+const dictionary = (entries) => {
+  const out = Object.create(null);
+  for (const [key, value] of entries) out[key] = value;
+  return out;
+};
+const without = (value, name) =>
+  dictionary(
+    Object.keys(value)
+      .filter((key) => key !== name)
+      .map((key) => [key, value[key]])
+  );
+
+// Copies a parsed document into tables that have no prototype, refusing a key
+// that names a prototype at any depth: top level, environments, `vars` and every
+// other table. Everything after this reads own keys only.
+function plain(value, path) {
+  if (Array.isArray(value)) return value.map((entry, i) => plain(entry, `${path}[${i}]`));
+  if (!isTable(value)) return value;
+  return dictionary(
+    Object.keys(value).map((key) => {
+      if (PROTOTYPE_KEYS.has(key)) fail(at(path, key), 'is not a name a configuration may use');
+      return [key, plain(value[key], at(path, key))];
+    })
+  );
+}
+
 const string = (value, path) =>
   typeof value === 'string' ? value : fail(path, 'must be a string');
 const boolean = (value, path) =>
@@ -118,7 +157,7 @@ const table = (schema) => (value, path) => {
   for (const key of Object.keys(value)) {
     if (!Object.hasOwn(schema, key)) fail(at(path, key), 'is not a setting a static site may use');
   }
-  const out = {};
+  const out = Object.create(null);
   for (const key of Object.keys(schema)) {
     if (Object.hasOwn(value, key)) out[key] = schema[key](value[key], at(path, key));
   }
@@ -131,9 +170,7 @@ const data = (value, path) => {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
   if (Array.isArray(value)) return value.map((entry, i) => data(entry, `${path}[${i}]`));
   if (isTable(value)) {
-    return Object.fromEntries(
-      Object.keys(value).map((key) => [key, data(value[key], at(path, key))])
-    );
+    return dictionary(Object.keys(value).map((key) => [key, data(value[key], at(path, key))]));
   }
   return fail(path, 'must be plain data (text, a number, true or false, a list or a table)');
 };
@@ -182,7 +219,13 @@ const settings = ({ assetsDirectory }) => ({
   }),
   routes: array(route),
   route,
-  vars: (value, path) => (isTable(value) ? data(value, path) : fail(path, 'must be a table')),
+  vars: (value, path) => {
+    if (!isTable(value)) fail(path, 'must be a table');
+    for (const key of Object.keys(value)) {
+      if (!VARIABLE_NAME.test(key)) fail(at(path, key), 'is not a valid variable name');
+    }
+    return data(value, path);
+  },
   observability: table({
     enabled: boolean,
     head_sampling_rate: number,
@@ -195,23 +238,34 @@ const settings = ({ assetsDirectory }) => ({
 export function validateDocument({ document, assetsDirectory, environment, allowMain = true }) {
   const list = settings({ assetsDirectory });
   const environmentTable = table(list);
+  const names = { ...list, env: null };
   const top = table({
     ...list,
     env: (value, path) => {
       if (!isTable(value)) fail(path, 'must be a table');
-      return Object.fromEntries(
-        Object.keys(value).map((name) => [name, environmentTable(value[name], at(path, name))])
+      return dictionary(
+        Object.keys(value).map((name) => {
+          // An environment is named by the user, so its name may be neither
+          // odd text nor the name of a setting: a table called `vars` would
+          // otherwise read as free-form data on one side and as an
+          // environment on the other.
+          if (!NAME_PATTERN.test(name) || Object.hasOwn(names, name)) {
+            fail(at(path, name), 'is not an environment name a static site may use');
+          }
+          return [name, environmentTable(value[name], at(path, name))];
+        })
       );
     }
-  })(document, '');
+  })(plain(document, ''), '');
   const scoped =
     top.env !== undefined && Object.hasOwn(top.env, environment) ? top.env[environment] : {};
   const hasMain = Object.hasOwn(top, 'main') || Object.hasOwn(scoped, 'main');
   if (!allowMain && hasMain) fail('main', 'is not written to the deploy configuration');
-  const strip = ({ main, ...rest }) => rest;
-  const emitted = strip(top);
+  const emitted = without(top, 'main');
   if (emitted.env !== undefined) {
-    emitted.env = Object.fromEntries(Object.entries(emitted.env).map(([n, v]) => [n, strip(v)]));
+    emitted.env = dictionary(
+      Object.keys(emitted.env).map((n) => [n, without(emitted.env[n], 'main')])
+    );
   }
   return { emitted, hasMain };
 }
