@@ -60,8 +60,10 @@
 # passing checks) before they queue, then serialises whole runs per pull
 # request branch with `queue: max`, so no pending run is discarded. `resolve`
 # therefore reads the head only after any earlier run has pushed. A review is
-# fixed on the live head; a check failure on a commit that is no longer the
-# head is skipped, since the new head gets its own checks. A run whose head
+# fixed on the live head, and skipped when an earlier review run's agent
+# started after it was submitted, since that agent read every review. A check
+# failure on a commit that is no longer the head is skipped, since the new
+# head gets its own checks. A run whose head
 # moves anyway (a human push mid-run) fails its head check, and `notify` then
 # stands down instead of applying the kill switch.
 #
@@ -260,6 +262,7 @@ jobs:
   resolve:
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       pull-requests: write
       issues: write
@@ -422,22 +425,36 @@ jobs:
               if (failing.length === 0) return skip(`No failing check other than this workflow on ${expectedSha}.`);
             }
 
+            if (out.mode === 'review-feedback') {
+              // The agent reads every review, so an earlier review run whose
+              // agent started after this review was submitted has handled it.
+              // A run queued behind that one would redo the fix and use an
+              // attempt. Runs that fix a failing check do not read reviews and
+              // do not count. If the lookup fails, the run goes ahead.
+              try {
+                const { data: self } = await github.rest.actions.getWorkflowRun({ ...repo, run_id: context.runId });
+                const { data: { workflow_runs: runs } } = await github.rest.actions.listWorkflowRuns({ ...repo,
+                  workflow_id: self.workflow_id, event: 'pull_request_review', branch: pr.head.ref, per_page: 30 });
+                const agentJob = `${process.env.SELF_CHECK_PREFIX}agent`.toLowerCase();
+                const submitted = Date.parse(reviewSubmittedAt);
+                for (const run of runs.filter((r) => r.id !== context.runId && Date.parse(r.updated_at) > submitted)) {
+                  const runJobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, { ...repo, run_id: run.id, filter: 'latest', per_page: 100 });
+                  const readIt = runJobs.some((j) => String(j.name).toLowerCase() === agentJob && j.conclusion === 'success' &&
+                    Date.parse(j.started_at) > submitted);
+                  if (readIt) return skip(`Run ${run.id} started its agent after review ${context.payload.review.id} was submitted, so it already handled that review.`);
+                }
+              } catch (err) {
+                core.warning(`Could not check earlier review runs: ${err.message}. Going ahead.`);
+              }
+            }
+
             const max = Number(process.env.MAX_ATTEMPTS);
             if (!Number.isInteger(max) || max < 1) {
               core.setFailed(`max_attempts must be a positive integer (got '${process.env.MAX_ATTEMPTS}').`);
               return finish();
             }
             const commits = await github.paginate(github.rest.pulls.listCommits, { ...repo, pull_number: prNumber, per_page: 100 });
-            const autofixCommits = commits.filter((c) => String(c.commit.message).split('\n')[0].includes(process.env.ATTEMPT_TAG));
-            if (out.mode === 'review-feedback') {
-              // An autofix commit written after this review was submitted
-              // most likely came from a run that read it: a run queued behind
-              // that one would redo the fix and use an attempt. A reviewer who
-              // is still not satisfied submits a new review.
-              const newer = autofixCommits.find((c) => Date.parse(c.commit.author?.date) > Date.parse(reviewSubmittedAt));
-              if (newer) return skip(`Autofix commit ${newer.sha} is newer than review ${context.payload.review.id}.`);
-            }
-            const attempts = autofixCommits.length;
+            const attempts = commits.filter((c) => String(c.commit.message).split('\n')[0].includes(process.env.ATTEMPT_TAG)).length;
             core.info(`Prior autofix attempts on #${prNumber}: ${attempts} (max ${max}).`);
             if (attempts >= max) {
               await github.rest.issues.addLabels({ ...repo, issue_number: prNumber, labels: [STOP_LABEL] });
