@@ -2,14 +2,18 @@ name: Static deploy guard
 description: >
   Checks run by the static deploy workflow. `check: context` fails unless the
   run may deploy to the named environment. `check: build-env` validates the
-  build-time values and exports them. `check: config` fails when the wrangler
-  configuration has a custom build command, and removes any committed copy of
-  the assets directory. Reads files only; nothing from the repository is
-  executed.
+  build-time values and exports them. `check: config` (build job) fails unless
+  the wrangler configuration uses only settings a static site may use.
+  `check: stage-config` (deploy job) holds that configuration to the same list
+  and writes the settings that passed as a fresh wrangler.json in a new
+  directory. `check: room` (deploy job) fails unless that directory holds only
+  that file, the assets and the Worker bundle, with no `.env` file wrangler
+  would load and no package.json or tsconfig.json in it or above it. Reads
+  files only; nothing from the repository is executed.
 
 inputs:
   check:
-    description: "One of 'context', 'build-env' or 'config'."
+    description: "One of 'context', 'build-env', 'config', 'stage-config' or 'room'."
     required: true
   environment:
     description: GitHub environment the run deploys to.
@@ -23,6 +27,20 @@ inputs:
     description: Directory that holds the wrangler configuration file.
     required: false
     default: '.'
+  repo-directory:
+    description: >
+      Directory the repository is checked out in, relative to the workspace.
+      The context check reads the package.json of the released package there.
+    required: false
+    default: '.'
+  room-directory:
+    description: Absolute path of the directory the deploy runs in.
+    required: false
+    default: ''
+  has-main:
+    description: "'true' when the configuration names a Worker entry, so the directory holds a bundle."
+    required: false
+    default: ''
   package-directory:
     description: Directory of the package whose release tag deploys production.
     required: false
@@ -31,6 +49,10 @@ inputs:
     description: Directory, relative to the working directory, that wrangler uploads.
     required: false
     default: 'dist'
+  wrangler-environment:
+    description: Value passed to `wrangler deploy --env`; names the `.env.<environment>` files wrangler would load.
+    required: false
+    default: ''
   build-script:
     description: Name of the package.json script that builds the site.
     required: false
@@ -40,10 +62,22 @@ inputs:
     required: false
     default: ''
 
+outputs:
+  config-file:
+    description: "config: name of the site's wrangler configuration file. stage-config, room: the file the deploy runs with."
+    value: ${{ steps.guard.outputs.config-file }}
+  has-main:
+    description: "config, stage-config: 'true' when the configuration names a Worker entry."
+    value: ${{ steps.guard.outputs.has-main }}
+  bundle-entry:
+    description: 'room: path of the Worker module to deploy, relative to the deploy directory, or empty.'
+    value: ${{ steps.guard.outputs.bundle-entry }}
+
 runs:
   using: composite
   steps:
     - name: Static deploy guard
+      id: guard
       shell: bash
       env:
         # Context values are assigned to env vars before shell use to prevent
@@ -53,8 +87,12 @@ runs:
         ENVIRONMENT: ${{ inputs.environment }}
         PRODUCTION_ENVIRONMENT: ${{ inputs.production-environment }}
         WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        REPO_DIRECTORY: ${{ inputs.repo-directory }}
+        ROOM_DIRECTORY: ${{ inputs.room-directory }}
+        HAS_MAIN: ${{ inputs.has-main }}
         PACKAGE_DIRECTORY: ${{ inputs.package-directory }}
         ASSETS_DIRECTORY: ${{ inputs.assets-directory }}
+        WRANGLER_ENVIRONMENT: ${{ inputs.wrangler-environment }}
         BUILD_SCRIPT: ${{ inputs.build-script }}
         BUILD_ENV: ${{ inputs.build-env }}
         EVENT_NAME: ${{ github.event_name }}

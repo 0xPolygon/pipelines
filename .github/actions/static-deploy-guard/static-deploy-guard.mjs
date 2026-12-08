@@ -1,28 +1,45 @@
 // Checks run by the static deploy workflow, selected by CHECK:
 //
-//   context    fails unless this run may deploy to ENVIRONMENT. Production is
-//              accepted only from the release tag `<name>@<version>` of the
-//              package that owns the site; any other environment also from a
-//              push or manual run on the default branch.
-//   build-env  validates the `NAME=value` build-time lines and appends them to
-//              the file named by GITHUB_ENV. Values are never printed.
-//   config     fails when the wrangler configuration has a custom build
-//              command, which wrangler would run in the deploy step with the
-//              credential, or when wrangler could read a configuration other
-//              than the one checked; and removes any committed copy of the
-//              assets directory so that only the downloaded artifact is
-//              deployed.
+//   context       fails unless this run may deploy to ENVIRONMENT. Production is
+//                 accepted only from the release tag `<name>@<version>` of the
+//                 package that owns the site; any other environment also from a
+//                 push or manual run on the default branch. The tag is compared
+//                 with the package.json under REPO_DIRECTORY, read as data. The
+//                 working and package directories must be plain paths: the
+//                 workflow builds exact sparse-checkout paths from them.
+//   build-env     validates the `NAME=value` build-time lines and appends them to
+//                 the file named by GITHUB_ENV. Values are never printed.
+//   config        build job: fails unless exactly one wrangler configuration
+//                 exists and it uses only settings on the allow-list in
+//                 wrangler-config.mjs. Exports the file's name and whether it
+//                 names a Worker entry (`main`).
+//   stage-config  deploy job: reads the wrangler configuration from the sparse
+//                 checkout, holds it to the same allow-list and writes the
+//                 settings that passed, as a fresh wrangler.json without `main`,
+//                 into a new directory, ROOM_DIRECTORY, where the deploy runs.
+//                 The original configuration never leaves the checkout.
+//   room          deploy job: fails unless ROOM_DIRECTORY holds only that
+//                 wrangler.json, the assets directory and, when HAS_MAIN is
+//                 true, a directory holding only the Worker bundle; no `.env`
+//                 file wrangler would load; and no package.json or tsconfig.json
+//                 in it or in any directory above it. Exports the bundle's entry
+//                 module.
 //
-// It reads files and, in `config`, removes one directory. It executes nothing
-// from the repository. When a check is in doubt it fails: a deploy that did
-// not happen is cheaper than one that should not have.
+// The configuration parsers are direct dependencies of the pinned wrangler
+// package, so the config, stage-config and room checks need that package
+// installed.
+//
+// It reads files and, in `stage-config`, creates one directory. It executes
+// nothing from the repository. When a check is in doubt it fails: a deploy that
+// did not happen is cheaper than one that should not have.
 
 import { randomUUID } from 'node:crypto';
 import * as nodeFs from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+import { NAME_PATTERN, checkWranglerConfig, loadParsers } from './wrangler-config.mjs';
+
 const BUILD_SCRIPT_PATTERN = /^[A-Za-z0-9:_.-]+$/;
 const BUILD_ENV_NAME_PATTERN = /^[A-Z][A-Z0-9_]*$/;
 const RESERVED_PREFIXES = [
@@ -40,16 +57,32 @@ const RESERVED_PREFIXES = [
 ];
 const RESERVED_NAMES = new Set(['PATH', 'HOME', 'SHELL', 'CI', 'BUILD_SCRIPT']);
 const WRANGLER_CONFIG_FILES = ['wrangler.toml', 'wrangler.json', 'wrangler.jsonc'];
-// `wrangler deploy` follows this file, in the working directory or any
-// directory above it, to a different configuration.
-const WRANGLER_REDIRECT_FILE = ['.wrangler', 'deploy', 'config.json'];
+// wrangler reads these files from the directory it runs in, for every
+// command including `deploy`, and merges their values into its process
+// environment. Values already in the environment win, so a file cannot replace
+// the credential, but it can set any other variable wrangler reads, such as
+// the API base URL.
+export const wranglerEnvFiles = (environment) => [
+  '.env',
+  '.env.local',
+  `.env.${environment}`,
+  `.env.${environment}.local`
+];
 // The artifact replaces the assets directory, so it must not be a place that
 // tools read configuration or code from.
-const REFUSED_ASSETS_ROOTS = new Set(['.wrangler', '.git', '.github', '.pipelines']);
+const REFUSED_ASSETS_ROOTS = new Set([
+  '.wrangler',
+  '.git',
+  '.github',
+  '.pipelines',
+  '.worker-bundle'
+]);
 
 // Single-line rendering for values that appear in a log line, so an input can
 // never start a new line (and with it a workflow command).
 const show = (value) => JSON.stringify(value);
+
+const CONTROL_CHARACTER = /[\x00-\x1f\x7f]/;
 
 const segmentsOf = (path) => path.split('/').filter((s) => s !== '' && s !== '.');
 
@@ -57,8 +90,32 @@ const segmentsOf = (path) => path.split('/').filter((s) => s !== '' && s !== '.'
 export function pathProblem(value) {
   if (value.startsWith('/') || /^[A-Za-z]:/.test(value)) return 'is an absolute path';
   if (value.includes('\\')) return 'contains a backslash';
+  if (CONTROL_CHARACTER.test(value)) return 'contains a control character';
   if (value.split('/').includes('..')) return "has a '..' segment";
   return null;
+}
+
+// The deploy job's sparse checkout is built by the workflow from the working
+// and package directory inputs as exact paths, with no glob. The guard holds
+// each input to a plain path, so a name cannot widen what is checked out.
+export function plainPathProblem(value) {
+  if (value === '.') return null;
+  if (/[*?[\]]/.test(value)) return 'contains a glob character (* ? [ ])';
+  if (value.split('/').some((s) => s === '' || s === '.' || s === '..')) {
+    return "has an empty, '.' or '..' segment";
+  }
+  return null;
+}
+
+// Reads a file as text through one open handle, refusing a link. Throws when
+// it cannot, which includes a directory.
+function readRegularFile({ fs, path }) {
+  const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    return fs.readFileSync(fd, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function checkDirectories({ env, log, names }) {
@@ -96,7 +153,9 @@ function releaseTag({ env, fs, cwd }) {
   const file = join(directory, 'package.json');
   let manifest;
   try {
-    manifest = JSON.parse(fs.readFileSync(resolve(cwd, file), 'utf8'));
+    manifest = JSON.parse(
+      readRegularFile({ fs, path: resolve(cwd, env.REPO_DIRECTORY || '.', file) })
+    );
   } catch {
     return { error: `cannot read ${show(file)} as JSON` };
   }
@@ -133,8 +192,25 @@ export function checkContext({ env, log, fs, cwd }) {
     log(`::error::A static deploy runs only on push or workflow_dispatch; got ${show(eventName)}.`);
     return 1;
   }
-  if (!checkDirectories({ env, log, names: ['WORKING_DIRECTORY', 'PACKAGE_DIRECTORY'] })) {
+  if (
+    !checkDirectories({
+      env,
+      log,
+      names: ['WORKING_DIRECTORY', 'PACKAGE_DIRECTORY', 'REPO_DIRECTORY']
+    })
+  ) {
     return 1;
+  }
+  for (const name of ['WORKING_DIRECTORY', 'PACKAGE_DIRECTORY']) {
+    const value = env[name] ?? '';
+    const problem = name === 'PACKAGE_DIRECTORY' && value === '' ? null : plainPathProblem(value);
+    if (problem) {
+      log(
+        `::error::${name} ${show(value)} ${problem}; the deploy checks out exactly the paths ` +
+          'built from it.'
+      );
+      return 1;
+    }
   }
   if (!checkDirectories({ env, log, names: ['ASSETS_DIRECTORY'] })) return 1;
   if (!BUILD_SCRIPT_PATTERN.test(buildScript)) {
@@ -224,372 +300,338 @@ export function checkBuildEnv({ env, log, fs, newDelimiter = () => `EOF_${random
   return 0;
 }
 
-// --- wrangler configuration -------------------------------------------------
+// The name of the directory, inside the deploy directory, that holds the
+// Worker bundle the build job made.
+export const BUNDLE_DIRECTORY = '.worker-bundle';
+const MANIFESTS = ['package.json', 'tsconfig.json'];
+const ENTRY_FILE = /^[A-Za-z0-9][A-Za-z0-9._-]*\.m?js$/;
 
-// A key path that configures a custom build: `build…` at top level, or
-// `env.<name>.build…`.
-export function isBuildKeyPath(path) {
-  return path[0] === 'build' || (path[0] === 'env' && path.length >= 3 && path[2] === 'build');
-}
+const randomDelimiter = () => `EOF_${randomUUID()}`;
 
-const TOML_ESCAPES = {
-  b: '\b',
-  t: '\t',
-  n: '\n',
-  f: '\f',
-  r: '\r',
-  e: '\x1b',
-  '"': '"',
-  '\\': '\\'
-};
-
-// Returns every key path a TOML document defines: table headers, keys (with
-// their table prefix) and keys inside inline tables. It understands enough of
-// TOML to find keys reliably (strings of all four kinds, comments, arrays and
-// inline tables over several lines) and throws on anything it cannot read.
-export function tomlKeyPaths(source) {
-  const text = source.startsWith('﻿') ? source.slice(1) : source;
-  const paths = [];
-  let i = 0;
-
-  const lineAt = () => text.slice(0, i).split('\n').length;
-  const fail = (message) => {
-    throw new Error(`line ${lineAt()}: ${message}`);
-  };
-  const skipSpaces = () => {
-    while (text[i] === ' ' || text[i] === '\t') i += 1;
-  };
-  const skipComment = () => {
-    if (text[i] !== '#') return;
-    while (i < text.length && text[i] !== '\n') i += 1;
-  };
-  const skipBlank = () => {
-    for (;;) {
-      skipSpaces();
-      if (text[i] === '#') skipComment();
-      else if (text[i] === '\n') i += 1;
-      else if (text[i] === '\r' && text[i + 1] === '\n') i += 2;
-      else return;
-    }
-  };
-  const expectLineEnd = () => {
-    skipSpaces();
-    skipComment();
-    if (i >= text.length) return;
-    if (text[i] === '\n') i += 1;
-    else if (text[i] === '\r' && text[i + 1] === '\n') i += 2;
-    else fail('expected the end of the line');
-  };
-  const expect = (token) => {
-    if (!text.startsWith(token, i)) fail(`expected ${show(token)}`);
-    i += token.length;
-  };
-
-  const readBasicString = () => {
-    i += 1;
-    let out = '';
-    for (;;) {
-      const c = text[i];
-      if (c === undefined || c === '\n' || c === '\r') fail('unterminated string');
-      i += 1;
-      if (c === '"') return out;
-      if (c !== '\\') {
-        out += c;
-        continue;
-      }
-      const e = text[i];
-      i += 1;
-      if (e in TOML_ESCAPES) out += TOML_ESCAPES[e];
-      else if (e === 'x' || e === 'u' || e === 'U') {
-        const width = { x: 2, u: 4, U: 8 }[e];
-        const hex = text.slice(i, i + width);
-        if (!new RegExp(`^[0-9A-Fa-f]{${width}}$`).test(hex)) fail('bad escape');
-        out += String.fromCodePoint(parseInt(hex, 16));
-        i += width;
-      } else fail('bad escape');
-    }
-  };
-  const readLiteralString = () => {
-    const end = text.indexOf("'", i + 1);
-    const nl = text.indexOf('\n', i + 1);
-    if (end === -1 || (nl !== -1 && nl < end)) fail('unterminated string');
-    const out = text.slice(i + 1, end);
-    i = end + 1;
-    return out;
-  };
-  // Multi-line strings: only skipped. Up to two quotes may sit right before
-  // the closing delimiter as content.
-  const skipMultiline = (quote) => {
-    const delimiter = quote.repeat(3);
-    i += 3;
-    for (;;) {
-      if (i >= text.length) fail('unterminated multi-line string');
-      if (quote === '"' && text[i] === '\\') {
-        i += 2;
-        continue;
-      }
-      if (text.startsWith(delimiter, i)) {
-        i += 3;
-        for (let extra = 0; extra < 2 && text[i] === quote; extra += 1) i += 1;
-        return;
-      }
-      i += 1;
-    }
-  };
-
-  const readKey = () => {
-    const parts = [];
-    for (;;) {
-      skipSpaces();
-      if (text[i] === '"') parts.push(readBasicString());
-      else if (text[i] === "'") parts.push(readLiteralString());
-      else {
-        const m = /^[A-Za-z0-9_-]+/.exec(text.slice(i));
-        if (!m) fail('expected a key');
-        parts.push(m[0]);
-        i += m[0].length;
-      }
-      skipSpaces();
-      if (text[i] !== '.') return parts;
-      i += 1;
-    }
-  };
-
-  const readValue = (path) => {
-    skipSpaces();
-    const c = text[i];
-    if (c === '"' || c === "'") {
-      if (text.startsWith(c.repeat(3), i)) skipMultiline(c);
-      else if (c === '"') readBasicString();
-      else readLiteralString();
-    } else if (c === '{') {
-      i += 1;
-      skipBlank();
-      while (text[i] !== '}') {
-        const key = path.concat(readKey());
-        expect('=');
-        paths.push(key);
-        readValue(key);
-        skipBlank();
-        if (text[i] === ',') {
-          i += 1;
-          skipBlank();
-        } else if (text[i] !== '}') fail("expected ',' or '}'");
-      }
-      i += 1;
-    } else if (c === '[') {
-      i += 1;
-      skipBlank();
-      while (text[i] !== ']') {
-        readValue(path.concat('[]'));
-        skipBlank();
-        if (text[i] === ',') {
-          i += 1;
-          skipBlank();
-        } else if (text[i] !== ']') fail("expected ',' or ']'");
-      }
-      i += 1;
-    } else {
-      const m = /^[^,\]}#\r\n]*/.exec(text.slice(i));
-      const scalar = (m?.[0] ?? '').trimEnd();
-      if (!/^[A-Za-z0-9_:.+\- ]+$/.test(scalar)) fail('expected a value');
-      i += scalar.length;
-    }
-  };
-
-  let table = [];
-  for (;;) {
-    skipBlank();
-    if (i >= text.length) return paths;
-    if (text[i] === '[') {
-      const arrayTable = text[i + 1] === '[';
-      i += arrayTable ? 2 : 1;
-      table = readKey();
-      expect(arrayTable ? ']]' : ']');
-      paths.push(table);
-    } else {
-      const key = table.concat(readKey());
-      expect('=');
-      paths.push(key);
-      readValue(key);
-    }
-    expectLineEnd();
-  }
-}
-
-// JSONC to JSON: removes comments and trailing commas outside strings. A line
-// comment ends at a carriage return as well as a line feed, as in wrangler's
-// own parser.
-export function stripJsonc(source) {
-  const text = source.startsWith('﻿') ? source.slice(1) : source;
-  let noComments = '';
-  let i = 0;
-  while (i < text.length) {
-    const c = text[i];
-    if (c === '"') {
-      let j = i + 1;
-      while (j < text.length && text[j] !== '"') j += text[j] === '\\' ? 2 : 1;
-      noComments += text.slice(i, j + 1);
-      i = j + 1;
-    } else if (c === '/' && text[i + 1] === '/') {
-      while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i += 1;
-    } else if (c === '/' && text[i + 1] === '*') {
-      const end = text.indexOf('*/', i + 2);
-      if (end === -1) throw new Error('unterminated comment');
-      noComments += ' ';
-      i = end + 2;
-    } else {
-      noComments += c;
-      i += 1;
-    }
+// Appends step outputs in the multi-line form, so a value can never start
+// another output. Returns false (after logging) when it cannot.
+function writeOutputs({ env, log, fs, newDelimiter, values }) {
+  const target = env.GITHUB_OUTPUT ?? '';
+  if (target === '') {
+    log('::error::GITHUB_OUTPUT is not set, so the check result cannot be exported.');
+    return false;
   }
   let out = '';
-  i = 0;
-  while (i < noComments.length) {
-    const c = noComments[i];
-    if (c === '"') {
-      let j = i + 1;
-      while (j < noComments.length && noComments[j] !== '"') j += noComments[j] === '\\' ? 2 : 1;
-      out += noComments.slice(i, j + 1);
-      i = j + 1;
-    } else if (c === ',' && /^\s*[\]}]/.test(noComments.slice(i + 1))) {
-      i += 1;
-    } else {
-      out += c;
-      i += 1;
-    }
+  for (const [name, value] of Object.entries(values)) {
+    let delimiter = newDelimiter();
+    while (value.includes(delimiter)) delimiter = newDelimiter();
+    out += `${name}<<${delimiter}\n${value}\n${delimiter}\n`;
   }
-  return out;
+  fs.appendFileSync(target, out);
+  return true;
 }
 
-const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
-
-// Returns why the wrangler configuration is refused, or null.
-export function configProblem({ file, text }) {
-  // Parsers disagree on whether a lone carriage return ends a line (and with
-  // it a comment), and an editor or diff shows none, so it is refused.
-  if (/\r(?!\n)/.test(text)) return 'has a carriage return that is not followed by a line feed';
-  if (file.endsWith('.toml')) {
-    let paths;
-    try {
-      paths = tomlKeyPaths(text);
-    } catch (err) {
-      return `cannot be read (${err.message})`;
-    }
-    const hit = paths.find(isBuildKeyPath);
-    return hit ? `sets ${show(hit.join('.'))}, a custom build command` : null;
-  }
-  let config;
+// True when the path exists, including as a dangling link. Any other failure
+// to look (a permission error, say) throws, so a check never reads an
+// unreadable place as an empty one.
+function exists({ fs, path }) {
   try {
-    config = JSON.parse(stripJsonc(text));
-  } catch {
-    return 'does not parse';
+    fs.lstatSync(path);
+    return true;
+  } catch (err) {
+    if (err.code === 'ENOENT') return false;
+    throw err;
   }
-  if (!isObject(config)) return 'is not an object';
-  if (Object.hasOwn(config, 'build')) return 'sets "build", a custom build command';
-  if (isObject(config.env)) {
-    for (const [name, value] of Object.entries(config.env)) {
-      if (isObject(value) && Object.hasOwn(value, 'build')) {
-        return `sets ${show(`env.${name}.build`)}, a custom build command`;
-      }
-    }
-  }
-  return null;
 }
 
-// The first symbolic link on the way from `root` down through `segments`, or
-// null. Stops at the first component that does not exist.
-function symlinkOnPath({ fs, root, segments }) {
-  let current = root;
-  for (const segment of segments) {
-    current = join(current, segment);
-    let stat;
+// The name the deploy configuration is written under.
+export const DEPLOY_CONFIG = 'wrangler.json';
+
+// Reads the one wrangler configuration file in `directory`, or returns { error }.
+// Each candidate is opened without following a link and read through that
+// handle, so the file that was checked is the file that is read.
+function readConfigFile({ fs, directory, label }) {
+  const found = [];
+  for (const name of WRANGLER_CONFIG_FILES) {
+    let fd;
     try {
-      stat = fs.lstatSync(current);
-    } catch {
-      return null;
+      fd = fs.openSync(join(directory, name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    } catch (err) {
+      if (err.code === 'ENOENT') continue;
+      return {
+        error: `${name} cannot be opened (${err.code}); it must be a regular file, not a link.`
+      };
     }
-    if (stat.isSymbolicLink()) return current;
+    try {
+      if (!fs.fstatSync(fd).isFile()) return { error: `${name} is not a regular file.` };
+      found.push({ file: name, data: fs.readFileSync(fd) });
+    } finally {
+      fs.closeSync(fd);
+    }
   }
-  return null;
+  if (found.length !== 1) {
+    return {
+      error:
+        `${show(label)} must hold exactly one of ${WRANGLER_CONFIG_FILES.join(', ')}; ` +
+        `found ${found.length}.`
+    };
+  }
+  return found[0];
 }
 
-export function checkConfig({ env, log, fs, cwd }) {
+// Reads the one configuration in `directory` and holds it to the allow-list.
+// Returns { file, text, json, hasMain } or { error }; `json` is the text of the
+// configuration to deploy with.
+function loadValidated({ fs, directory, label, parsers, assetsDirectory, environment, allowMain }) {
+  const read = readConfigFile({ fs, directory, label });
+  if (read.error) return read;
+  const text = read.data.toString('utf8');
+  const checked = checkWranglerConfig({
+    file: read.file,
+    text,
+    parsers,
+    assetsDirectory,
+    environment,
+    allowMain
+  });
+  if (checked.error) return { error: checked.error };
+  return { file: read.file, text, json: checked.json, hasMain: checked.hasMain };
+}
+
+function loadGuardParsers({ log, parsersFrom }) {
+  try {
+    return loadParsers(parsersFrom === undefined ? {} : { from: parsersFrom });
+  } catch (err) {
+    log(
+      `::error::the configuration parsers cannot be loaded (${err.code ?? err.message}); ` +
+        'the pinned wrangler package must be installed.'
+    );
+    return null;
+  }
+}
+
+function checkWranglerEnvironment({ env, log }) {
+  const wranglerEnvironment = env.WRANGLER_ENVIRONMENT ?? '';
+  if (!NAME_PATTERN.test(wranglerEnvironment)) {
+    log(
+      `::error::WRANGLER_ENVIRONMENT ${show(wranglerEnvironment)} is empty or not a valid ` +
+        'environment name.'
+    );
+    return null;
+  }
+  return wranglerEnvironment;
+}
+
+// Build job. The configuration is the one the Worker bundle step reads, and it
+// is held to the allow-list so that a site fails here, early, as it would in
+// the deploy job.
+export function checkConfig({ env, log, fs, cwd, newDelimiter = randomDelimiter, parsersFrom }) {
   if (!checkDirectories({ env, log, names: ['WORKING_DIRECTORY', 'ASSETS_DIRECTORY'] })) return 1;
   const workingDirectory = env.WORKING_DIRECTORY || '.';
-  const assetsDirectory = env.ASSETS_DIRECTORY ?? '';
+  const wranglerEnvironment = checkWranglerEnvironment({ env, log });
+  if (wranglerEnvironment === null) return 1;
+  const parsers = loadGuardParsers({ log, parsersFrom });
+  if (parsers === null) return 1;
 
-  // wrangler looks for its configuration in the working directory and every
-  // directory above it, so the file checked below is the one it reads only
-  // when no other candidate exists between the working directory and the
-  // repository root.
-  const workingSegments = segmentsOf(workingDirectory);
-  for (let depth = workingSegments.length; depth >= 0; depth -= 1) {
-    const directory = workingSegments.slice(0, depth);
-    const redirect = [...directory, ...WRANGLER_REDIRECT_FILE];
-    if (fs.existsSync(join(cwd, ...redirect))) {
-      log(
-        `::error::${show(redirect.join('/'))} exists; wrangler deploy would use the ` +
-          'configuration it names instead of the one this check reads. Remove it from the repository.'
-      );
-      return 1;
+  const loaded = loadValidated({
+    fs,
+    directory: resolve(cwd, workingDirectory),
+    label: workingDirectory,
+    parsers,
+    assetsDirectory: env.ASSETS_DIRECTORY,
+    environment: wranglerEnvironment,
+    allowMain: true
+  });
+  if (loaded.error) {
+    log(`::error::${loaded.error}`);
+    return 1;
+  }
+  const values = { 'config-file': loaded.file, 'has-main': String(loaded.hasMain) };
+  if (!writeOutputs({ env, log, fs, newDelimiter, values })) return 1;
+  log(`Wrangler configuration ok: ${loaded.file} uses only settings a static site may use`);
+  return 0;
+}
+
+const isAbsoluteDirectory = (value) => isAbsolute(value) && !CONTROL_CHARACTER.test(value);
+
+// Deploy job. Reads the site's configuration from the sparse checkout, holds it
+// to the allow-list and writes a fresh configuration, with the settings that
+// passed and nothing else, into a new directory. That directory holds
+// everything the deploy runs from; the original stays where it was checked out.
+export function stageConfig({ env, log, fs, cwd, newDelimiter = randomDelimiter, parsersFrom }) {
+  if (!checkDirectories({ env, log, names: ['WORKING_DIRECTORY', 'ASSETS_DIRECTORY'] })) return 1;
+  if (!checkDirectories({ env, log, names: ['REPO_DIRECTORY'] })) return 1;
+  const room = env.ROOM_DIRECTORY ?? '';
+  if (!isAbsoluteDirectory(room)) {
+    log(`::error::ROOM_DIRECTORY ${show(room)} is not an absolute path.`);
+    return 1;
+  }
+  const wranglerEnvironment = checkWranglerEnvironment({ env, log });
+  if (wranglerEnvironment === null) return 1;
+  const parsers = loadGuardParsers({ log, parsersFrom });
+  if (parsers === null) return 1;
+  const workingDirectory = env.WORKING_DIRECTORY || '.';
+
+  const loaded = loadValidated({
+    fs,
+    directory: resolve(cwd, env.REPO_DIRECTORY || '.', workingDirectory),
+    label: workingDirectory,
+    parsers,
+    assetsDirectory: env.ASSETS_DIRECTORY,
+    environment: wranglerEnvironment,
+    allowMain: true
+  });
+  if (loaded.error) {
+    log(`::error::${loaded.error}`);
+    return 1;
+  }
+  try {
+    fs.mkdirSync(room);
+    fs.writeFileSync(join(room, DEPLOY_CONFIG), loaded.json, { flag: 'wx' });
+  } catch (err) {
+    log(
+      `::error::${show(room)} cannot be created with the configuration in it (${err.code ?? err.message}); ` +
+        'it must not exist yet.'
+    );
+    return 1;
+  }
+  const values = { 'config-file': DEPLOY_CONFIG, 'has-main': String(loaded.hasMain) };
+  if (!writeOutputs({ env, log, fs, newDelimiter, values })) return 1;
+  log(`Wrote ${DEPLOY_CONFIG} from ${loaded.file} in ${room}`);
+  return 0;
+}
+
+function roomProblem({ fs, room, assetsDirectory, wranglerEnvironment, hasMain, parsers }) {
+  // The only configuration wrangler is given is the one the stage step wrote.
+  // It must parse, hold nothing the allow-list refuses (it never holds `main`),
+  // and be exactly what writing its own settings again produces.
+  const loaded = loadValidated({
+    fs,
+    directory: room,
+    label: room,
+    parsers,
+    assetsDirectory,
+    environment: wranglerEnvironment,
+    allowMain: false
+  });
+  if (loaded.error) return { error: loaded.error };
+  const { file } = loaded;
+  if (file !== DEPLOY_CONFIG || loaded.text !== loaded.json) {
+    return { error: `the deploy directory's configuration is not the one the guard wrote.` };
+  }
+
+  // wrangler loads `.env` files from the directory it runs in.
+  for (const name of wranglerEnvFiles(wranglerEnvironment)) {
+    if (exists({ fs, path: join(room, name) })) {
+      return {
+        error:
+          `${show(name)} exists in the deploy directory; wrangler deploy would load it into ` +
+          'its environment alongside the credential.'
+      };
     }
-    if (depth === workingSegments.length) continue;
-    for (const name of WRANGLER_CONFIG_FILES) {
-      const above = [...directory, name].join('/');
-      if (fs.existsSync(join(cwd, above))) {
-        log(
-          `::error::${show(above)} is above the working directory ${show(workingDirectory)}; ` +
-            'wrangler may read it instead of the configuration this check reads. Keep the ' +
-            'wrangler configuration in the working directory only.'
-        );
-        return 1;
+  }
+
+  const assetsTop = segmentsOf(assetsDirectory)[0];
+  const expected = new Set([file, assetsTop, ...(hasMain ? [BUNDLE_DIRECTORY] : [])]);
+  const names = fs.readdirSync(room);
+  const unexpected = names.filter((name) => !expected.has(name));
+  const missing = [...expected].filter((name) => !names.includes(name));
+  if (unexpected.length > 0 || missing.length > 0) {
+    return {
+      error:
+        'the deploy directory must hold only the wrangler configuration, the assets directory ' +
+        (hasMain ? 'and the Worker bundle' : '(no Worker entry is configured, so no bundle)') +
+        `; unexpected: [${unexpected.map(show).join(', ')}], missing: [${missing.map(show).join(', ')}].`
+    };
+  }
+  for (const name of [assetsTop, ...(hasMain ? [BUNDLE_DIRECTORY] : [])]) {
+    if (!fs.lstatSync(join(room, name)).isDirectory()) {
+      return { error: `${show(name)} in the deploy directory is not a plain directory.` };
+    }
+  }
+
+  let entry = '';
+  if (hasMain) {
+    const bundle = join(room, BUNDLE_DIRECTORY);
+    const files = fs.readdirSync(bundle);
+    const modules = files.filter((name) => /\.m?js$/.test(name));
+    if (modules.length !== 1 || !ENTRY_FILE.test(modules[0])) {
+      return {
+        error:
+          `${show(BUNDLE_DIRECTORY)} must hold exactly one .js or .mjs module with a plain name; ` +
+          `found ${modules.length === 1 ? show(modules[0]) : modules.length}.`
+      };
+    }
+    // The directory holds the bundle and nothing else: wrangler uploads the
+    // modules it finds beside the entry, so what sits there is what is deployed.
+    const allowed = new Set([modules[0], `${modules[0]}.map`, 'README.md']);
+    for (const name of files) {
+      if (!allowed.has(name) || !fs.lstatSync(join(bundle, name)).isFile()) {
+        return {
+          error: `${show(`${BUNDLE_DIRECTORY}/${name}`)} is not part of the bundle, or not a regular file.`
+        };
+      }
+    }
+    entry = `${BUNDLE_DIRECTORY}/${modules[0]}`;
+  }
+
+  // Even with a bundle given, wrangler runs esbuild, which reads the nearest
+  // package.json and tsconfig.json upward from the directory it runs in and
+  // from the entry. Neither may exist in the deploy directory, the bundle
+  // directory or any directory above them.
+  const chain = new Set(hasMain ? [join(room, BUNDLE_DIRECTORY)] : []);
+  for (const start of [room, fs.realpathSync(room)]) {
+    for (let dir = start; ; dir = dirname(dir)) {
+      chain.add(dir);
+      if (dirname(dir) === dir) break;
+    }
+  }
+  for (const dir of chain) {
+    for (const name of MANIFESTS) {
+      if (exists({ fs, path: join(dir, name) })) {
+        return {
+          error:
+            `${show(join(dir, name))} exists; wrangler reads it when it runs in the deploy ` +
+            'directory, so none may exist there or above it.'
+        };
       }
     }
   }
+  return { file, entry };
+}
 
-  const present = WRANGLER_CONFIG_FILES.filter((f) =>
-    fs.existsSync(resolve(cwd, workingDirectory, f))
-  );
-  if (present.length !== 1) {
-    log(
-      `::error::${show(workingDirectory)} must hold exactly one of ` +
-        `${WRANGLER_CONFIG_FILES.join(', ')}; found ${present.length}.`
-    );
+// Deploy job, after the artifacts are downloaded and before the deploy step.
+export function checkRoom({ env, log, fs, newDelimiter = randomDelimiter, parsersFrom }) {
+  if (!checkDirectories({ env, log, names: ['ASSETS_DIRECTORY'] })) return 1;
+  const room = env.ROOM_DIRECTORY ?? '';
+  if (!isAbsoluteDirectory(room)) {
+    log(`::error::ROOM_DIRECTORY ${show(room)} is not an absolute path.`);
     return 1;
   }
-  const file = present[0];
-  let text;
+  const wranglerEnvironment = checkWranglerEnvironment({ env, log });
+  if (wranglerEnvironment === null) return 1;
+  if (!['true', 'false'].includes(env.HAS_MAIN ?? '')) {
+    log(`::error::HAS_MAIN ${show(env.HAS_MAIN ?? '')} is not true or false.`);
+    return 1;
+  }
+  const parsers = loadGuardParsers({ log, parsersFrom });
+  if (parsers === null) return 1;
+  let result;
   try {
-    text = fs.readFileSync(resolve(cwd, workingDirectory, file), 'utf8');
-  } catch {
-    log(`::error::${file} cannot be read.`);
+    result = roomProblem({
+      fs,
+      room,
+      assetsDirectory: env.ASSETS_DIRECTORY,
+      wranglerEnvironment,
+      hasMain: env.HAS_MAIN === 'true',
+      parsers
+    });
+  } catch (err) {
+    log(`::error::the deploy directory cannot be checked (${err.code ?? err.message}).`);
     return 1;
   }
-  const problem = configProblem({ file, text });
-  if (problem) {
-    log(
-      `::error::${file} ${problem}. wrangler would run it in the deploy step, which holds ` +
-        'the credential; build the site in the build script instead.'
-    );
+  if (result.error) {
+    log(`::error::${result.error}`);
     return 1;
   }
-
-  const segments = [...segmentsOf(workingDirectory), ...segmentsOf(assetsDirectory)];
-  const link = symlinkOnPath({ fs, root: cwd, segments });
-  if (link) {
-    log(
-      `::error::${show(segments.join('/'))} passes through a symbolic link; ` +
-        'the assets directory must be a plain directory in the checkout.'
-    );
-    return 1;
-  }
-  const assetsPath = join(cwd, ...segments);
-  if (fs.existsSync(assetsPath)) {
-    fs.rmSync(assetsPath, { recursive: true, force: true });
-    log(`Removed the committed ${segments.join('/')} from the checkout; the artifact replaces it.`);
-  }
-  log(`Wrangler configuration ok: ${file} has no custom build command`);
+  const values = { 'config-file': result.file, 'bundle-entry': result.entry };
+  if (!writeOutputs({ env, log, fs, newDelimiter, values })) return 1;
+  log(`Deploy directory ok: ${result.file}${result.entry ? `, Worker ${result.entry}` : ''}`);
   return 0;
 }
 
@@ -598,7 +640,8 @@ export function main({
   log = console.log,
   fs = nodeFs,
   cwd = process.cwd(),
-  newDelimiter
+  newDelimiter,
+  parsersFrom
 } = {}) {
   switch (env.CHECK ?? '') {
     case 'context':
@@ -606,9 +649,15 @@ export function main({
     case 'build-env':
       return checkBuildEnv({ env, log, fs, newDelimiter });
     case 'config':
-      return checkConfig({ env, log, fs, cwd });
+      return checkConfig({ env, log, fs, cwd, newDelimiter, parsersFrom });
+    case 'stage-config':
+      return stageConfig({ env, log, fs, cwd, newDelimiter, parsersFrom });
+    case 'room':
+      return checkRoom({ env, log, fs, newDelimiter, parsersFrom });
     default:
-      log(`::error::CHECK ${show(env.CHECK ?? '')} is not one of context, build-env, config.`);
+      log(
+        `::error::CHECK ${show(env.CHECK ?? '')} is not one of context, build-env, config, stage-config, room.`
+      );
       return 1;
   }
 }
