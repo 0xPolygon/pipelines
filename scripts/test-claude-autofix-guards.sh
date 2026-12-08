@@ -512,6 +512,13 @@ check "C1 every agent-mode claude-code-action step sets CLAUDE_BRANCH from the r
   "$(agent_env | cnt -Fx '          CLAUDE_BRANCH: ${{ steps.pr.outputs.head_ref }}')"
 check "C1 CLAUDE_BRANCH is set nowhere else in the workflow" 1 \
   "$(nc | cnt 'CLAUDE_BRANCH')"
+# Agent mode checks github.actor on repository_dispatch too, and the dispatcher's
+# GITHUB_TOKEN makes that github-actions[bot]. Without this exact value every
+# failing-checks run stops before Claude starts.
+check "C1 the agent step admits exactly the dispatcher's github-actions[bot] as allowed_bots" 1 \
+  "$(fixer_step 'Fix failing checks' | cnt -Fx "          allowed_bots: 'github-actions[bot]'")"
+check "C1 the agent step sets allowed_bots once" 1 \
+  "$(fixer_step 'Fix failing checks' | cnt -E '^          allowed_bots:')"
 check "C1 the head ref expression appears only as an env value, never inside a run: line" 0 \
   "$(nc | grep -F 'steps.pr.outputs.head_ref' | grep -cvE '^[[:space:]]+[A-Z_]+: \$\{\{ steps\.pr\.outputs\.head_ref \}\}$' || true)"
 check_before "C2 default branch snapshot step precedes the agent step" fix-failing-checks \
