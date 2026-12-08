@@ -110,7 +110,7 @@ const splitFindings = (params: RuleParams): Finding[] => {
           ruleId: idToken ? 'publisher/id-token-with-code' : 'publisher/token-with-code',
           model,
           line: job.line,
-          message: `Job \`${job.id}\` publishes with ${idToken ? 'the `id-token: write` credential' : 'a long-lived npm token'} and must not also run a dependency install, build, test or lint command; run those in an earlier job and pass the result as an artifact.${info.commandTooDeep ? ' A command in it nests wrappers more deeply than the check reads, so it is treated as one that runs code.' : ''}`
+          message: `Job \`${job.id}\` publishes with ${idToken ? 'the `id-token: write` credential' : 'a long-lived npm token'} and must not also run a dependency install, build, test or lint command, or a global install (\`npm install -g\`, \`pnpm add -g\`, \`yarn global add\`); run those in an earlier job and pass the result as an artifact. An npm self-upgrade is allowed only when it is pinned to an exact version — \`npm install -g npm@<x.y.z>\` with no other flag and the registry left at npmjs.org.${info.commandTooDeep ? ' A command in it nests wrappers more deeply than the check reads, so it is treated as one that runs code.' : ''}`
         })
       );
     }

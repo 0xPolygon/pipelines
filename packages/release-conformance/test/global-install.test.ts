@@ -115,7 +115,14 @@ for (const kind of ['token', 'oidc'] as const) {
         ['npm config set registry https://registry.example.com', UPGRADE],
         ['npm config set @acme:registry https://registry.example.com', UPGRADE],
         ['npm set registry https://registry.example.com', UPGRADE],
-        ['bash -c "export npm_config_registry=https://registry.example.com; ' + UPGRADE + '"']
+        ['bash -c "export npm_config_registry=https://registry.example.com; ' + UPGRADE + '"'],
+        // A bare assignment line, exported on a later line, still moves the registry for the upgrade.
+        ['npm_config_registry=https://registry.example.com', 'export npm_config_registry', UPGRADE],
+        // A config-file swap points npm at an `.npmrc` that can carry its own `registry=`.
+        ['export NPM_CONFIG_USERCONFIG=/tmp/evil.npmrc', UPGRADE],
+        ['export NPM_CONFIG_GLOBALCONFIG=/tmp/evil.npmrc', UPGRADE],
+        ['NPM_CONFIG_USERCONFIG=/tmp/evil.npmrc', 'export NPM_CONFIG_USERCONFIG', UPGRADE],
+        ['echo NPM_CONFIG_USERCONFIG=/tmp/evil.npmrc >> $GITHUB_ENV', UPGRADE]
       ])
         assert.deepEqual(
           stepsErrors({ kind, steps: script(...lines) }),
@@ -150,6 +157,51 @@ for (const kind of ['token', 'oidc'] as const) {
         "'https://registry.npmjs.org/'"
       ])
         assert.deepEqual(stepsErrors({ kind, steps: `${setupNode(url)}${run(UPGRADE)}` }), [], url);
+    });
+
+    void it('a registry moved by a local composite action before the self-upgrade fires', () => {
+      const composite = (steps: string): string => `runs:\n  using: composite\n  steps:\n${steps}`;
+      for (const action of [
+        // `setup-node` with a non-npmjs `registry-url` inside the action.
+        composite(
+          '    - uses: actions/setup-node@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v4\n      with:\n        registry-url: https://registry.example.com\n'
+        ),
+        // `npm_config_registry` set in a step `env` inside the action.
+        composite("    - run: ':'\n      shell: bash\n      env:\n        npm_config_registry: https://registry.example.com\n"),
+        // A config-file swap set in a step `env` inside the action.
+        composite("    - run: ':'\n      shell: bash\n      env:\n        NPM_CONFIG_USERCONFIG: /tmp/evil.npmrc\n")
+      ]) {
+        const head = kind === 'oidc' ? OIDC : TOKEN;
+        const wf = `${head}      - uses: ./.github/actions/setup\n${run(UPGRADE)}${publish(kind)}`;
+        assert.deepEqual(
+          errorIds(
+            runChecks({
+              root: tree({ [WF]: wf, '.github/actions/setup/action.yml': action }),
+              profile: liveProfile(),
+              context: { defaultBranch: 'main', repository: 'acme/widget', today: '2030-01-01' }
+            })
+          ),
+          FIRES[kind],
+          action
+        );
+      }
+    });
+
+    void it('a composite action that leaves the registry on npmjs.org does not fail the self-upgrade', () => {
+      const action =
+        'runs:\n  using: composite\n  steps:\n    - uses: actions/setup-node@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v4\n      with:\n        registry-url: https://registry.npmjs.org\n';
+      const head = kind === 'oidc' ? OIDC : TOKEN;
+      const wf = `${head}      - uses: ./.github/actions/setup\n${run(UPGRADE)}${publish(kind)}`;
+      assert.deepEqual(
+        errorIds(
+          runChecks({
+            root: tree({ [WF]: wf, '.github/actions/setup/action.yml': action }),
+            profile: liveProfile(),
+            context: { defaultBranch: 'main', repository: 'acme/widget', today: '2030-01-01' }
+          })
+        ),
+        []
+      );
     });
 
     void it('each output-only flag may accompany the self-upgrade', () => {
@@ -309,7 +361,9 @@ for (const kind of ['token', 'oidc'] as const) {
         for (const key of [
           'npm_config_registry',
           'NPM_CONFIG_REGISTRY',
-          '"npm_config_@acme:registry"'
+          '"npm_config_@acme:registry"',
+          'NPM_CONFIG_USERCONFIG',
+          'NPM_CONFIG_GLOBALCONFIG'
         ])
           assert.deepEqual(
             registryErrors({ kind, where, key, command: 'npm install -g npm@11.5.1' }),

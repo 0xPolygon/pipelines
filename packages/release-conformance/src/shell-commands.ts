@@ -316,6 +316,14 @@ const LOG_LEVELS = new Set([
 ]);
 /** An environment variable that sets the npm registry, unscoped or scoped (`npm_config_@acme:registry`), in any case. */
 const REGISTRY_ASSIGNMENT = /(?:^|[\s;&|"'])npm_config_(?:@[^\s=:"']+:)?registry["']?=/i;
+/**
+ * An assignment of an environment variable that points the npm client at a different config file
+ * (`NPM_CONFIG_USERCONFIG`, `NPM_CONFIG_GLOBALCONFIG`): that file can carry its own `registry=`, so moving
+ * npm onto one moves the registry. Matched as an assignment (a `=` follows), so it catches `export
+ * NPM_CONFIG_USERCONFIG=…`, a bare `NPM_CONFIG_USERCONFIG=…` line and the same text written to `$GITHUB_ENV`.
+ * A bare reference (`$NPM_CONFIG_USERCONFIG`) is a redirect target, caught by `NPMRC_TARGET` below.
+ */
+const CONFIG_FILE_ASSIGNMENT = /(?:^|[\s;&|"'])npm_config_(?:user|global)config["']?=/i;
 /** A file the npm client reads its registry from: a project, user or global `.npmrc`, or the paths that name one. */
 const NPMRC_TARGET = /(?:^|\/)\.?npmrc$|NPM_CONFIG_(?:USER|GLOBAL)CONFIG/i;
 const REGISTRY_CONFIG_KEY = /^(?:@[^:=]+:)?registry(?:=|$)/;
@@ -324,7 +332,7 @@ const REGISTRY_CONFIG_KEY = /^(?:@[^:=]+:)?registry(?:=|$)/;
  * `.npmrc` (redirection or `tee`), or `npm config set registry` (scoped or not; `npm set` is its alias).
  */
 const movesNpmRegistry = ({ segment, words }: { segment: string; words: string[] }): boolean => {
-  if (REGISTRY_ASSIGNMENT.test(segment)) return true;
+  if (REGISTRY_ASSIGNMENT.test(segment) || CONFIG_FILE_ASSIGNMENT.test(segment)) return true;
   if (redirectTargets(segment).some((target) => NPMRC_TARGET.test(target))) return true;
   const name = stripVersion(basename(words[0] ?? ''));
   if (name === 'tee') return words.slice(1).some((word) => NPMRC_TARGET.test(word));
@@ -1779,7 +1787,15 @@ export const analyzeShell = ({
   const functions = definedFunctions(normalized);
   for (const segment of splitSegments({ text: normalized, prose })) {
     const { words, prefixed } = commandWords(segment);
-    if (words.length === 0) continue;
+    if (words.length === 0) {
+      // A line that is only a registry or config-file assignment (`npm_config_registry=…`, later `export`ed)
+      // runs no command, so it is skipped below, but it still moves the registry for the commands that follow.
+      if (movesNpmRegistry({ segment, words })) {
+        moved = true;
+        facts.movesRegistry = true;
+      }
+      continue;
+    }
     if (words[0] === 'cd') {
       cwd = words[1];
       continue;

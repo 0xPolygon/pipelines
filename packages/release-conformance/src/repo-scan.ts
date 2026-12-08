@@ -40,6 +40,7 @@ import {
   NPM_TOKEN_KEYS,
   parseWorkflow,
   secretReferences,
+  setsRegistry,
   unreadableWorkflow
 } from './workflow-model.ts';
 
@@ -787,6 +788,23 @@ const INERT_ACTIONS = new Set([
 /** The only `registry-url` that keeps the npm self-upgrade on the registry the job already trusts. */
 const NPMJS_REGISTRY_URL = /^https:\/\/registry\.npmjs\.org\/?$/;
 
+/**
+ * True when a `setup-node` step points the npm client at a registry other than npmjs.org: it writes an
+ * `.npmrc` that persists for the rest of the job, so a later npm self-upgrade would pull from that registry.
+ * Read for a job's own steps and for the steps of a local composite action it uses.
+ */
+const setupNodeMovesRegistry = ({
+  uses,
+  with: withInputs
+}: {
+  uses: string | undefined;
+  with: Record<string, string>;
+}): boolean => {
+  if (uses === undefined || uses.split('@')[0]?.toLowerCase() !== 'actions/setup-node') return false;
+  const url = withInputs['registry-url'];
+  return url !== undefined && !NPMJS_REGISTRY_URL.test(url.trim());
+};
+
 /** True for a `with:` value that switches an install on (`run_install: true`, or a list of install settings); an expression counts as on. */
 const truthyInput = (value: string | undefined): boolean =>
   value !== undefined && !['', 'false', 'null', '0', 'no'].includes(value.trim().toLowerCase());
@@ -1122,9 +1140,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     if (
       step.uses !== undefined &&
       !step.uses.local &&
-      step.uses.raw.split('@')[0]?.toLowerCase() === 'actions/setup-node' &&
-      step.with['registry-url'] !== undefined &&
-      !NPMJS_REGISTRY_URL.test(step.with['registry-url'].trim())
+      setupNodeMovesRegistry({ uses: step.uses.raw, with: step.with })
     )
       registryMoved = true;
     if (step.run !== undefined) {
@@ -1208,6 +1224,11 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
         .filter(([key, expression]) => isNpmTokenRef({ key, expression }))
         .map(([key]) => key);
       for (const inner of read.steps) {
+        // A step of the action that moves the npm registry (`setup-node` with a non-npmjs `registry-url`, or
+        // `npm_config_registry`/a config-file variable in its `env`) sends a later self-upgrade — in this
+        // action or the job — to a registry the check never saw. Read before the step's own `run:`.
+        if (setupNodeMovesRegistry({ uses: inner.uses, with: inner.with }) || setsRegistry(inner.env))
+          registryMoved = true;
         // The token reaches an action step through the calling step's `env`, or by naming the input that carries it.
         if (outerEnvToken || tokenInputs.some((name) => referencesInput({ step: inner, name }))) {
           const what =

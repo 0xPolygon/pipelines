@@ -138,9 +138,17 @@ export const usesSecretsDynamically = (text: string): boolean => {
 /** Environment variable names the npm client reads its registry token from. */
 export const NPM_TOKEN_KEYS = new Set(['NODE_AUTH_TOKEN', 'NPM_TOKEN']);
 
-/** An `env` that points the npm client at another registry: `npm_config_registry` or a scoped `npm_config_@scope:registry`. */
-const setsRegistry = (env: unknown): boolean =>
-  isRecord(env) && Object.keys(env).some((key) => /^npm_config_(?:@[^:]+:)?registry$/i.test(key));
+/**
+ * An `env` that points the npm client at another registry: `npm_config_registry`, a scoped
+ * `npm_config_@scope:registry`, or `NPM_CONFIG_USERCONFIG` / `NPM_CONFIG_GLOBALCONFIG`, which point it at a
+ * config file that can carry its own `registry=`.
+ */
+export const setsRegistry = (env: unknown): boolean =>
+  isRecord(env) &&
+  Object.keys(env).some(
+    (key) =>
+      /^npm_config_(?:@[^:]+:)?registry$/i.test(key) || /^npm_config_(?:user|global)config$/i.test(key)
+  );
 
 /** Entries that reference a secret, plus every npm token variable whatever its value. */
 const envSecretRefs = (env: unknown): EnvSecretRef[] => {
