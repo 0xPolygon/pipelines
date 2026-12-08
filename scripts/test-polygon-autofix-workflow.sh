@@ -9,9 +9,10 @@
 # concurrency group the trigger and the agent share, or an unpinned action.
 #
 # It also pins the gh-aw version the lock file is compiled with. When that
-# gh-aw is available (GH_AW_BIN, or the `gh aw` extension), it recompiles the
-# .md in a scratch repository and fails if the result differs from the
-# committed lock file. Without it that check is skipped; the lock file's own
+# gh-aw version is available (GH_AW_BIN, or the `gh aw` extension), it
+# recompiles the .md in a scratch repository and fails if the result differs
+# from the committed lock file. Without it, or with another version (CI
+# runners ship an older `gh aw`), that check is skipped; the lock file's own
 # activation step still refuses to run a lock that is stale against its .md.
 #
 # To recompile after editing polygon-autofix.md, from the repository root:
@@ -206,17 +207,28 @@ if ! grep -qE '^(PASS|FAIL): ' <<<"$RESULTS"; then
 fi
 
 # ---- lock file in sync with its source ----------------------------------
+# GH_AW_BIN names a gh-aw to use and must be the pinned version. Otherwise a
+# `gh aw` extension is used only at the pinned version: CI runners ship their
+# own, older one, which compiles differently and proves nothing here.
+gh_aw_version() { "$@" version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1; }
 GH_AW=()
 if [ -n "${GH_AW_BIN:-}" ]; then
   GH_AW=("$GH_AW_BIN")
-elif gh aw version >/dev/null 2>&1; then
-  GH_AW=(gh aw)
-fi
-if [ "${#GH_AW[@]}" -eq 0 ]; then
-  echo "SKIP: lock file in sync with source (no gh-aw; set GH_AW_BIN or install the gh aw extension $GH_AW_VERSION)"
-elif ! "${GH_AW[@]}" version 2>/dev/null | grep -qF "$GH_AW_VERSION"; then
-  fail "lock file in sync with source (gh-aw is $("${GH_AW[@]}" version 2>/dev/null | head -1), want $GH_AW_VERSION)"
+  FOUND="$(gh_aw_version "$GH_AW_BIN")"
+  if [ "$FOUND" != "$GH_AW_VERSION" ]; then
+    fail "lock file in sync with source (GH_AW_BIN is gh-aw ${FOUND:-unknown}, want $GH_AW_VERSION)"
+    GH_AW=()
+  fi
+elif FOUND="$(gh_aw_version gh aw)" && [ -n "$FOUND" ]; then
+  if [ "$FOUND" = "$GH_AW_VERSION" ]; then
+    GH_AW=(gh aw)
+  else
+    echo "SKIP: lock file in sync with source (gh aw is $FOUND, want $GH_AW_VERSION; set GH_AW_BIN to run it)"
+  fi
 else
+  echo "SKIP: lock file in sync with source (no gh-aw; set GH_AW_BIN or install the gh aw extension $GH_AW_VERSION)"
+fi
+if [ "${#GH_AW[@]}" -gt 0 ]; then
   mkdir -p "$WORK/repo/.github/workflows"
   cp "$SOURCE" "$WORK/repo/.github/workflows/polygon-autofix.md"
   if (cd "$WORK/repo" && git init -q &&
