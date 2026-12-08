@@ -12258,8 +12258,21 @@ const scanJob = ({ job, env }) => {
                 return inner.publishes && !inner.runsOtherCode;
             }));
     };
-    /** Whether a command an action is given runs other code, judged as a `run:` line is. */
-    const commandsRunCode = (text) => shell_commands_analyzeShell({ text, publishingScript }).runsOtherCode;
+    /**
+     * Whether a command an action is given (a `changesets/action` publish or version input, in the job or in a
+     * local composite action) runs other code, judged as a `run:` line is: the exact npm self-upgrade is code
+     * once the job holds registry text, and is then named in the finding like a `run:` line's.
+     */
+    const commandsRunCode = (text) => {
+        const facts = shell_commands_analyzeShell({ text, publishingScript });
+        for (const upgrade of facts.npmUpgrades)
+            if (!upgrade.allowed || touchesRegistry)
+                blockedUpgrades.push(upgrade.command);
+        // As in `readShell`, the blocked self-upgrade is also what the `id-token: write` rule reads.
+        if (facts.npmSelfUpgrade === true && touchesRegistry)
+            runsCode = true;
+        return facts.runsOtherCode || (facts.npmSelfUpgrade === true && touchesRegistry);
+    };
     /**
      * Whether any text of the job (step scripts, comments included; `env` keys and values at step, job and
      * workflow level; the same of every local composite action it uses; `actions/setup-node` with a

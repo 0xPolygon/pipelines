@@ -558,6 +558,86 @@ for (const kind of ['token', 'oidc'] as const) {
         );
     });
 
+    // The self-upgrade is judged the same wherever it is written: a `changesets/action` input, in the job or
+    // in a local composite action, gets the registry-text test a `run:` line gets.
+    void it('the exact self-upgrade in a changesets/action input is judged by the job registry text', () => {
+      const action = (input: string, command: string): string =>
+        `      - uses: changesets/action@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1\n        env:\n          NODE_AUTH_TOKEN: \${{ secrets.NPM_TOKEN }}\n        with:\n          ${input}: ${command}\n`;
+      const withRegistry = (text: string): string =>
+        text.replace(
+          '    steps:\n',
+          '    env:\n      NPM_CONFIG_REGISTRY: https://registry.example.com\n    steps:\n'
+        );
+      const head = kind === 'oidc' ? OIDC : TOKEN;
+      const check = (files: Record<string, string>): string[] =>
+        errorIds(
+          runChecks({
+            root: tree(files),
+            profile: liveProfile(),
+            context: { defaultBranch: 'main', repository: 'acme/widget', today: '2030-01-01' }
+          })
+        );
+      const chained = `${UPGRADE} && pnpm changeset publish`;
+      for (const input of ['publish', 'publish-script'])
+        assert.deepEqual(
+          check({ [WF]: withRegistry(`${head}${action(input, chained)}`) }),
+          FIRES[kind],
+          `${input} with registry text`
+        );
+      // The same step inside a local composite action the job uses.
+      const composite = `runs:\n  using: composite\n  steps:\n    - uses: changesets/action@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1\n      with:\n        publish: ${chained}\n`;
+      assert.deepEqual(
+        check({
+          [WF]: withRegistry(`${head}      - uses: ./.github/actions/rel\n${publish(kind)}`),
+          '.github/actions/rel/action.yml': composite
+        }),
+        FIRES[kind],
+        'composite with registry text'
+      );
+      // Registry text held by the composite itself reaches its own changesets step.
+      assert.deepEqual(
+        check({
+          [WF]: `${head}      - uses: ./.github/actions/rel\n${publish(kind)}`,
+          '.github/actions/rel/action.yml': composite.replace(
+            'steps:\n',
+            'steps:\n    - run: echo hi\n      env:\n        npm_config_registry: https://registry.example.com\n'
+          )
+        }),
+        FIRES[kind],
+        'composite step env registry'
+      );
+      // Without registry text the same self-upgrade passes, and a plain publish is unchanged by registry text.
+      assert.deepEqual(
+        check({ [WF]: `${head}${action('publish', chained)}` }),
+        [],
+        'clean changesets/action self-upgrade'
+      );
+      assert.deepEqual(
+        check({
+          [WF]: `${head}      - uses: ./.github/actions/rel\n${publish(kind)}`,
+          '.github/actions/rel/action.yml': composite.replace(UPGRADE + ' && ', '')
+        }),
+        [],
+        'clean composite self-upgrade or plain publish'
+      );
+      assert.deepEqual(
+        check({ [WF]: withRegistry(`${head}${action('publish', 'pnpm changeset publish')}`) }),
+        [],
+        'plain publish with registry text'
+      );
+    });
+
+    void it('the finding names a self-upgrade blocked inside a changesets/action input', () => {
+      const text = `${kind === 'oidc' ? OIDC : TOKEN}      - uses: changesets/action@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1\n        env:\n          NODE_AUTH_TOKEN: \${{ secrets.NPM_TOKEN }}\n          NPM_CONFIG_REGISTRY: https://registry.example.com\n        with:\n          publish: ${UPGRADE} && pnpm changeset publish\n`;
+      const result = runChecks({
+        root: tree({ [WF]: text }),
+        profile: liveProfile(),
+        context: { defaultBranch: 'main', repository: 'acme/widget', today: '2030-01-01' }
+      });
+      const message = result.findings.find((f) => f.severity === 'error')?.message ?? '';
+      assert.match(message, /It judged `npm install -g npm@11\.5\.1`/);
+    });
+
     void it('pnpm fetch fires', () => {
       assert.deepEqual(errorsFor({ kind, command: 'pnpm fetch' }), FIRES[kind]);
     });
