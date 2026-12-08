@@ -638,6 +638,38 @@ for (const kind of ['token', 'oidc'] as const) {
       assert.match(message, /It judged `npm install -g npm@11\.5\.1`/);
     });
 
+    // A package script a `run:` line calls is read like the `run:` line: the exact self-upgrade in its body is
+    // code once the job holds registry text.
+    void it('the exact self-upgrade in a package script body is judged by the job registry text', () => {
+      const releaseStep =
+        kind === 'oidc'
+          ? run('pnpm run release')
+          : '      - run: pnpm run release\n        env:\n          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}\n';
+      const manifest = (body: string): string => JSON.stringify({ scripts: { release: body } });
+      const withRegistry = (text: string): string =>
+        text.replace(
+          '    steps:\n',
+          '    env:\n      NPM_CONFIG_REGISTRY: https://registry.example.com\n    steps:\n'
+        );
+      const head = kind === 'oidc' ? OIDC : TOKEN;
+      const check = (text: string, body: string): CheckResult =>
+        runChecks({
+          root: tree({ [WF]: text, 'package.json': manifest(body) }),
+          profile: liveProfile(),
+          context: { defaultBranch: 'main', repository: 'acme/widget', today: '2030-01-01' }
+        });
+      const body = `${UPGRADE} && changeset publish`;
+      const fired = check(withRegistry(`${head}${releaseStep}`), body);
+      assert.deepEqual(errorIds(fired), FIRES[kind], 'script body with registry text');
+      const message = fired.findings.find((f) => f.severity === 'error')?.message ?? '';
+      assert.match(message, /It judged `npm install -g npm@11\.5\.1`/);
+      assert.deepEqual(
+        errorIds(check(`${head}${releaseStep}`, body)),
+        [],
+        'script body without registry text'
+      );
+    });
+
     void it('pnpm fetch fires', () => {
       assert.deepEqual(errorsFor({ kind, command: 'pnpm fetch' }), FIRES[kind]);
     });

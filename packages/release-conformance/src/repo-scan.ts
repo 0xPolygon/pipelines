@@ -1107,6 +1107,13 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       bodies.length > 0 &&
       bodies.every((body) => {
         const inner = analyzeShell({ text: body });
+        // The exact self-upgrade in a script body is code once the job holds registry text, as in a `run:` line.
+        for (const upgrade of inner.npmUpgrades)
+          if (!upgrade.allowed || touchesRegistry) blockedUpgrades.push(upgrade.command);
+        if (inner.npmSelfUpgrade === true && touchesRegistry) {
+          runsCode = true;
+          return false;
+        }
         return inner.publishes && !inner.runsOtherCode;
       })
     );
@@ -1123,7 +1130,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       if (!upgrade.allowed || touchesRegistry) blockedUpgrades.push(upgrade.command);
     // As in `readShell`, the blocked self-upgrade is also what the `id-token: write` rule reads.
     if (facts.npmSelfUpgrade === true && touchesRegistry) runsCode = true;
-    return facts.runsOtherCode || (facts.npmSelfUpgrade === true && touchesRegistry);
+    return facts.runsOtherCode;
   };
 
   /**
