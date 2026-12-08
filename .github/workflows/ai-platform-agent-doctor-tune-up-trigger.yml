@@ -1,0 +1,40 @@
+# Thin trigger for the Agent Doctor tune-up reusable workflow
+# (ai-platform-agent-doctor-tune-up.yml). This file owns the schedule,
+# permissions and per-repo settings; all logic lives in the reusable
+# workflow. Consuming repos copy this file (or the agent-doctor plugin's
+# skills/tune-up/assets/agent-doctor-tune-up.yml) and point `uses:` at:
+#   0xPolygon/pipelines/.github/workflows/ai-platform-agent-doctor-tune-up.yml@<sha> # main
+#
+# Without the AGENT_DOCTOR_APP_* secrets the run skips with a notice.
+
+name: Agent Doctor Tune-up
+
+on:
+  schedule:
+    # Mondays 14:23 UTC. Off the hour, since GitHub delays top-of-hour cron runs.
+    - cron: '23 14 * * 1'
+  workflow_dispatch:
+    inputs:
+      window_days:
+        description: Days of history to read
+        type: number
+        default: 7
+
+concurrency:
+  group: agent-doctor-tune-up
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  tune-up:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/ai-platform-agent-doctor-tune-up.yml
+    with:
+      window_days: ${{ inputs.window_days || 7 }}
+    secrets:
+      CLAUDE_API_KEY: ${{ secrets.ANTHROPIC_API_KEY_GITHUB_ACTIONS }}
+      AGENT_DOCTOR_APP_ID: ${{ secrets.AGENT_DOCTOR_APP_ID }}
+      AGENT_DOCTOR_APP_PRIVATE_KEY: ${{ secrets.AGENT_DOCTOR_APP_PRIVATE_KEY }}

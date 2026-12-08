@@ -1,0 +1,321 @@
+# .github/workflows/ai-platform-agent-doctor-tune-up.yml
+#
+# Reusable workflow (on: workflow_call) that keeps a repository's agent
+# harness (AGENTS.md and CLAUDE.md) current. Once a week, if the default
+# branch changed, Claude runs the agent-doctor `tune-up` skill from
+# 0xPolygon/polygon-core-plugins against the week's commits, merged PRs and
+# review comments, and this workflow opens or updates one PR with the edits.
+#
+# Consumers add a thin trigger workflow (see
+# ai-platform-agent-doctor-tune-up-trigger.yml, or the agent-doctor plugin's
+# skills/tune-up/assets/agent-doctor-tune-up.yml):
+#
+#   on:
+#     schedule:
+#       - cron: '23 14 * * 1'
+#     workflow_dispatch:
+#   permissions: {}
+#   jobs:
+#     tune-up:
+#       permissions:
+#         contents: read
+#         pull-requests: read
+#       uses: 0xPolygon/pipelines/.github/workflows/ai-platform-agent-doctor-tune-up.yml@<sha> # main
+#       secrets:
+#         CLAUDE_API_KEY: ${{ secrets.ANTHROPIC_API_KEY_GITHUB_ACTIONS }}
+#         AGENT_DOCTOR_APP_ID: ${{ secrets.AGENT_DOCTOR_APP_ID }}
+#         AGENT_DOCTOR_APP_PRIVATE_KEY: ${{ secrets.AGENT_DOCTOR_APP_PRIVATE_KEY }}
+#
+# Two jobs:
+#   1. gate: skips the week when there is nothing to do. No app secrets, no
+#      commits in the window from a person or an agent bot (this workflow's
+#      own merges, dependency bots and release bots don't count), or an open
+#      tune-up PR that a human has pushed to.
+#   2. tune-up: Claude edits files with a read-only GITHUB_TOKEN and cannot
+#      commit or push. A deterministic step then rejects the run if anything
+#      other than AGENTS.md / CLAUDE.md changed, and only after that is a
+#      write token minted, scoped to this repository, to push signed commits
+#      to the rolling `agent-doctor/tune-up` branch and open the PR.
+#
+# The GitHub App behind AGENT_DOCTOR_APP_* needs, on its installations:
+#   - Contents: read on 0xPolygon/polygon-core-plugins (private; holds the skill)
+#   - Contents: write and Pull requests: write on each consuming repository
+# PRs opened with an App token trigger the repository's CI, unlike
+# GITHUB_TOKEN PRs, so required checks run on the tune-up PR.
+
+name: Agent Doctor Tune-up
+
+on:
+  workflow_call:
+    inputs:
+      window_days:
+        description: Days of history to read. The run skips when the default branch has no commits in this window.
+        type: number
+        required: false
+        default: 7
+      model:
+        description: >-
+          Claude model. Empty (the default) uses the caller's
+          DEFAULT_AGENT_DOCTOR_MODEL Actions variable, then claude-opus-5-5.
+          The run is weekly and the work is judgment (which review comments
+          are real conventions), so it defaults to the larger model.
+        type: string
+        required: false
+        default: ''
+      agent_bots:
+        description: >-
+          Comma-separated bot logins whose commits count as activity for the
+          gate, because they are coding agents. Commits by any other bot
+          (dependabot, renovate, release bots) do not count.
+        type: string
+        required: false
+        default: 'claude[bot],Copilot,copilot-swe-agent[bot]'
+      plugins_ref:
+        description: Ref of 0xPolygon/polygon-core-plugins to load the agent-doctor plugin from.
+        type: string
+        required: false
+        default: 'main'
+      labels:
+        description: Comma-separated labels for the tune-up PR.
+        type: string
+        required: false
+        default: 'agent-doctor'
+    secrets:
+      CLAUDE_API_KEY:
+        required: true
+      AGENT_DOCTOR_APP_ID:
+        required: false
+      AGENT_DOCTOR_APP_PRIVATE_KEY:
+        required: false
+
+permissions: {}
+
+env:
+  PR_BRANCH: agent-doctor/tune-up
+  # Conventional-commit form so PR-title lint passes. The gate also uses it to
+  # ignore this workflow's own merges, so keep it in sync with the tune-up
+  # skill's Step 1.
+  PR_TITLE: 'docs(agents): weekly agent harness tune-up'
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+      base: ${{ steps.gate.outputs.base }}
+      since: ${{ steps.gate.outputs.since }}
+    steps:
+      - name: Decide whether to run
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DAYS: ${{ inputs.window_days }}
+          AGENT_BOTS: ${{ inputs.agent_bots }}
+          HAS_APP: ${{ secrets.AGENT_DOCTOR_APP_ID != '' && secrets.AGENT_DOCTOR_APP_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+
+          skip() {
+            echo "::notice::Agent Doctor tune-up skipped: $1"
+            printf '## Agent Doctor tune-up skipped\n\n%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          # Skip, not fail, so the caller can be rolled out before the App is.
+          [ "$HAS_APP" = "true" ] || skip "AGENT_DOCTOR_APP_ID and AGENT_DOCTOR_APP_PRIVATE_KEY are not set."
+
+          base=$(gh api "repos/$REPO" --jq .default_branch)
+          since=$(date -u -d "$DAYS days ago" +%Y-%m-%dT%H:%M:%SZ)
+
+          # Commits on the default branch in the window from a person or an
+          # agent bot, minus this workflow's own commits and merges. Commits
+          # with no linked account count as a person.
+          count=$(gh api "repos/$REPO/commits?sha=$base&since=$since&per_page=100" --paginate \
+            --jq '.[]
+                  | select((.commit.message | startswith(env.PR_TITLE)) or (.commit.message | contains(env.PR_BRANCH)) | not)
+                  | select(.author.type != "Bot"
+                           or ((.author.login // "") as $l | env.AGENT_BOTS | split(",") | map(gsub("^ +| +$"; "")) | index($l)))
+                  | .sha' | wc -l)
+          echo "Commits on $base since $since (after filters): $count"
+          [ "$count" -gt 0 ] || skip "No commits on $base in the last $DAYS days."
+
+          # The next push replaces the tune-up branch, so never run over a
+          # human's edits to the open PR. Commits without a linked account
+          # count as human.
+          pr=$(gh pr list -R "$REPO" --head "$PR_BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$pr" ]; then
+            human=$(gh api "repos/$REPO/pulls/$pr/commits" --paginate \
+              --jq '.[] | select(.author.type != "Bot") | .sha' | wc -l)
+            [ "$human" -eq 0 ] || skip "Open tune-up PR #$pr has commits from a human. Merge or close it first."
+          fi
+
+          {
+            echo "run=true"
+            echo "base=$base"
+            echo "since=$since"
+          } >> "$GITHUB_OUTPUT"
+
+  tune-up:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Read-only on purpose: Claude runs with this token. Writes use the App
+    # token minted after Claude exits.
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      BASE: ${{ needs.gate.outputs.base }}
+      SINCE: ${{ needs.gate.outputs.since }}
+      BODY_FILE: .agent-doctor/tune-up-pr.md
+      CLAUDE_MODEL: ${{ inputs.model || vars.DEFAULT_AGENT_DOCTOR_MODEL || 'claude-opus-5-5' }}
+    steps:
+      # Full commit history, blobs on demand. The skill reads the range from
+      # where the default branch stood when the window opened, which reaches
+      # commits merged in through long-lived integration branches with older
+      # commit dates; a --shallow-since fetch would cut those off.
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ needs.gate.outputs.base }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Mint plugin read token
+        id: plugins-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.AGENT_DOCTOR_APP_ID }}
+          private-key: ${{ secrets.AGENT_DOCTOR_APP_PRIVATE_KEY }}
+          owner: 0xPolygon
+          repositories: polygon-core-plugins
+          permission-contents: read
+
+      - name: Checkout the agent-doctor plugin
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: 0xPolygon/polygon-core-plugins
+          ref: ${{ inputs.plugins_ref }}
+          path: .agent-doctor-plugins
+          token: ${{ steps.plugins-token.outputs.token }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      # checkout's `path` must be inside the workspace; move the plugin out so
+      # it is not part of the diff Claude produces.
+      - name: Move the plugin out of the repository tree
+        run: mv .agent-doctor-plugins "$RUNNER_TEMP/polygon-core-plugins"
+
+      - name: Run the tune-up skill
+        uses: anthropics/claude-code-action@4845bacbb38b3c4b15d948f035349786f678e068 # v1.0.267
+        with:
+          anthropic_api_key: ${{ secrets.CLAUDE_API_KEY }}
+          github_token: ${{ github.token }}
+          plugin_marketplaces: ${{ runner.temp }}/polygon-core-plugins
+          plugins: agent-doctor@polygon-core-plugins
+          claude_args: |
+            --model ${{ env.CLAUDE_MODEL }}
+            --max-turns 120
+            --allowedTools "Skill,Read,Grep,Glob,Edit(AGENTS.md),Edit(**/AGENTS.md),Edit(CLAUDE.md),Edit(**/CLAUDE.md),Write(AGENTS.md),Write(**/AGENTS.md),Write(CLAUDE.md),Write(**/CLAUDE.md),Write(.agent-doctor/**)"
+            --allowedTools "Write(.changeset/agent-doctor-tune-up.md)"
+            --allowedTools "Bash(git log:*),Bash(git show:*),Bash(git diff:*),Bash(git ls-files:*),Bash(git ls-remote:*),Bash(git rev-list:*),Bash(git status:*),Bash(git rev-parse:*),Bash(date:*),Bash(mkdir -p .agent-doctor),Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh repo view:*),Bash(gh api:*)"
+            --disallowedTools "Bash(git commit:*),Bash(git push:*),Bash(git checkout:*),Bash(git switch:*),Bash(git reset:*),Bash(git fetch:*),Bash(git -c *),Bash(gh pr create:*),Bash(gh pr edit:*),Bash(gh pr comment:*),Bash(gh pr merge:*),Bash(gh pr review:*),Bash(curl *),Bash(wget *)"
+          prompt: |
+            Run the agent-doctor:tune-up skill (use the Skill tool) with these arguments:
+
+            ci days=${{ inputs.window_days }} base=${{ needs.gate.outputs.base }} body=.agent-doctor/tune-up-pr.md
+
+            Repository: ${{ github.repository }}. The window starts at ${{ needs.gate.outputs.since }};
+            origin/${{ needs.gate.outputs.base }} holds the full commit history. Agent bots whose
+            commits count as activity: ${{ inputs.agent_bots }}.
+
+            Follow the skill's rules: edit only AGENTS.md and CLAUDE.md files, write the PR body to
+            .agent-doctor/tune-up-pr.md only if you changed something, and do not commit or push.
+
+      - name: Check the diff
+        id: diff
+        run: |
+          set -euo pipefail
+          body="$RUNNER_TEMP/tune-up-pr.md"
+          if [ -f "$BODY_FILE" ]; then mv "$BODY_FILE" "$body"; fi
+          rmdir .agent-doctor 2>/dev/null || true
+
+          git add -A
+          git -c core.quotePath=false diff --cached --no-renames --name-status > "$RUNNER_TEMP/changes.txt"
+          cat "$RUNNER_TEMP/changes.txt"
+
+          if [ ! -s "$RUNNER_TEMP/changes.txt" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            # A body with no edits holds only questions for a human.
+            if [ -s "$body" ]; then
+              cat "$body" >> "$GITHUB_STEP_SUMMARY"
+            else
+              printf '## Agent Doctor tune-up\n\nNo changes recommended this week.\n' >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
+          fi
+
+          # Only AGENTS.md / CLAUDE.md anywhere in the tree, plus the skill's
+          # empty changeset for repos with a changeset gate. No deletions.
+          bad=$(awk -F'\t' '$1 == "D" || ($2 !~ /(^|\/)(AGENTS|CLAUDE)\.md$/ && !($1 == "A" && $2 == ".changeset/agent-doctor-tune-up.md"))' "$RUNNER_TEMP/changes.txt")
+          if [ -n "$bad" ]; then
+            echo "::error::The tune-up changed files it may not touch:"
+            echo "$bad"
+            exit 1
+          fi
+          if [ ! -s "$body" ]; then
+            echo "::error::The tune-up changed files but wrote no PR body to $BODY_FILE."
+            exit 1
+          fi
+
+          {
+            echo "changed=true"
+            echo "body=$body"
+            echo "repo_name=${GITHUB_REPOSITORY#*/}"
+          } >> "$GITHUB_OUTPUT"
+
+      # Minted only now, after Claude has exited, and scoped to this repository.
+      - name: Mint PR token
+        id: pr-token
+        if: steps.diff.outputs.changed == 'true'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.AGENT_DOCTOR_APP_ID }}
+          private-key: ${{ secrets.AGENT_DOCTOR_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.diff.outputs.repo_name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open or update the tune-up PR
+        id: pr
+        if: steps.diff.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        with:
+          token: ${{ steps.pr-token.outputs.token }}
+          base: ${{ needs.gate.outputs.base }}
+          branch: ${{ env.PR_BRANCH }}
+          title: ${{ env.PR_TITLE }}
+          commit-message: ${{ env.PR_TITLE }}
+          body-path: ${{ steps.diff.outputs.body }}
+          labels: ${{ inputs.labels }}
+          # Commits go through the GitHub API and are signed by the App, which
+          # the org's signed-commits ruleset requires.
+          sign-commits: true
+          delete-branch: true
+
+      - name: Summary
+        if: steps.pr.outputs.pull-request-url != ''
+        env:
+          PR_URL: ${{ steps.pr.outputs.pull-request-url }}
+          PR_OP: ${{ steps.pr.outputs.pull-request-operation }}
+        run: |
+          printf '## Agent Doctor tune-up\n\nPR %s: %s\n' "$PR_OP" "$PR_URL" >> "$GITHUB_STEP_SUMMARY"
