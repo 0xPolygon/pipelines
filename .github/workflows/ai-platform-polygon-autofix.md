@@ -1,11 +1,11 @@
 ---
-# Polygon Autofix: gh-aw source for polygon-autofix.lock.yml.
+# Polygon Autofix: gh-aw source for ai-platform-polygon-autofix.lock.yml.
 #
 # Edit this file, then recompile the lock file with the gh-aw CLI version
 # pinned in scripts/test-polygon-autofix-workflow.sh (GH_AW_VERSION), from the
 # repository root:
 #
-#   gh aw compile polygon-autofix --approve --action-mode action \
+#   gh aw compile ai-platform-polygon-autofix --approve --action-mode action \
 #     --action-tag <GH_AW_ACTIONS_SHA from that script>
 #
 # The test fails when the lock file and this source disagree.
@@ -15,7 +15,7 @@
 # Reusable workflow (on: workflow_call) that auto-fixes pull requests with the
 # Pi coding agent under GitHub Agentic Workflows (gh-aw), calling models
 # through OpenRouter. Consumers add the thin trigger workflow in
-# polygon-autofix-trigger.yml and pass OPENROUTER_API_KEY. Each consumer picks
+# ai-platform-polygon-autofix-trigger.yml and pass OPENROUTER_API_KEY. Each consumer picks
 # its own models with the `model` and `detection_model` inputs.
 #
 # Same behaviour as ai-platform-claude-autofix.yml:
@@ -42,22 +42,33 @@
 #
 # Loop control:
 #   - Attempt cap: gh-aw appends " [polygon-autofix]" to the title of every
-#     commit this workflow pushes. `resolve` counts them on the pull request
-#     and stops at max_attempts.
+#     fix commit this workflow pushes (not to the empty "ci: trigger checks"
+#     commit). `resolve` counts them on the pull request and stops at
+#     max_attempts.
 #   - Kill switch: the "ai-needs-human" label (shared with the Claude autofix).
 #     Added at the attempt cap, by the agent when a human decision is needed,
 #     and by `notify` on failure. Remove it to re-enable.
 #   - Per-run limits: max_turns, plus gh-aw's AI Credits budgets. The budgets
 #     are set per repository or organization with the Actions variables
-#     GH_AW_DEFAULT_MAX_AI_CREDITS (agent, default 1000) and
-#     GH_AW_DEFAULT_DETECTION_MAX_AI_CREDITS (detection, default 400).
+#     GH_AW_DEFAULT_MAX_AI_CREDITS (agent, default 1000),
+#     GH_AW_DEFAULT_DETECTION_MAX_AI_CREDITS (detection, default 400) and
+#     GH_AW_DEFAULT_MAX_DAILY_AI_CREDITS (all runs per 24 hours, default 5000).
 #     1 credit = 0.01 USD; -1 disables a budget. gh-aw takes only a literal
 #     for max-ai-credits, so it cannot be a workflow_call input.
 #
-# Concurrency: the trigger serialises whole runs per pull request branch, so
-# `resolve` checks the head only after any earlier run has pushed. A run whose
-# approved head moves anyway (a human push mid-run) fails its head check, and
-# `notify` then stands down instead of applying the kill switch.
+# Concurrency: the trigger drops events that cannot need a fix (approvals,
+# passing checks) before they queue, then serialises whole runs per pull
+# request branch with `queue: max`, so no pending run is discarded. `resolve`
+# therefore reads the head only after any earlier run has pushed. A review is
+# fixed on the live head; a check failure on a commit that is no longer the
+# head is skipped, since the new head gets its own checks. A run whose head
+# moves anyway (a human push mid-run) fails its head check, and `notify` then
+# stands down instead of applying the kill switch.
+#
+# Fix commits start CI only when the caller passes GH_AW_CI_TRIGGER_TOKEN and
+# the run pushes exactly one commit: GitHub starts no workflows for a push made
+# with GITHUB_TOKEN, so gh-aw then pushes an extra empty commit with that
+# token. The prompt asks the agent for a single commit.
 #
 # Path policy: gh-aw's protected-files policy, set to `blocked`. A patch that
 # touches .github/ or another top-level dot-folder, or a file named like a
@@ -136,6 +147,9 @@ engine:
   concurrency:
     group: polygon-autofix-pr-${{ needs.resolve.outputs.pr_number }}
     cancel-in-progress: false
+    # Every pending run waits its turn; the Actions default keeps only the
+    # newest pending run and drops the rest.
+    queue: max
 
 network:
   allowed:
@@ -321,7 +335,9 @@ jobs:
               if (!changesRequested && !claudeFallback) return skip('Review does not request changes.');
               if (!(await permitted(review.user))) return skip(`Reviewer ${review.user?.login} is not permitted.`);
               prNumber = context.payload.pull_request.number;
-              expectedSha = review.commit_id;
+              // A review asks for changes to the pull request, not to one
+              // commit: it is fixed on the live head (set below), so a review
+              // that waited behind an earlier run's push is still handled.
               out.mode = 'review-feedback';
               out.source = 'review';
             } else if (event === 'workflow_run' || event === 'check_suite') {
@@ -375,7 +391,19 @@ jobs:
             // The AI SDLC pipeline revises its own sdlc/* pull requests.
             if (pr.head.ref.startsWith('sdlc/')) return skip('SDLC pipeline pull request.');
             if ((pr.labels || []).some((l) => l.name === STOP_LABEL)) return skip(`The ${STOP_LABEL} label is present.`);
-            // A newer commit supersedes the event; it gets its own events.
+            if (out.mode === 'review-feedback') {
+              // The run may have waited in the queue: a review since dismissed,
+              // or followed by the same reviewer's approval, no longer applies.
+              const review = context.payload.review;
+              const reviews = await github.paginate(github.rest.pulls.listReviews, { ...repo, pull_number: prNumber, per_page: 100 });
+              const current = reviews.find((r) => r.id === review.id);
+              if (!current || current.state === 'DISMISSED') return skip(`Review ${review.id} was dismissed.`);
+              const approvedLater = reviews.some((r) => r.user?.id === review.user?.id && r.state === 'APPROVED' &&
+                Date.parse(r.submitted_at) > Date.parse(current.submitted_at));
+              if (approvedLater) return skip(`${review.user?.login} approved after review ${review.id}.`);
+              expectedSha = pr.head.sha;
+            }
+            // A newer commit supersedes a check failure; it gets its own events.
             if (!isSha(expectedSha) || pr.head.sha !== expectedSha) return skip(`Pull request #${prNumber} has moved past ${expectedSha}.`);
 
             if (out.mode === 'failing-checks') {
@@ -422,7 +450,9 @@ jobs:
         needs.agent.result == 'failure' ||
         needs.detection.result == 'failure' ||
         needs.safe_outputs.result == 'failure' ||
-        (needs.safe_outputs.result == 'success' && needs.safe_outputs.outputs.code_push_failure_count != '0')
+        (needs.safe_outputs.result == 'success' &&
+          needs.safe_outputs.outputs.code_push_failure_count != '' &&
+          needs.safe_outputs.outputs.code_push_failure_count != '0')
       )
     runs-on: ubuntu-latest
     permissions:
@@ -501,7 +531,7 @@ A check failed on the pull request's head commit. It may be a build, type, lint 
 
 ## Finish
 
-1. If you changed files, commit them on the current branch (`${{ needs.resolve.outputs.head_ref }}`) with a Conventional Commits message (`type(scope): description`), then call `push_to_pull_request_branch`. Do not create a branch, rebase, amend or force-push. The workflow appends `[polygon-autofix]` to your commit title.
+1. If you changed files, make exactly one commit on the current branch (`${{ needs.resolve.outputs.head_ref }}`), after all your edits, with a Conventional Commits message (`type(scope): description`), then call `push_to_pull_request_branch`. CI runs again only for a one-commit push. Do not create a branch, rebase, amend or force-push. The workflow appends `[polygon-autofix]` to your commit title.
 2. Call `add_comment` once with a short summary: what was wrong, what you changed, and, for review feedback, any item you intentionally did not act on and why.
 3. If there is nothing actionable, do not make an empty or cosmetic commit. Explain in your comment.
 4. If you cannot make a fix with confidence, or the fix needs a product decision, a protected file, or running something, do not commit. Explain your diagnosis in the comment and call `add_labels` with `ai-needs-human` so a human takes over.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Asserts the structure of the Polygon Autofix workflow (polygon-autofix.md,
-# compiled by gh-aw into polygon-autofix.lock.yml) and its trigger, so CI fails
+# Asserts the structure of the Polygon Autofix workflow (ai-platform-polygon-autofix.md,
+# compiled by gh-aw into ai-platform-polygon-autofix.lock.yml) and its trigger, so CI fails
 # when a change widens what the bot can do or breaks how a consumer calls it:
 # a write scope on the agent, a trigger that grants less (or more) than the
 # compiled jobs declare, a second required secret, a model that is no longer a
@@ -15,8 +15,8 @@
 # runners ship an older `gh aw`), that check is skipped; the lock file's own
 # activation step still refuses to run a lock that is stale against its .md.
 #
-# To recompile after editing polygon-autofix.md, from the repository root:
-#   gh aw compile polygon-autofix --approve --action-mode action \
+# To recompile after editing ai-platform-polygon-autofix.md, from the repository root:
+#   gh aw compile ai-platform-polygon-autofix --approve --action-mode action \
 #     --action-tag <GH_AW_ACTIONS_SHA below>
 #
 # Usage: bash scripts/test-polygon-autofix-workflow.sh [md] [lock] [trigger]
@@ -30,9 +30,9 @@ GH_AW_VERSION="v1.4.8"
 GH_AW_ACTIONS_SHA="77d9990c6365a3aec005be071518ac236abafce5"
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SOURCE="${1:-$REPO_ROOT/.github/workflows/polygon-autofix.md}"
-LOCK="${2:-$REPO_ROOT/.github/workflows/polygon-autofix.lock.yml}"
-TRIGGER="${3:-$REPO_ROOT/.github/workflows/polygon-autofix-trigger.yml}"
+SOURCE="${1:-$REPO_ROOT/.github/workflows/ai-platform-polygon-autofix.md}"
+LOCK="${2:-$REPO_ROOT/.github/workflows/ai-platform-polygon-autofix.lock.yml}"
+TRIGGER="${3:-$REPO_ROOT/.github/workflows/ai-platform-polygon-autofix-trigger.yml}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -132,9 +132,14 @@ check("lock: gh-aw PR checkout and base-config restore are off (checkout.pull-re
 // ---- one run per PR, without sharing the trigger group ----------------
 const agentGroup = String(agent.concurrency?.group ?? "");
 check("agent: concurrency is per pull request", agentGroup === "polygon-autofix-pr-${{ needs.resolve.outputs.pr_number }}", agentGroup);
-const triggerGroup = String(trigger.concurrency?.group ?? "");
+check("agent: pending runs queue instead of replacing each other", agent.concurrency?.queue === "max", agent.concurrency);
+// Job-level, so events the job `if:` drops never enter the queue.
+const triggerConcurrency = trigger.jobs?.["polygon-autofix"]?.concurrency ?? {};
+const triggerGroup = String(triggerConcurrency.group ?? "");
+check("trigger: no workflow-level concurrency (filtered events must not queue)", trigger.concurrency === undefined, trigger.concurrency);
 check("trigger: concurrency is per branch", triggerGroup.startsWith("polygon-autofix-branch-${{ ") && /head_branch/.test(triggerGroup), triggerGroup);
-check("trigger: concurrency never cancels a running fix", trigger.concurrency?.["cancel-in-progress"] === false);
+check("trigger: concurrency never cancels a running fix", triggerConcurrency["cancel-in-progress"] === false);
+check("trigger: pending runs queue instead of replacing each other", triggerConcurrency.queue === "max", triggerConcurrency);
 
 // ---- detection gates the push -----------------------------------------
 const detect = steps(jobs.detection).find((s) => s.env?.COPILOT_MODEL !== undefined);
@@ -159,10 +164,16 @@ check("labels: only ai-needs-human", eq(labels?.allowed, ["ai-needs-human"]), la
 const resolveEnv = steps(jobs.resolve).find((s) => s.env?.ATTEMPT_TAG !== undefined)?.env ?? {};
 check("resolve: attempt tag matches the commit suffix", resolveEnv.ATTEMPT_TAG === "[polygon-autofix]", resolveEnv.ATTEMPT_TAG);
 check("resolve: stop label is ai-needs-human", resolveEnv.STOP_LABEL === "ai-needs-human", resolveEnv.STOP_LABEL);
+const resolveScript = String(steps(jobs.resolve).find((s) => s.env?.ATTEMPT_TAG !== undefined)?.with?.script ?? "");
+const reviewBlock = resolveScript.split(`if (out.mode === ${Q}review-feedback${Q}) {`)[1]?.split("if (!isSha(expectedSha)")[0] ?? "";
+check("resolve: a review is fixed on the live head", reviewBlock.includes("expectedSha = pr.head.sha;"));
+check("resolve: a dismissed or since-approved review is skipped", resolveScript.includes(`current.state === ${Q}DISMISSED${Q}`) && resolveScript.includes(`r.state === ${Q}APPROVED${Q}`));
+check("prompt: asks for exactly one commit (CI re-runs only for a one-commit push)", sourceText.includes("make exactly one commit"));
 const notify = jobs.notify ?? {};
 const notifyIf = String(notify.if ?? "");
 check("notify: not gated on detection success (detection-gate: status-only)", !notifyIf.includes("detection_success") && !/^\s*\$\{\{\s*needs\.detection\.result == .success./.test(notifyIf), notifyIf);
 check("notify: fires on agent, detection or push failure", [`needs.agent.result == ${Q}failure${Q}`, `needs.detection.result == ${Q}failure${Q}`, "code_push_failure_count"].every((c) => notifyIf.includes(c)));
+check("notify: an unset push count is not a failure", notifyIf.includes(`code_push_failure_count != ${Q}${Q}`), notifyIf);
 const notifyScript = String(steps(notify).find((s) => s.name === "Comment and apply the kill-switch label")?.with?.script ?? "");
 check("notify: stands down when the PR head moved", notifyScript.includes("pr.head.sha !== process.env.HEAD_SHA"));
 check("notify: applies the same stop label", notifyScript.includes(`labels: [${Q}ai-needs-human${Q}]`));
@@ -173,9 +184,21 @@ check("trigger: events are review, workflow_run and check_suite", eq(Object.keys
 const tjobs = Object.entries(trigger.jobs ?? {});
 const [tname, tjob] = tjobs[0] ?? [];
 check("trigger: one job, polygon-autofix", tjobs.length === 1 && tname === "polygon-autofix", tjobs.map(([n]) => n));
-check("trigger: calls the compiled lock file", tjob?.uses === "./.github/workflows/polygon-autofix.lock.yml", tjob?.uses);
-check("trigger: inert in this repository", tjob?.if === `github.repository != ${Q}0xPolygon/pipelines${Q}`, tjob?.if);
-check("trigger: passes only OPENROUTER_API_KEY", eq(Object.keys(tjob?.secrets ?? {}), ["OPENROUTER_API_KEY"]), tjob?.secrets);
+check("trigger: calls the compiled lock file", tjob?.uses === "./.github/workflows/ai-platform-polygon-autofix.lock.yml", tjob?.uses);
+const tif = String(tjob?.if ?? "");
+check("trigger: inert in this repository", tif.startsWith(`github.repository != ${Q}0xPolygon/pipelines${Q} && (`), tif);
+// The filter must stay looser than resolve: it only drops events resolve
+// would skip anyway (approvals, plain comments, passing checks).
+const filters = [
+  `github.event.review.state == ${Q}changes_requested${Q}`,
+  `github.event.review.user.login == ${Q}claude[bot]${Q}`,
+  `startsWith(github.event.review.body, ${Q}Changes needed:${Q})`,
+  `github.event.workflow_run.conclusion == ${Q}failure${Q}`,
+  `github.event.check_suite.conclusion == ${Q}failure${Q}`,
+];
+check("trigger: drops only events resolve skips", filters.every((f) => tif.includes(f)), filters.filter((f) => !tif.includes(f)));
+check("trigger: passes OPENROUTER_API_KEY and GH_AW_CI_TRIGGER_TOKEN only", eq(Object.keys(tjob?.secrets ?? {}).sort(), ["GH_AW_CI_TRIGGER_TOKEN", "OPENROUTER_API_KEY"]), tjob?.secrets);
+check("lock: GH_AW_CI_TRIGGER_TOKEN is an optional secret", secrets.GH_AW_CI_TRIGGER_TOKEN?.required === false, secrets.GH_AW_CI_TRIGGER_TOKEN);
 check("trigger: sets both models", Boolean(tjob?.with?.model) && Boolean(tjob?.with?.detection_model), tjob?.with);
 const union = {};
 for (const job of Object.values(jobs)) {
@@ -230,11 +253,11 @@ else
 fi
 if [ "${#GH_AW[@]}" -gt 0 ]; then
   mkdir -p "$WORK/repo/.github/workflows"
-  cp "$SOURCE" "$WORK/repo/.github/workflows/polygon-autofix.md"
+  cp "$SOURCE" "$WORK/repo/.github/workflows/ai-platform-polygon-autofix.md"
   if (cd "$WORK/repo" && git init -q &&
-    "${GH_AW[@]}" compile polygon-autofix --approve --action-mode action \
+    "${GH_AW[@]}" compile ai-platform-polygon-autofix --approve --action-mode action \
       --action-tag "$GH_AW_ACTIONS_SHA" >"$WORK/compile.log" 2>&1); then
-    if diff -q "$WORK/repo/.github/workflows/polygon-autofix.lock.yml" "$LOCK" >/dev/null; then
+    if diff -q "$WORK/repo/.github/workflows/ai-platform-polygon-autofix.lock.yml" "$LOCK" >/dev/null; then
       pass "lock file in sync with source"
     else
       fail "lock file in sync with source (recompile: see the header of this script)"
