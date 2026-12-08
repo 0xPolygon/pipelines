@@ -124,8 +124,10 @@ export interface ShellFacts {
   allowedGlobal?: boolean;
   /** The allowed global change is the npm self-upgrade, the one install an npm registry setting can redirect. */
   npmSelfUpgrade?: boolean;
-  /** The text points the npm client at another registry (an `export`, an `.npmrc` write or `npm config set`). */
-  movesRegistry?: boolean;
+  /** The command is a global install of npm itself, whether or not it is the allowed exact-version form. */
+  npmUpgradeAttempt?: boolean;
+  /** Each command that globally installs npm itself, as written, and whether the check clears it on its own. */
+  npmUpgrades: { command: string; allowed: boolean }[];
 }
 
 /**
@@ -165,7 +167,8 @@ const noFacts = (): ShellFacts => ({
   runsOtherCode: false,
   scripts: [],
   registryRunners: [],
-  runnerSites: []
+  runnerSites: [],
+  npmUpgrades: []
 });
 
 const merge = (into: ShellFacts, from: ShellFacts): void => {
@@ -177,7 +180,7 @@ const merge = (into: ShellFacts, from: ShellFacts): void => {
   if (from.runsOtherCode) into.runsOtherCode = true;
   if (from.tooDeep) into.tooDeep = true;
   if (from.npmSelfUpgrade) into.npmSelfUpgrade = true;
-  if (from.movesRegistry) into.movesRegistry = true;
+  into.npmUpgrades.push(...from.npmUpgrades);
   into.scripts.push(...from.scripts);
   into.registryRunners.push(...from.registryRunners);
   into.runnerSites.push(...from.runnerSites);
@@ -314,30 +317,6 @@ const LOG_LEVELS = new Set([
   'verbose',
   'silly'
 ]);
-/** An environment variable that sets the npm registry, unscoped or scoped (`npm_config_@acme:registry`), in any case. */
-const REGISTRY_ASSIGNMENT = /(?:^|[\s;&|"'])npm_config_(?:@[^\s=:"']+:)?registry["']?=/i;
-/** A file the npm client reads its registry from: a project, user or global `.npmrc`, or the paths that name one. */
-const NPMRC_TARGET = /(?:^|\/)\.?npmrc$|NPM_CONFIG_(?:USER|GLOBAL)CONFIG/i;
-const REGISTRY_CONFIG_KEY = /^(?:@[^:=]+:)?registry(?:=|$)/;
-/**
- * Whether one command moves the npm registry: an assignment or `export` of the registry variable, a write to an
- * `.npmrc` (redirection or `tee`), or `npm config set registry` (scoped or not; `npm set` is its alias).
- */
-const movesNpmRegistry = ({ segment, words }: { segment: string; words: string[] }): boolean => {
-  if (REGISTRY_ASSIGNMENT.test(segment)) return true;
-  if (redirectTargets(segment).some((target) => NPMRC_TARGET.test(target))) return true;
-  const name = stripVersion(basename(words[0] ?? ''));
-  if (name === 'tee') return words.slice(1).some((word) => NPMRC_TARGET.test(word));
-  if (name !== 'npm' && name !== 'pnpm' && name !== 'yarn') return false;
-  const tail = words.slice(1).filter((word) => !word.startsWith('-'));
-  const [first, second, third] = tail;
-  if (first === 'set') return REGISTRY_CONFIG_KEY.test(second ?? '');
-  return (
-    (first === 'config' || first === 'c') &&
-    (second === 'set' || second === 'edit') &&
-    (second === 'edit' || REGISTRY_CONFIG_KEY.test(third ?? ''))
-  );
-};
 /** `corepack` subcommands that download a package manager, so they run code the repository did not vouch for. */
 const COREPACK_FETCH_SUBCOMMANDS = new Set(['prepare', 'install', 'use', 'up']);
 /** A command that carried the allowance but runs more than it names: the install now counts as code. */
@@ -757,6 +736,7 @@ const tooDeepFacts = (): ShellFacts => ({
   scripts: [],
   registryRunners: [],
   runnerSites: [],
+  npmUpgrades: [],
   tooDeep: true
 });
 
@@ -1113,6 +1093,7 @@ const classifyExec = ({
     scripts: facts.scripts,
     registryRunners: [...own, ...facts.registryRunners],
     runnerSites: [],
+    npmUpgrades: [],
     ...(facts.tooDeep ? { tooDeep: true } : {})
   };
 };
@@ -1273,6 +1254,8 @@ const classifyManagerWords = ({
     return facts;
   }
   if (global && GLOBAL_CHANGE_SUBCOMMANDS.has(sub)) {
+    if (manager === 'npm' && rest.some((word) => /^npm(?:@|$)/.test(word)))
+      facts.npmUpgradeAttempt = true;
     if (manager === 'npm' && isExactNpmSelfUpgrade(rest)) {
       facts.allowedGlobal = true;
       facts.npmSelfUpgrade = true;
@@ -1741,13 +1724,10 @@ export const analyzeShell = ({
   actionPathVars,
   prose = false,
   depth = 0,
-  publishingScript,
-  registryMoved = false
+  publishingScript
 }: {
   text: string;
   baseDirs?: string[];
-  /** An earlier step of the job already pointed the npm client at another registry. */
-  registryMoved?: boolean;
   /**
    * Set only for the steps of a composite action: the names of environment
    * variables the step sets from `github.action_path`. A `node` command whose
@@ -1761,7 +1741,6 @@ export const analyzeShell = ({
 }): ShellFacts => {
   if (depth > MAX_DEPTH) return tooDeepFacts();
   const facts = noFacts();
-  let moved = registryMoved;
   let cwd: string | undefined;
   let source = text.replace(CONTROL_MARK, '');
   if (actionPathVars !== undefined) {
@@ -1790,12 +1769,8 @@ export const analyzeShell = ({
     const found = classify({ words, dirs });
     // A variable set in front of the command (a registry, a config path) is not read, so nothing is allowed.
     if (prefixed && words[0] !== 'corepack') Object.assign(found, withoutAllowedGlobal(found));
-    // A registry moved earlier in the job (or earlier in this script) sends the self-upgrade elsewhere.
-    if (moved && found.npmSelfUpgrade === true) Object.assign(found, withoutAllowedGlobal(found));
-    if (movesNpmRegistry({ segment, words })) {
-      moved = true;
-      found.movesRegistry = true;
-    }
+    if (found.npmUpgradeAttempt === true)
+      found.npmUpgrades.push({ command: segment.trim(), allowed: found.npmSelfUpgrade === true });
     if (trapHandlerIsRisky({ segment, functions })) found.runsOther = true;
     found.runsOtherCode =
       found.runsOther &&
@@ -1812,17 +1787,7 @@ export const analyzeShell = ({
     for (const runner of found.registryRunners) facts.runnerSites.push({ runner, segment });
     if (takesCommandStrings(segment))
       for (const inner of quotedStrings(segment))
-        merge(
-          facts,
-          analyzeShell({
-            text: inner,
-            baseDirs: dirs,
-            prose: false,
-            depth: depth + 1,
-            registryMoved: moved
-          })
-        );
-    if (facts.movesRegistry === true) moved = true;
+        merge(facts, analyzeShell({ text: inner, baseDirs: dirs, prose: false, depth: depth + 1 }));
   }
   return facts;
 };

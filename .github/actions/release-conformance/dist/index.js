@@ -9392,7 +9392,8 @@ const noFacts = () => ({
     runsOtherCode: false,
     scripts: [],
     registryRunners: [],
-    runnerSites: []
+    runnerSites: [],
+    npmUpgrades: []
 });
 const merge = (into, from) => {
     if (from.publishes)
@@ -9410,8 +9411,7 @@ const merge = (into, from) => {
         into.tooDeep = true;
     if (from.npmSelfUpgrade)
         into.npmSelfUpgrade = true;
-    if (from.movesRegistry)
-        into.movesRegistry = true;
+    into.npmUpgrades.push(...from.npmUpgrades);
     into.scripts.push(...from.scripts);
     into.registryRunners.push(...from.registryRunners);
     into.runnerSites.push(...from.runnerSites);
@@ -9552,33 +9552,6 @@ const LOG_LEVELS = new Set([
     'verbose',
     'silly'
 ]);
-/** An environment variable that sets the npm registry, unscoped or scoped (`npm_config_@acme:registry`), in any case. */
-const REGISTRY_ASSIGNMENT = /(?:^|[\s;&|"'])npm_config_(?:@[^\s=:"']+:)?registry["']?=/i;
-/** A file the npm client reads its registry from: a project, user or global `.npmrc`, or the paths that name one. */
-const NPMRC_TARGET = /(?:^|\/)\.?npmrc$|NPM_CONFIG_(?:USER|GLOBAL)CONFIG/i;
-const REGISTRY_CONFIG_KEY = /^(?:@[^:=]+:)?registry(?:=|$)/;
-/**
- * Whether one command moves the npm registry: an assignment or `export` of the registry variable, a write to an
- * `.npmrc` (redirection or `tee`), or `npm config set registry` (scoped or not; `npm set` is its alias).
- */
-const movesNpmRegistry = ({ segment, words }) => {
-    if (REGISTRY_ASSIGNMENT.test(segment))
-        return true;
-    if (redirectTargets(segment).some((target) => NPMRC_TARGET.test(target)))
-        return true;
-    const name = stripVersion(basename(words[0] ?? ''));
-    if (name === 'tee')
-        return words.slice(1).some((word) => NPMRC_TARGET.test(word));
-    if (name !== 'npm' && name !== 'pnpm' && name !== 'yarn')
-        return false;
-    const tail = words.slice(1).filter((word) => !word.startsWith('-'));
-    const [first, second, third] = tail;
-    if (first === 'set')
-        return REGISTRY_CONFIG_KEY.test(second ?? '');
-    return ((first === 'config' || first === 'c') &&
-        (second === 'set' || second === 'edit') &&
-        (second === 'edit' || REGISTRY_CONFIG_KEY.test(third ?? '')));
-};
 /** `corepack` subcommands that download a package manager, so they run code the repository did not vouch for. */
 const COREPACK_FETCH_SUBCOMMANDS = new Set(['prepare', 'install', 'use', 'up']);
 /** A command that carried the allowance but runs more than it names: the install now counts as code. */
@@ -9980,6 +9953,7 @@ const tooDeepFacts = () => ({
     scripts: [],
     registryRunners: [],
     runnerSites: [],
+    npmUpgrades: [],
     tooDeep: true
 });
 /** The command a wrapper runs: its own flags (and their values), assignments and a leading duration skipped. */
@@ -10312,6 +10286,7 @@ const classifyExec = ({ rest, dirs, depth, runner }) => {
         scripts: facts.scripts,
         registryRunners: [...own, ...facts.registryRunners],
         runnerSites: [],
+        npmUpgrades: [],
         ...(facts.tooDeep ? { tooDeep: true } : {})
     };
 };
@@ -10464,6 +10439,8 @@ const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
         return facts;
     }
     if (global && GLOBAL_CHANGE_SUBCOMMANDS.has(sub)) {
+        if (manager === 'npm' && rest.some((word) => /^npm(?:@|$)/.test(word)))
+            facts.npmUpgradeAttempt = true;
         if (manager === 'npm' && isExactNpmSelfUpgrade(rest)) {
             facts.allowedGlobal = true;
             facts.npmSelfUpgrade = true;
@@ -10913,11 +10890,10 @@ const stripCasePatterns = (text) => {
  * text adds to them. `prose` is for a text that is mostly a sentence (a pull-request body): its
  * backticks mark code rather than run it.
  */
-const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, prose = false, depth = 0, publishingScript, registryMoved = false }) => {
+const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, prose = false, depth = 0, publishingScript }) => {
     if (depth > MAX_DEPTH)
         return tooDeepFacts();
     const facts = noFacts();
-    let moved = registryMoved;
     let cwd;
     let source = text.replace(CONTROL_MARK, '');
     if (actionPathVars !== undefined) {
@@ -10944,13 +10920,8 @@ const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, pros
         // A variable set in front of the command (a registry, a config path) is not read, so nothing is allowed.
         if (prefixed && words[0] !== 'corepack')
             Object.assign(found, withoutAllowedGlobal(found));
-        // A registry moved earlier in the job (or earlier in this script) sends the self-upgrade elsewhere.
-        if (moved && found.npmSelfUpgrade === true)
-            Object.assign(found, withoutAllowedGlobal(found));
-        if (movesNpmRegistry({ segment, words })) {
-            moved = true;
-            found.movesRegistry = true;
-        }
+        if (found.npmUpgradeAttempt === true)
+            found.npmUpgrades.push({ command: segment.trim(), allowed: found.npmSelfUpgrade === true });
         if (trapHandlerIsRisky({ segment, functions }))
             found.runsOther = true;
         found.runsOtherCode =
@@ -10967,15 +10938,7 @@ const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, pros
             facts.runnerSites.push({ runner, segment });
         if (takesCommandStrings(segment))
             for (const inner of quotedStrings(segment))
-                merge(facts, shell_commands_analyzeShell({
-                    text: inner,
-                    baseDirs: dirs,
-                    prose: false,
-                    depth: depth + 1,
-                    registryMoved: moved
-                }));
-        if (facts.movesRegistry === true)
-            moved = true;
+                merge(facts, shell_commands_analyzeShell({ text: inner, baseDirs: dirs, prose: false, depth: depth + 1 }));
     }
     return facts;
 };
@@ -11084,8 +11047,15 @@ const usesSecretsDynamically = (text) => {
 };
 /** Environment variable names the npm client reads its registry token from. */
 const NPM_TOKEN_KEYS = new Set(['NODE_AUTH_TOKEN', 'NPM_TOKEN']);
-/** An `env` that points the npm client at another registry: `npm_config_registry` or a scoped `npm_config_@scope:registry`. */
-const setsRegistry = (env) => isRecord(env) && Object.keys(env).some((key) => /^npm_config_(?:@[^:]+:)?registry$/i.test(key));
+/**
+ * Text that can point the npm client at another registry: an npm config variable, an `.npmrc`, a registry
+ * named in any way, or a swapped user or global config file. A plain substring match, so it fails closed:
+ * every spelling the check could miss (set-then-export, `$GITHUB_ENV`, a config key) still contains one of these.
+ */
+const NPM_REGISTRY_CLASS = /npm_config_|npmrc|registry|userconfig|globalconfig/i;
+/** An `env` whose keys or values hold that text. */
+const setsRegistry = (env) => isRecord(env) &&
+    Object.entries(env).some(([key, value]) => NPM_REGISTRY_CLASS.test(key) || NPM_REGISTRY_CLASS.test(String(value)));
 /** Entries that reference a secret, plus every npm token variable whatever its value. */
 const envSecretRefs = (env) => {
     const refs = [];
@@ -12060,6 +12030,36 @@ const INERT_ACTIONS = new Set([
 ]);
 /** The only `registry-url` that keeps the npm self-upgrade on the registry the job already trusts. */
 const NPMJS_REGISTRY_URL = /^https:\/\/registry\.npmjs\.org\/?$/;
+/** `actions/setup-node` handed a `registry-url` other than npmjs.org (an expression counts as another). */
+const setupNodeMovesRegistry = ({ uses, inputs }) => {
+    const url = inputs['registry-url'];
+    return (uses.split('@')[0]?.toLowerCase() === 'actions/setup-node' &&
+        url !== undefined &&
+        !NPMJS_REGISTRY_URL.test(url.trim()));
+};
+/** Deepest chain of local composite actions read for registry text; a deeper chain fails closed. */
+const MAX_COMPOSITE_DEPTH = 8;
+/** Whether a local composite action, or one it uses in turn, holds registry text (see `touchesRegistry`). */
+const compositeTouchesRegistry = ({ path, env, depth }) => {
+    if (depth > MAX_COMPOSITE_DEPTH)
+        return true;
+    const read = readLocalAction({ root: env.root, path, calleeContext: env.calleeContext });
+    return (read.steps ?? []).some((step) => (step.run !== undefined && NPM_REGISTRY_CLASS.test(step.run)) ||
+        Object.entries(step.env).some(([key, value]) => NPM_REGISTRY_CLASS.test(key) || NPM_REGISTRY_CLASS.test(value)) ||
+        (step.uses !== undefined &&
+            !step.local &&
+            setupNodeMovesRegistry({ uses: step.uses, inputs: step.with })) ||
+        (step.uses !== undefined &&
+            step.local &&
+            compositeTouchesRegistry({ path: step.uses, env, depth: depth + 1 })));
+};
+/** Whether one step of the job, or the local composite action it uses, holds registry text. */
+const stepTouchesRegistry = ({ step, env }) => step.registryEnv ||
+    (step.run !== undefined && NPM_REGISTRY_CLASS.test(step.run)) ||
+    (step.uses !== undefined &&
+        !step.uses.local &&
+        setupNodeMovesRegistry({ uses: step.uses.raw, inputs: step.with })) ||
+    (step.uses?.local === true && compositeTouchesRegistry({ path: step.uses.path, env, depth: 1 }));
 /** True for a `with:` value that switches an install on (`run_install: true`, or a list of install settings); an expression counts as on. */
 const truthyInput = (value) => value !== undefined && !['', 'false', 'null', '0', 'no'].includes(value.trim().toLowerCase());
 /** `pnpm/action-setup` with `run_install` runs `pnpm install` itself, and with it every lifecycle script. */
@@ -12260,21 +12260,23 @@ const scanJob = ({ job, env }) => {
     };
     /** Whether a command an action is given runs other code, judged as a `run:` line is. */
     const commandsRunCode = (text) => shell_commands_analyzeShell({ text, publishingScript }).runsOtherCode;
-    const registryEnv = job.registryEnv || job.steps.some((step) => step.registryEnv);
-    // Set once an earlier step points the npm client at a registry other than npmjs.org (an `.npmrc` write,
-    // `npm config set`, an `export`, or `actions/setup-node` with another `registry-url`).
-    let registryMoved = false;
+    /**
+     * Whether any text of the job (step scripts, comments included; `env` keys and values at step, job and
+     * workflow level; the same of every local composite action it uses; `actions/setup-node` with a
+     * `registry-url` other than npmjs.org) names the registry, an `.npmrc` or an npm config variable. The check
+     * cannot follow every way such text can send an npm self-upgrade to another registry, so any mention counts.
+     */
+    const touchesRegistry = job.registryEnv || job.steps.some((step) => stepTouchesRegistry({ step, env }));
+    /** Self-upgrade commands the check does not clear, named in the finding. */
+    const blockedUpgrades = [];
     const readShell = ({ text, baseDirs, actionPathVars }) => {
         runs.push(normalizeShell(text));
         const facts = shell_commands_analyzeShell({
             text,
             baseDirs,
             ...(actionPathVars === undefined ? {} : { actionPathVars }),
-            publishingScript,
-            registryMoved
+            publishingScript
         });
-        if (facts.movesRegistry === true)
-            registryMoved = true;
         if (facts.livePublishes)
             livePublish = true;
         noteText({ text, baseDirs, lookup: true, dry: facts.publishes && !facts.livePublishes });
@@ -12284,11 +12286,14 @@ const scanJob = ({ job, env }) => {
             runsCode = true;
         if (facts.runsOtherCode)
             runsOtherCode = true;
-        // A registry set in `env` can send the allowed npm self-upgrade to a package the check never saw.
-        if (facts.npmSelfUpgrade && registryEnv) {
+        // The exact self-upgrade is cleared only while nothing in the job can point npm at another registry.
+        if (facts.npmSelfUpgrade && touchesRegistry) {
             runsCode = true;
             runsOtherCode = true;
         }
+        for (const upgrade of facts.npmUpgrades)
+            if (!upgrade.allowed || touchesRegistry)
+                blockedUpgrades.push(upgrade.command);
         for (const ref of facts.scripts) {
             const found = env.reader.lookup(ref);
             if (!found.defined && ref.optional !== true)
@@ -12318,12 +12323,6 @@ const scanJob = ({ job, env }) => {
     for (const step of job.steps) {
         const dir = step.workingDirectory ?? job.workingDirectory;
         const baseDirs = dir === undefined ? [] : [dir];
-        if (step.uses !== undefined &&
-            !step.uses.local &&
-            step.uses.raw.split('@')[0]?.toLowerCase() === 'actions/setup-node' &&
-            step.with['registry-url'] !== undefined &&
-            !NPMJS_REGISTRY_URL.test(step.with['registry-url'].trim()))
-            registryMoved = true;
         if (step.run !== undefined) {
             readShell({ text: step.run, baseDirs });
             // A token written straight into a command (for example an `.npmrc` line) is still a credential.
@@ -12456,6 +12455,7 @@ const scanJob = ({ job, env }) => {
         runsOtherCode,
         npmTokenReach: npmToken ? reach : [],
         unreadableActions: unreadable,
+        blockedNpmUpgrades: blockedUpgrades,
         unresolvedScripts: [...unresolved]
     };
 };
@@ -12623,6 +12623,14 @@ const publishingJobs = (scan) => {
     }
     return out;
 };
+/** Names the npm self-upgrade the check refused and how to make it acceptable. */
+const upgradeAdvice = (info) => {
+    const [command] = info.blockedNpmUpgrades;
+    if (command === undefined)
+        return '';
+    const shown = command.length > 80 ? `${command.slice(0, 77)}...` : command;
+    return ` It judged \`${shown}\`: pin an exact version (\`npm install -g npm@<x.y.z>\`) and keep the registry unchanged in that job (no registry, \`.npmrc\` or npm config text in it), or move the publish onto the shared release workflow.`;
+};
 const splitFindings = (params) => {
     const { model, scan } = params;
     const out = [];
@@ -12648,7 +12656,7 @@ const splitFindings = (params) => {
                 ruleId: idToken ? 'publisher/id-token-with-code' : 'publisher/token-with-code',
                 model,
                 line: job.line,
-                message: `Job \`${job.id}\` publishes with ${idToken ? 'the `id-token: write` credential' : 'a long-lived npm token'} and must not also run a dependency install, build, test or lint command; run those in an earlier job and pass the result as an artifact.${info.commandTooDeep ? ' A command in it nests wrappers more deeply than the check reads, so it is treated as one that runs code.' : ''}`
+                message: `Job \`${job.id}\` publishes with ${idToken ? 'the `id-token: write` credential' : 'a long-lived npm token'} and must not also run a dependency install, build, test or lint command; run those in an earlier job and pass the result as an artifact.${upgradeAdvice(info)}${info.commandTooDeep ? ' A command in it nests wrappers more deeply than the check reads, so it is treated as one that runs code.' : ''}`
             }));
         }
         if (job.defaultTokenPermissions) {

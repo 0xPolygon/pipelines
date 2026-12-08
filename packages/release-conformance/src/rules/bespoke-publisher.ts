@@ -79,6 +79,14 @@ const publishingJobs = (scan: RuleParams['scan']): Array<{ job: JobModel; info: 
   return out;
 };
 
+/** Names the npm self-upgrade the check refused and how to make it acceptable. */
+const upgradeAdvice = (info: JobScan): string => {
+  const [command] = info.blockedNpmUpgrades;
+  if (command === undefined) return '';
+  const shown = command.length > 80 ? `${command.slice(0, 77)}...` : command;
+  return ` It judged \`${shown}\`: pin an exact version (\`npm install -g npm@<x.y.z>\`) and keep the registry unchanged in that job (no registry, \`.npmrc\` or npm config text in it), or move the publish onto the shared release workflow.`;
+};
+
 const splitFindings = (params: RuleParams): Finding[] => {
   const { model, scan } = params;
   const out: Finding[] = [];
@@ -110,7 +118,7 @@ const splitFindings = (params: RuleParams): Finding[] => {
           ruleId: idToken ? 'publisher/id-token-with-code' : 'publisher/token-with-code',
           model,
           line: job.line,
-          message: `Job \`${job.id}\` publishes with ${idToken ? 'the `id-token: write` credential' : 'a long-lived npm token'} and must not also run a dependency install, build, test or lint command; run those in an earlier job and pass the result as an artifact.${info.commandTooDeep ? ' A command in it nests wrappers more deeply than the check reads, so it is treated as one that runs code.' : ''}`
+          message: `Job \`${job.id}\` publishes with ${idToken ? 'the `id-token: write` credential' : 'a long-lived npm token'} and must not also run a dependency install, build, test or lint command; run those in an earlier job and pass the result as an artifact.${upgradeAdvice(info)}${info.commandTooDeep ? ' A command in it nests wrappers more deeply than the check reads, so it is treated as one that runs code.' : ''}`
         })
       );
     }

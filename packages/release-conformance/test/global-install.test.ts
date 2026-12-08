@@ -115,7 +115,48 @@ for (const kind of ['token', 'oidc'] as const) {
         ['npm config set registry https://registry.example.com', UPGRADE],
         ['npm config set @acme:registry https://registry.example.com', UPGRADE],
         ['npm set registry https://registry.example.com', UPGRADE],
-        ['bash -c "export npm_config_registry=https://registry.example.com; ' + UPGRADE + '"']
+        ['bash -c "export npm_config_registry=https://registry.example.com; ' + UPGRADE + '"'],
+        // A plain assignment becomes a move once the variable is exported, in either order.
+        ['npm_config_registry=https://registry.example.com', 'export npm_config_registry', UPGRADE],
+        ['NPM_CONFIG_REGISTRY=https://registry.example.com', 'export NPM_CONFIG_REGISTRY', UPGRADE],
+        ['Npm_Config_Registry=https://registry.example.com', 'export npm_config_registry', UPGRADE],
+        ['export npm_config_registry', 'npm_config_registry=https://registry.example.com', UPGRADE],
+        [
+          'npm_config_registry="https://registry.example.com"',
+          'export "npm_config_registry"',
+          UPGRADE
+        ],
+        [
+          'npm_config_registry=https://registry.example.com',
+          'declare -x npm_config_registry',
+          UPGRADE
+        ],
+        [
+          'npm_config_registry=https://registry.example.com',
+          'declare -gx npm_config_registry',
+          UPGRADE
+        ],
+        [
+          'npm_config_registry=https://registry.example.com',
+          'typeset -x npm_config_registry',
+          UPGRADE
+        ],
+        ['set -a', 'npm_config_registry=https://registry.example.com', UPGRADE],
+        ['set -o allexport', 'npm_config_registry=https://registry.example.com', UPGRADE],
+        ['set -ea', 'npm_config_registry=https://registry.example.com', UPGRADE],
+        [
+          'npm_config_registry=https://registry.example.com; export npm_config_registry; ' + UPGRADE
+        ],
+        // The npm user and global config files hold the registry, so swapping one moves it.
+        ['export NPM_CONFIG_USERCONFIG=./other.npmrc', UPGRADE],
+        ['export NPM_CONFIG_GLOBALCONFIG=./other.npmrc', UPGRADE],
+        ['export npm_config_userconfig=./other.npmrc', UPGRADE],
+        ['export Npm_Config_GlobalConfig="$RUNNER_TEMP/other.npmrc"', UPGRADE],
+        ['NPM_CONFIG_USERCONFIG=./other.npmrc', 'export NPM_CONFIG_USERCONFIG', UPGRADE],
+        ['NPM_CONFIG_GLOBALCONFIG=./other.npmrc', 'export NPM_CONFIG_GLOBALCONFIG', UPGRADE],
+        ['npm_config_userconfig=./other.npmrc', 'declare -x npm_config_userconfig', UPGRADE],
+        ['set -a', 'NPM_CONFIG_GLOBALCONFIG=./other.npmrc', UPGRADE],
+        ['echo "NPM_CONFIG_USERCONFIG=./other.npmrc" >> "$GITHUB_ENV"', UPGRADE]
       ])
         assert.deepEqual(
           stepsErrors({ kind, steps: script(...lines) }),
@@ -136,14 +177,191 @@ for (const kind of ['token', 'oidc'] as const) {
         );
     });
 
-    void it('the same registry change after the self-upgrade, or setup-node on npmjs.org, passes', () => {
-      assert.deepEqual(
-        stepsErrors({
-          kind,
-          steps: script(UPGRADE, 'export npm_config_registry=https://registry.example.com')
+    // The check does not follow how text reaches npm, so any mention of the registry, an `.npmrc` or an npm
+    // config variable in the job fires, wherever it sits and whether or not it is exported, commented or after.
+    void it('any registry, npmrc or npm config text in the job fires the self-upgrade', () => {
+      for (const lines of [
+        ['npm_config_registry=https://registry.example.com', UPGRADE],
+        ['NPM_CONFIG_USERCONFIG=./other.npmrc', UPGRADE],
+        ['set -a', 'set +a', 'npm_config_registry=https://registry.example.com', UPGRADE],
+        [UPGRADE, 'npm_config_registry=https://registry.example.com', 'export npm_config_registry'],
+        [UPGRADE, 'export NPM_CONFIG_USERCONFIG=./other.npmrc'],
+        ['# the registry stays as it is', UPGRADE],
+        [UPGRADE, '# npmrc is untouched'],
+        ['echo "NPM_CONFIG_USERCONFIG=./other.npmrc" >> "$GITHUB_ENV"', UPGRADE],
+        ['export NPM_CONFIG_USERCONFIG=./other.npmrc', UPGRADE],
+        ['export NPM_CONFIG_GLOBALCONFIG=./other.npmrc', UPGRADE],
+        ['npm config set Registry https://registry.example.com', UPGRADE],
+        ['export NPM_CONFIG_PROVENANCE=true', UPGRADE]
+      ])
+        assert.deepEqual(
+          stepsErrors({ kind, steps: script(...lines) }),
+          FIRES[kind],
+          lines.join('; ')
+        );
+    });
+
+    void it('a registry in a step, job or workflow env, as key or value, fires the self-upgrade', () => {
+      for (const entry of [
+        'npm_config_registry: https://registry.example.com',
+        'NPM_CONFIG_USERCONFIG: ./x',
+        'NPM_CONFIG_GLOBALCONFIG: ./x',
+        'SETTING: registry.example.com',
+        'SETTING: ./.npmrc'
+      ])
+        for (const where of ['step', 'job', 'workflow'] as const) {
+          const head = kind === 'oidc' ? OIDC : TOKEN;
+          const text =
+            where === 'step'
+              ? `${head}      - run: ${UPGRADE}\n        env:\n          ${entry}\n`
+              : `${head}${run(UPGRADE)}`;
+          const withJob =
+            where === 'job'
+              ? text.replace('    steps:\n', `    env:\n      ${entry}\n    steps:\n`)
+              : text;
+          const full =
+            where === 'workflow'
+              ? withJob.replace(
+                  'permissions: {}\njobs:',
+                  `permissions: {}\nenv:\n  ${entry}\njobs:`
+                )
+              : withJob;
+          assert.deepEqual(
+            errorIds(
+              runChecks({
+                root: tree({ [WF]: `${full}${publish(kind)}` }),
+                profile: liveProfile(),
+                context: { defaultBranch: 'main', repository: 'acme/widget', today: '2030-01-01' }
+              })
+            ),
+            FIRES[kind],
+            `${where} ${entry}`
+          );
+        }
+    });
+
+    void it('a job with no such text passes the exact self-upgrade', () => {
+      for (const lines of [
+        [UPGRADE],
+        ['set -o pipefail', 'export OTHER=1', UPGRADE],
+        ['corepack enable', UPGRADE]
+      ])
+        assert.deepEqual(stepsErrors({ kind, steps: script(...lines) }), [], lines.join('; '));
+    });
+
+    void it('the finding names the blocked self-upgrade and the fix', () => {
+      const result = runChecks({
+        root: tree({
+          [WF]: `${kind === 'oidc' ? OIDC : TOKEN}${run('npm install -g npm@latest')}${publish(kind)}`
         }),
-        []
-      );
+        profile: liveProfile(),
+        context: { defaultBranch: 'main', repository: 'acme/widget', today: '2030-01-01' }
+      });
+      const message = result.findings.find((f) => f.severity === 'error')?.message ?? '';
+      assert.match(message, /It judged `npm install -g npm@latest`/);
+      assert.match(message, /npm install -g npm@<x\.y\.z>/);
+      assert.match(message, /registry unchanged/);
+      assert.match(message, /shared release workflow/);
+    });
+
+    // A local composite action the job uses, at any depth, is read like the job's own steps.
+    void it('registry text in a local composite action, however deep, fires the self-upgrade', () => {
+      const action = (step: string): string =>
+        `runs:\n  using: composite\n  steps:\n    - ${step}\n      shell: bash\n`;
+      const setup = (url: string): string =>
+        `runs:\n  using: composite\n  steps:\n    - uses: actions/setup-node@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v4\n      with:\n        registry-url: ${url}\n`;
+      const used = '      - uses: ./.github/actions/reg\n';
+      const head = kind === 'oidc' ? OIDC : TOKEN;
+      const reg = (text: string): Record<string, string> => ({
+        '.github/actions/reg/action.yml': text
+      });
+      const cases: { steps: string; files: Record<string, string> }[] = [
+        {
+          steps: `${used}${run(UPGRADE)}`,
+          files: reg(action('run: export NPM_CONFIG_USERCONFIG=./x'))
+        },
+        {
+          steps: `${used}${run(UPGRADE)}`,
+          files: reg(
+            action(
+              'run: npm_config_registry=https://registry.example.com; export npm_config_registry'
+            )
+          )
+        },
+        {
+          steps: used,
+          files: reg(action(`run: ${UPGRADE}\n      env:\n        NPM_CONFIG_GLOBALCONFIG: ./x`))
+        },
+        {
+          steps: used,
+          files: reg(
+            action(`run: ${UPGRADE}\n      env:\n        SETTING: https://registry.example.com`)
+          )
+        },
+        // setup-node with another registry-url inside a composite, ahead of the self-upgrade or beside it.
+        { steps: `${used}${run(UPGRADE)}`, files: reg(setup('https://registry.example.com')) },
+        { steps: `${used}${run(UPGRADE)}`, files: reg(setup("'${{ vars.REGISTRY }}'")) },
+        {
+          steps: `${run(UPGRADE)}${used}`,
+          files: reg(setup('https://registry.example.com'))
+        },
+        // env npm_config_registry on a composite step, with the upgrade in the workflow.
+        {
+          steps: `${used}${run(UPGRADE)}`,
+          files: reg(
+            action(
+              'run: echo hi\n      env:\n        npm_config_registry: https://registry.example.com'
+            )
+          )
+        },
+        // a composite that uses another local composite that holds the text
+        {
+          steps: `${used}${run(UPGRADE)}`,
+          files: {
+            ...reg(`runs:\n  using: composite\n  steps:\n    - uses: ./.github/actions/inner\n`),
+            '.github/actions/inner/action.yml': setup('https://registry.example.com')
+          }
+        }
+      ];
+      for (const { steps, files } of cases)
+        assert.deepEqual(
+          errorIds(
+            runChecks({
+              root: tree({ [WF]: `${head}${steps}${publish(kind)}`, ...files }),
+              profile: liveProfile(),
+              context: { defaultBranch: 'main', repository: 'acme/widget', today: '2030-01-01' }
+            })
+            // A second level of local action is also reported as unreadable, which is a separate finding.
+          ).filter((id) => id !== 'publisher/unreadable-local-action'),
+          FIRES[kind],
+          JSON.stringify(files)
+        );
+    });
+
+    void it('a clean local composite action, or setup-node on npmjs.org in one, keeps the self-upgrade passing', () => {
+      const head = kind === 'oidc' ? OIDC : TOKEN;
+      const used = '      - uses: ./.github/actions/reg\n';
+      for (const text of [
+        'runs:\n  using: composite\n  steps:\n    - run: echo hi\n      shell: bash\n',
+        'runs:\n  using: composite\n  steps:\n    - uses: actions/setup-node@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v4\n      with:\n        registry-url: https://registry.npmjs.org/\n'
+      ])
+        assert.deepEqual(
+          errorIds(
+            runChecks({
+              root: tree({
+                [WF]: `${head}${used}${run(UPGRADE)}${publish(kind)}`,
+                '.github/actions/reg/action.yml': text
+              }),
+              profile: liveProfile(),
+              context: { defaultBranch: 'main', repository: 'acme/widget', today: '2030-01-01' }
+            })
+          ),
+          [],
+          text
+        );
+    });
+
+    void it('setup-node on npmjs.org passes the exact self-upgrade, in both spellings', () => {
       for (const url of [
         'https://registry.npmjs.org',
         'https://registry.npmjs.org/',
@@ -224,6 +442,15 @@ for (const kind of ['token', 'oidc'] as const) {
         'npm install -g npm@11.5.1 "$@"',
         'npm install -g npm@11.5.1 $*',
         'npm install -g npm@11.5.1 --registry https://registry.example.com',
+        'npm install -g npm@11.5.1 --userconfig ./other.npmrc',
+        'npm install -g npm@11.5.1 --userconfig=./other.npmrc',
+        'npm install -g npm@11.5.1 --globalconfig ./other.npmrc',
+        'npm install -g --globalconfig=./other.npmrc npm@11.5.1',
+        'npm --userconfig ./other.npmrc install -g npm@11.5.1',
+        'NPM_CONFIG_USERCONFIG=./other.npmrc npm install -g npm@11.5.1',
+        'NPM_CONFIG_GLOBALCONFIG=./other.npmrc npm install -g npm@11.5.1',
+        'env npm_config_userconfig=./other.npmrc npm install -g npm@11.5.1',
+        'env NPM_CONFIG_GLOBALCONFIG=./other.npmrc npm install -g npm@11.5.1',
         'npm install -g --registry=https://registry.example.com npm@11.5.1',
         'npm_config_registry=https://registry.example.com npm install -g npm@11.5.1',
         'env npm_config_registry=https://registry.example.com npm install -g npm@11.5.1',
@@ -309,7 +536,11 @@ for (const kind of ['token', 'oidc'] as const) {
         for (const key of [
           'npm_config_registry',
           'NPM_CONFIG_REGISTRY',
-          '"npm_config_@acme:registry"'
+          '"npm_config_@acme:registry"',
+          'NPM_CONFIG_USERCONFIG',
+          'NPM_CONFIG_GLOBALCONFIG',
+          'npm_config_userconfig',
+          'npm_config_globalconfig'
         ])
           assert.deepEqual(
             registryErrors({ kind, where, key, command: 'npm install -g npm@11.5.1' }),

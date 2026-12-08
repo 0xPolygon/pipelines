@@ -12,6 +12,7 @@ import type {
   JobScan,
   ScanResult,
   ScannedFile,
+  StepModel,
   UsesRef,
   WorkflowModel
 } from './types.ts';
@@ -37,6 +38,7 @@ import {
 } from './shell-commands.ts';
 import {
   MAX_WORKFLOW_BYTES,
+  NPM_REGISTRY_CLASS,
   NPM_TOKEN_KEYS,
   parseWorkflow,
   secretReferences,
@@ -787,6 +789,61 @@ const INERT_ACTIONS = new Set([
 /** The only `registry-url` that keeps the npm self-upgrade on the registry the job already trusts. */
 const NPMJS_REGISTRY_URL = /^https:\/\/registry\.npmjs\.org\/?$/;
 
+/** `actions/setup-node` handed a `registry-url` other than npmjs.org (an expression counts as another). */
+const setupNodeMovesRegistry = ({
+  uses,
+  inputs
+}: {
+  uses: string;
+  inputs: Record<string, string>;
+}): boolean => {
+  const url = inputs['registry-url'];
+  return (
+    uses.split('@')[0]?.toLowerCase() === 'actions/setup-node' &&
+    url !== undefined &&
+    !NPMJS_REGISTRY_URL.test(url.trim())
+  );
+};
+
+/** Deepest chain of local composite actions read for registry text; a deeper chain fails closed. */
+const MAX_COMPOSITE_DEPTH = 8;
+
+/** Whether a local composite action, or one it uses in turn, holds registry text (see `touchesRegistry`). */
+const compositeTouchesRegistry = ({
+  path,
+  env,
+  depth
+}: {
+  path: string;
+  env: ScanEnvironment;
+  depth: number;
+}): boolean => {
+  if (depth > MAX_COMPOSITE_DEPTH) return true;
+  const read = readLocalAction({ root: env.root, path, calleeContext: env.calleeContext });
+  return (read.steps ?? []).some(
+    (step) =>
+      (step.run !== undefined && NPM_REGISTRY_CLASS.test(step.run)) ||
+      Object.entries(step.env).some(
+        ([key, value]) => NPM_REGISTRY_CLASS.test(key) || NPM_REGISTRY_CLASS.test(value)
+      ) ||
+      (step.uses !== undefined &&
+        !step.local &&
+        setupNodeMovesRegistry({ uses: step.uses, inputs: step.with })) ||
+      (step.uses !== undefined &&
+        step.local &&
+        compositeTouchesRegistry({ path: step.uses, env, depth: depth + 1 }))
+  );
+};
+
+/** Whether one step of the job, or the local composite action it uses, holds registry text. */
+const stepTouchesRegistry = ({ step, env }: { step: StepModel; env: ScanEnvironment }): boolean =>
+  step.registryEnv ||
+  (step.run !== undefined && NPM_REGISTRY_CLASS.test(step.run)) ||
+  (step.uses !== undefined &&
+    !step.uses.local &&
+    setupNodeMovesRegistry({ uses: step.uses.raw, inputs: step.with })) ||
+  (step.uses?.local === true && compositeTouchesRegistry({ path: step.uses.path, env, depth: 1 }));
+
 /** True for a `with:` value that switches an install on (`run_install: true`, or a list of install settings); an expression counts as on. */
 const truthyInput = (value: string | undefined): boolean =>
   value !== undefined && !['', 'false', 'null', '0', 'no'].includes(value.trim().toLowerCase());
@@ -1059,10 +1116,16 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
   const commandsRunCode = (text: string): boolean =>
     analyzeShell({ text, publishingScript }).runsOtherCode;
 
-  const registryEnv = job.registryEnv || job.steps.some((step) => step.registryEnv);
-  // Set once an earlier step points the npm client at a registry other than npmjs.org (an `.npmrc` write,
-  // `npm config set`, an `export`, or `actions/setup-node` with another `registry-url`).
-  let registryMoved = false;
+  /**
+   * Whether any text of the job (step scripts, comments included; `env` keys and values at step, job and
+   * workflow level; the same of every local composite action it uses; `actions/setup-node` with a
+   * `registry-url` other than npmjs.org) names the registry, an `.npmrc` or an npm config variable. The check
+   * cannot follow every way such text can send an npm self-upgrade to another registry, so any mention counts.
+   */
+  const touchesRegistry =
+    job.registryEnv || job.steps.some((step) => stepTouchesRegistry({ step, env }));
+  /** Self-upgrade commands the check does not clear, named in the finding. */
+  const blockedUpgrades: string[] = [];
 
   const readShell = ({
     text,
@@ -1078,20 +1141,20 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       text,
       baseDirs,
       ...(actionPathVars === undefined ? {} : { actionPathVars }),
-      publishingScript,
-      registryMoved
+      publishingScript
     });
-    if (facts.movesRegistry === true) registryMoved = true;
     if (facts.livePublishes) livePublish = true;
     noteText({ text, baseDirs, lookup: true, dry: facts.publishes && !facts.livePublishes });
     if (facts.tooDeep) tooDeep = true;
     if (facts.runsCode) runsCode = true;
     if (facts.runsOtherCode) runsOtherCode = true;
-    // A registry set in `env` can send the allowed npm self-upgrade to a package the check never saw.
-    if (facts.npmSelfUpgrade && registryEnv) {
+    // The exact self-upgrade is cleared only while nothing in the job can point npm at another registry.
+    if (facts.npmSelfUpgrade && touchesRegistry) {
       runsCode = true;
       runsOtherCode = true;
     }
+    for (const upgrade of facts.npmUpgrades)
+      if (!upgrade.allowed || touchesRegistry) blockedUpgrades.push(upgrade.command);
     for (const ref of facts.scripts) {
       const found = env.reader.lookup(ref);
       if (!found.defined && ref.optional !== true) unresolved.add(ref.name);
@@ -1119,14 +1182,6 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
   for (const step of job.steps) {
     const dir = step.workingDirectory ?? job.workingDirectory;
     const baseDirs = dir === undefined ? [] : [dir];
-    if (
-      step.uses !== undefined &&
-      !step.uses.local &&
-      step.uses.raw.split('@')[0]?.toLowerCase() === 'actions/setup-node' &&
-      step.with['registry-url'] !== undefined &&
-      !NPMJS_REGISTRY_URL.test(step.with['registry-url'].trim())
-    )
-      registryMoved = true;
     if (step.run !== undefined) {
       readShell({ text: step.run, baseDirs });
       // A token written straight into a command (for example an `.npmrc` line) is still a credential.
@@ -1271,6 +1326,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     runsOtherCode,
     npmTokenReach: npmToken ? reach : [],
     unreadableActions: unreadable,
+    blockedNpmUpgrades: blockedUpgrades,
     unresolvedScripts: [...unresolved]
   };
 };

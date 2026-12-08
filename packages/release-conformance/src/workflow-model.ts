@@ -138,9 +138,19 @@ export const usesSecretsDynamically = (text: string): boolean => {
 /** Environment variable names the npm client reads its registry token from. */
 export const NPM_TOKEN_KEYS = new Set(['NODE_AUTH_TOKEN', 'NPM_TOKEN']);
 
-/** An `env` that points the npm client at another registry: `npm_config_registry` or a scoped `npm_config_@scope:registry`. */
+/**
+ * Text that can point the npm client at another registry: an npm config variable, an `.npmrc`, a registry
+ * named in any way, or a swapped user or global config file. A plain substring match, so it fails closed:
+ * every spelling the check could miss (set-then-export, `$GITHUB_ENV`, a config key) still contains one of these.
+ */
+export const NPM_REGISTRY_CLASS = /npm_config_|npmrc|registry|userconfig|globalconfig/i;
+
+/** An `env` whose keys or values hold that text. */
 const setsRegistry = (env: unknown): boolean =>
-  isRecord(env) && Object.keys(env).some((key) => /^npm_config_(?:@[^:]+:)?registry$/i.test(key));
+  isRecord(env) &&
+  Object.entries(env).some(
+    ([key, value]) => NPM_REGISTRY_CLASS.test(key) || NPM_REGISTRY_CLASS.test(String(value))
+  );
 
 /** Entries that reference a secret, plus every npm token variable whatever its value. */
 const envSecretRefs = (env: unknown): EnvSecretRef[] => {
