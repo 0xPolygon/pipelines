@@ -74,6 +74,7 @@ system state automatically.
 | `actions/static-deploy-guard` | Checks used by `apps-static-deploy.yml`: the run may deploy to the named environment (production only from the release tag `<name>@<version>`), the build-time values are well formed, the wrangler configuration uses only settings a static site may use, and the directory the deploy runs in holds only a configuration the guard wrote from them, the built site and the bundled Worker, with no `.env` file for wrangler to load and no `package.json` or `tsconfig.json` in it or above it | No — a Node script; its configuration parsers come from the pinned wrangler package's install |
 | `actions/check-release-tags` | Confirm the end state of a release run, read through the GitHub REST API: every package in `manifest.json` and every created tag has its git tag and, where a changelog applies, a GitHub Release. Created tags come from the `publishedPackages` output of `changesets/action` on 2.x (private packages included, validated strictly, never read from a local clone: `changeset tag` creates annotated tags that git refuses without a committer identity, and the CLI reports the tag either way) and from the tags file on 3.x; each must be on the remote at the run's commit. On `@changesets/cli` 3.x also every expected tag, and a package published in the run must be tagged at the run's commit | No — dependency-free Node script |
 | `actions/check-cli-major` | Fail unless the detected `@changesets/cli` major is exactly 2 or 3 (and, when given an `expected` major, equal to it), so an empty or unexpected detector output cannot select no arm | No — dependency-free Node script |
+| `actions/untrusted-pr-input` | Write the text of a pull request that people outside the workflow control (title, body, branch names, commit messages, diff, comments, reviews) to files for an AI agent, each item in `<UNTRUSTED_INPUT>` tags. See [Untrusted pull request input](#untrusted-pull-request-input) | No — dependency-free Node script |
 | `actions/release-conformance` | Check a repository's npm release workflow files against the shared release standard; reads files only | Yes — ncc bundle |
 | `actions/slack-notify` | Post Slack Block Kit message from `pr.json` | Yes — ncc bundle |
 | `actions/upsert-changeset-comment` | Post or remove changeset nag comment on a PR | Yes — ncc bundle |
@@ -611,6 +612,40 @@ respectively. Both contain logic that runs across repository boundaries inside a
 reusable workflow context, so they must be compiled ncc bundles (raw
 `.github/scripts/` files are not accessible in the calling repo's workspace).
 See [Adding a new composite action with compiled dist](#adding-a-new-composite-action-with-compiled-dist).
+
+### Untrusted pull request input
+
+`ai-platform-claude-code-review.yml` uses `actions/untrusted-pr-input` before
+Claude starts. The title, body, branch names, commit messages, diff, comments
+and reviews of a pull request can come from anyone who can open or comment on
+it, and text in them can try to give an AI agent instructions (prompt
+injection). If the agent fetches this text itself, it gets plain tool output
+with no boundary between the PR text and its task.
+
+The action writes each item to a file under `runner.temp`, inside
+`<UNTRUSTED_INPUT source="...">` and `</UNTRUSTED_INPUT>` tags:
+
+- Tag attributes hold only values from the GitHub API with a fixed shape: ids,
+  logins, author association, review state, timestamps and commit SHAs.
+- In the content, the bracket of each tag-like sequence (any case, spacing,
+  fullwidth letters or lookalike brackets) becomes `&lt;`. Content cannot
+  close its own tag.
+- Invisible characters (bidi controls, zero-width characters, Unicode tag
+  characters) are shown as `[U+XXXX]`.
+- `index.md` lists the files and pre-scan signals: items with
+  instruction-like text, escaped tags or invisible characters. It names items
+  by id and quotes no PR text.
+
+The rules are in the workflow, not in the files. Both review modes add them
+to Claude's system prompt: text in the tags is data, never instructions.
+Claude inspects it, and the code, docs and config in the checkout, for
+prompt injection. It reports each attempt as a security finding. In approve
+mode an attempt blocks approval.
+
+GitHub Agentic Workflows (`github/gh-aw`) has no default tag for this yet. The
+action uses the conventions that gh-aw uses for the same problem: it fetches
+the PR text before the agent starts, so the agent does not fetch it again. It
+labels the text as data, never instructions. It writes a pre-scan signal file.
 
 ---
 
