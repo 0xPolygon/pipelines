@@ -168,7 +168,9 @@ const resolveScript = String(steps(jobs.resolve).find((s) => s.env?.ATTEMPT_TAG 
 const reviewBlock = resolveScript.split(`if (out.mode === ${Q}review-feedback${Q}) {`)[1]?.split("if (!isSha(expectedSha)")[0] ?? "";
 check("resolve: a review is fixed on the live head", reviewBlock.includes("expectedSha = pr.head.sha;"));
 check("resolve: a dismissed or since-approved review is skipped", resolveScript.includes(`current.state === ${Q}DISMISSED${Q}`) && resolveScript.includes(`r.state === ${Q}APPROVED${Q}`));
+check("resolve: a review older than an autofix commit is skipped (no duplicate fix)", resolveScript.includes("Date.parse(reviewSubmittedAt)") && resolveScript.indexOf("Date.parse(reviewSubmittedAt)") < resolveScript.indexOf("attempts >= max"));
 check("prompt: asks for exactly one commit (CI re-runs only for a one-commit push)", sourceText.includes("make exactly one commit"));
+check("prompt: forbids the manifests the push policy does not block", ["Cargo.toml", "Cargo.lock", "foundry.toml", "remappings.txt", "pnpm-workspace.yaml"].every((f) => sourceText.includes(`\`${f}\``)) && sourceText.includes("dot-file in a subdirectory"));
 const notify = jobs.notify ?? {};
 const notifyIf = String(notify.if ?? "");
 check("notify: not gated on detection success (detection-gate: status-only)", !notifyIf.includes("detection_success") && !/^\s*\$\{\{\s*needs\.detection\.result == .success./.test(notifyIf), notifyIf);

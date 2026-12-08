@@ -732,7 +732,9 @@ disagree. Never edit the lock file by hand.
    exactly one commit (the prompt asks for one), gh-aw pushes an extra empty
    commit, `ci: trigger checks`, with the token. CI on that commit runs as the
    PAT's owner, who needs write access. A GitHub App installation token does
-   not work here: it expires after an hour.
+   not work here: it expires after an hour. If the agent makes more than one
+   commit anyway, gh-aw pushes them all with the `[polygon-autofix]` tag, no
+   trigger commit follows, and each one counts toward `max_attempts`.
 4. Set `model` and `detection_model` to OpenRouter model IDs as
    [openrouter.ai/models](https://openrouter.ai/models) lists them: an
    open-weight model such as `moonshotai/kimi-k3`, an Anthropic model such as
@@ -764,14 +766,16 @@ answer the same events.
 | `resolve` | read token, plus write on issues and PRs for the attempt-cap label | Decides whether to run: actor permission, open same-repo PR, not a dependency bot, not `sdlc/`, no `ai-needs-human` label, a failed check still on the head, attempt cap |
 | `agent` | read-only token, no model key | Pi in gh-aw's firewall sandbox. Network: OpenRouter through gh-aw's API proxy, which holds the key. Bash: read-only git plus commit |
 | `detection` | no write token | A second model checks the patch and comments for prompt injection, secret leaks and malicious code. A finding or an error stops the push |
-| `safe_outputs` | write token | Pushes signed commits, posts one comment, applies one label. Refuses a patch that touches `.github/` or another top-level dot-folder, or a dependency manifest, lockfile, `CODEOWNERS`, `README.md`, `AGENTS.md`, `CLAUDE.md` or similar file in any directory |
+| `safe_outputs` | write token | Pushes signed commits, posts one comment, applies one label. Refuses a patch that touches `.github/` or another top-level dot-folder, `CODEOWNERS`, `README.md`, `AGENTS.md`, `CLAUDE.md` or a similar file in any directory, or a JavaScript, Go, Python, Ruby, JVM, .NET, Elixir, Haskell or Deno dependency manifest or lockfile. It does not refuse `Cargo.toml`, `Cargo.lock`, `foundry.toml`, `remappings.txt`, `pnpm-workspace.yaml` or a dot-file below the top level (gh-aw v1.4.8 cannot add names to its list): the prompt forbids them and `detection` is the only control that stops them |
 | `notify` | write on issues and PRs | On a failure or a refused push, comments and applies `ai-needs-human`, unless the PR head moved during the run |
 
 Runs for one pull request branch take turns: the trigger queues them
 (`queue: max`) instead of dropping pending ones. A review is fixed on the
 pull request's current head, so a review submitted during another run is
-handled after it, unless it was dismissed or the reviewer approved while it
-waited. A check failure on a commit that is no longer the head is
+handled after it, unless it was dismissed, the reviewer approved while it
+waited, or a `[polygon-autofix]` commit written after the review was submitted
+is already on the branch (the earlier run read that review). A reviewer who is
+still not satisfied submits a new review. A check failure on a commit that is no longer the head is
 skipped; the new head gets its own checks.
 
 Every fix commit the workflow pushes ends in `[polygon-autofix]`; the empty

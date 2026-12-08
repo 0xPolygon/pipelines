@@ -71,10 +71,15 @@
 # token. The prompt asks the agent for a single commit.
 #
 # Path policy: gh-aw's protected-files policy, set to `blocked`. A patch that
-# touches .github/ or another top-level dot-folder, or a file named like a
-# dependency manifest or lockfile, CODEOWNERS, README.md, CONTRIBUTING.md,
-# SECURITY.md, CODE_OF_CONDUCT.md, DESIGN.md, AGENTS.md or CLAUDE.md (in any
-# directory), is refused before anything is pushed.
+# touches .github/ or another top-level dot-folder, CODEOWNERS, README.md,
+# CONTRIBUTING.md, SECURITY.md, CODE_OF_CONDUCT.md, DESIGN.md, AGENTS.md or
+# CLAUDE.md (in any directory), or a dependency manifest or lockfile for
+# JavaScript, Go, Python, Ruby, the JVM, .NET, Elixir, Haskell or Deno, is
+# refused before anything is pushed. gh-aw v1.4.8 cannot add names to that
+# list. Cargo.toml, Cargo.lock, foundry.toml, remappings.txt,
+# pnpm-workspace.yaml and dot-files below the top level (such as
+# packages/foo/.npmrc) are not blocked: the prompt forbids them and threat
+# detection is the only control that stops a patch that edits them.
 
 name: Polygon Autofix
 description: Fixes review feedback and failing checks on pull requests with Pi via OpenRouter.
@@ -391,6 +396,7 @@ jobs:
             // The AI SDLC pipeline revises its own sdlc/* pull requests.
             if (pr.head.ref.startsWith('sdlc/')) return skip('SDLC pipeline pull request.');
             if ((pr.labels || []).some((l) => l.name === STOP_LABEL)) return skip(`The ${STOP_LABEL} label is present.`);
+            let reviewSubmittedAt = '';
             if (out.mode === 'review-feedback') {
               // The run may have waited in the queue: a review since dismissed,
               // or followed by the same reviewer's approval, no longer applies.
@@ -398,6 +404,7 @@ jobs:
               const reviews = await github.paginate(github.rest.pulls.listReviews, { ...repo, pull_number: prNumber, per_page: 100 });
               const current = reviews.find((r) => r.id === review.id);
               if (!current || current.state === 'DISMISSED') return skip(`Review ${review.id} was dismissed.`);
+              reviewSubmittedAt = current.submitted_at;
               const approvedLater = reviews.some((r) => r.user?.id === review.user?.id && r.state === 'APPROVED' &&
                 Date.parse(r.submitted_at) > Date.parse(current.submitted_at));
               if (approvedLater) return skip(`${review.user?.login} approved after review ${review.id}.`);
@@ -421,7 +428,16 @@ jobs:
               return finish();
             }
             const commits = await github.paginate(github.rest.pulls.listCommits, { ...repo, pull_number: prNumber, per_page: 100 });
-            const attempts = commits.filter((c) => String(c.commit.message).split('\n')[0].includes(process.env.ATTEMPT_TAG)).length;
+            const autofixCommits = commits.filter((c) => String(c.commit.message).split('\n')[0].includes(process.env.ATTEMPT_TAG));
+            if (out.mode === 'review-feedback') {
+              // An autofix commit written after this review was submitted
+              // most likely came from a run that read it: a run queued behind
+              // that one would redo the fix and use an attempt. A reviewer who
+              // is still not satisfied submits a new review.
+              const newer = autofixCommits.find((c) => Date.parse(c.commit.author?.date) > Date.parse(reviewSubmittedAt));
+              if (newer) return skip(`Autofix commit ${newer.sha} is newer than review ${context.payload.review.id}.`);
+            }
+            const attempts = autofixCommits.length;
             core.info(`Prior autofix attempts on #${prNumber}: ${attempts} (max ${max}).`);
             if (attempts >= max) {
               await github.rest.issues.addLabels({ ...repo, issue_number: prNumber, labels: [STOP_LABEL] });
@@ -527,7 +543,9 @@ A check failed on the pull request's head commit. It may be a build, type, lint 
 - Never delete, skip or weaken tests to get a green result.
 - Do not modify unrelated code.
 - You can read and edit files and run only the read-only git commands `git status`, `git diff`, `git log` and `git show`, plus the git commands needed to commit. You cannot install dependencies or run tests, builds, linters or scripts. Work from the feedback, the logs and the source.
-- Never edit `.github/` or another top-level dot-folder, dependency manifests or lockfiles (`package.json`, `pnpm-lock.yaml`, `go.mod` and similar), `CODEOWNERS`, or a `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `DESIGN.md`, `AGENTS.md` or `CLAUDE.md` in any directory. A change to any of them is refused and nothing is pushed. If the fix needs one, do not commit: explain in your comment and apply the label as described below.
+- Never edit `.github/` or another top-level dot-folder, `CODEOWNERS`, or a `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `DESIGN.md`, `AGENTS.md` or `CLAUDE.md` in any directory, or a dependency manifest or lockfile (`package.json`, `pnpm-lock.yaml`, `go.mod` and similar). A change to any of these is refused and nothing is pushed.
+- Also never edit `Cargo.toml`, `Cargo.lock`, `foundry.toml`, `remappings.txt`, `pnpm-workspace.yaml`, or a dot-file in a subdirectory (such as `.npmrc`). The push policy does not block these, so this rule is what keeps them out of your commit.
+- If the fix needs any file listed in the two rules above, do not commit: explain in your comment and apply the label as described below.
 
 ## Finish
 
