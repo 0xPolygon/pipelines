@@ -622,6 +622,14 @@ it, and text in them can try to give an AI agent instructions (prompt
 injection). If the agent fetches this text itself, it gets plain tool output
 with no boundary between the PR text and its task.
 
+The action runs in its own job, `untrusted-input`. That job has a read-only
+job token and no secret or `id-token`, and it runs no code from the pull
+request. It uploads the files as an artifact. The `claude-review` job, which
+holds the Anthropic key and `id-token: write`, downloads them and uses no local
+action. The release workflow conformance check reads every action in a job
+that holds `id-token: write`, and it cannot read an action that a reusable
+workflow checks out from this repository.
+
 The action writes each item to a file under `runner.temp`, inside
 `<UNTRUSTED_INPUT source="...">` and `</UNTRUSTED_INPUT>` tags:
 

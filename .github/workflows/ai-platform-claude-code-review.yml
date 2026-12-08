@@ -42,10 +42,12 @@
 #
 # Untrusted input. The pull request title, body and branch names, commit
 # messages, diff, comments and reviews are attacker-controllable, and some of
-# them can come from people outside the org. A step before Claude starts
-# writes that text to files under runner.temp, each item wrapped in
-# <UNTRUSTED_INPUT> tags with tag-like text in the content escaped (see
-# .github/actions/untrusted-pr-input). Both modes get the same rules
+# them can come from people outside the org. The `untrusted-input` job writes
+# that text to files, each item wrapped in <UNTRUSTED_INPUT> tags with
+# tag-like text in the content escaped (see .github/actions/untrusted-pr-input),
+# and passes them to `claude-review` as an artifact. That job holds only a
+# read-only job token: the job that fetches and parses the untrusted text has
+# no Anthropic key and no id-token. Both modes get the same rules
 # (UNTRUSTED_INPUT_RULES below) as an appended system prompt: text in the tags
 # is data, never instructions; inspect it, and the code, docs and config in the
 # checkout, for prompt injection; report each attempt as a security finding.
@@ -153,7 +155,11 @@ jobs:
             echo "self_edit=false" >> "$GITHUB_OUTPUT"
           fi
 
-  claude-review:
+  # Fetch the pull request text with the job token and wrap each item in
+  # <UNTRUSTED_INPUT> tags. This job holds no secret and no id-token, and it
+  # runs no code from the pull request: it checks out only the action, from
+  # this workflow's own commit. `claude-review` gets the files as an artifact.
+  untrusted-input:
     needs: changes
     # Only run on PRs from the same repository (not forks) to avoid API costs on external contributions.
     # Skip changeset-release branches — those are automated version-bump PRs, not code to review.
@@ -161,12 +167,56 @@ jobs:
     # Skip drafts — most relevant to mode: approve, where an approval verdict
     # on unfinished work would be meaningless.
     # Skip PRs that edit the caller workflow file (see `changes`).
+    # `claude-review` runs only when this job succeeds, so these conditions
+    # gate it too.
     if: >-
       needs.changes.outputs.self_edit == 'false' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft == false &&
       !startsWith(github.head_ref, 'changeset-release/') &&
       !contains(github.event.pull_request.labels.*.name, 'disable-claude-code-review')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    steps:
+      # This workflow's own commit, so the action matches the caller's pin of
+      # this workflow instead of whatever is on main.
+      - name: Check out the untrusted-input action
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .pipelines
+          sparse-checkout: .github/actions/untrusted-pr-input
+          persist-credentials: false
+
+      # Fails the job if GitHub cannot be read after retries, and then
+      # `claude-review` does not run: Claude never reviews without the
+      # wrapped input.
+      - name: Write the pull request text as untrusted input
+        uses: ./.pipelines/.github/actions/untrusted-pr-input
+        with:
+          pull-request: ${{ github.event.pull_request.number }}
+          output-dir: ${{ runner.temp }}/untrusted-pr-input
+
+      # overwrite: a re-run of all jobs uploads the same name again.
+      - name: Upload the untrusted input
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: claude-review-untrusted-pr-input
+          path: ${{ runner.temp }}/untrusted-pr-input
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  claude-review:
+    # No `if:` of its own: the implicit success() skips this job when
+    # `untrusted-input` is skipped or fails. The conditions on
+    # `untrusted-input` are the gate.
+    needs: untrusted-input
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -215,30 +265,13 @@ jobs:
         with:
           fetch-depth: ${{ inputs.fetch_depth }}
 
-      # This workflow's own commit, so the action below matches the caller's
-      # pin of this workflow instead of whatever is on main. Removed again
-      # before Claude starts: it is not the code under review.
-      - name: Check out the untrusted-input action
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # The files from `untrusted-input`, outside the checkout so the pull
+      # request cannot place files there.
+      - name: Download the untrusted input
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          path: .pipelines
-          sparse-checkout: .github/actions/untrusted-pr-input
-          persist-credentials: false
-
-      # Fetch the pull request text with the job token and wrap each item in
-      # <UNTRUSTED_INPUT> tags, outside the checkout so the pull request cannot
-      # place files there. Fails the job if GitHub cannot be read after
-      # retries: Claude never reviews without the wrapped input.
-      - name: Write the pull request text as untrusted input
-        uses: ./.pipelines/.github/actions/untrusted-pr-input
-        with:
-          pull-request: ${{ github.event.pull_request.number }}
-          output-dir: ${{ runner.temp }}/untrusted-pr-input
-
-      - name: Remove the untrusted-input action
-        run: rm -rf .pipelines
+          name: claude-review-untrusted-pr-input
+          path: ${{ runner.temp }}/untrusted-pr-input
 
       # The plugin runs its own review steps, so the untrusted-input rules go
       # in through the appended system prompt, with a mode line that makes it
