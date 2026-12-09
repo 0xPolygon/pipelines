@@ -720,9 +720,10 @@ disagree. Never edit the lock file by hand.
 1. Copy `.github/workflows/ai-platform-polygon-autofix-trigger.yml`. Point `uses:` at
    `0xPolygon/pipelines/.github/workflows/ai-platform-polygon-autofix.lock.yml@main` and
    list the CI workflows to watch under `workflow_run.workflows`. Keep the job
-   id `polygon-autofix` (the workflow skips its own check runs by that name)
-   and the job's `if:` (its first line is always true outside this repo; the
-   rest drops approvals and passing checks before they queue).
+   id `polygon-autofix` (the workflow skips its own check runs by that name,
+   and the review dedupe finds earlier runs' agent jobs by it) and the job's
+   `if:` (its first line is always true outside this repo; the rest drops
+   approvals and passing checks before they queue).
 2. Add the `OPENROUTER_API_KEY` repository secret.
 3. Add the `GH_AW_CI_TRIGGER_TOKEN` repository secret: a fine-grained PAT,
    ideally a machine user's, with Contents read and write on the repository.

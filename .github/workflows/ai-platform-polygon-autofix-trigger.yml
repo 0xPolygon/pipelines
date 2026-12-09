@@ -47,6 +47,7 @@ permissions: {}
 jobs:
   # Keep this job id: the workflow skips its own check runs by their
   # "polygon-autofix / " prefix, so a crashed run cannot trigger itself.
+  # The review dedupe also finds earlier runs' agent jobs by this prefix.
   polygon-autofix:
     # The first line skips the run in the shared-workflow repository, which
     # has no OPENROUTER_API_KEY and runs the Claude autofix instead. In a
