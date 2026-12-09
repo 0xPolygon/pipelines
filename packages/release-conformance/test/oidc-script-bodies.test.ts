@@ -120,6 +120,23 @@ for (const kind of ['oidc', 'token'] as const) {
       );
     });
 
+    // A confined install is code in an OIDC job, as on a `run:` line, and stays allowed in a token job. The
+    // token rows pin the `id-token` guard: without it the token job would fire too.
+    void it('judges a confined install beside the publish by the job credential', () => {
+      for (const [command, body] of [
+        ['npm run release', 'npm ci --ignore-scripts && changeset publish'],
+        [
+          'pnpm run release',
+          'pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile && changeset publish'
+        ]
+      ] as const)
+        assert.deepEqual(
+          check({ kind, command, scripts: { release: body } }),
+          kind === 'oidc' ? FIRES.oidc : [],
+          `${command}: ${body}`
+        );
+    });
+
     void it('passes when the body is only the publish, whichever runner calls it', () => {
       for (const command of [
         'pnpm run release',

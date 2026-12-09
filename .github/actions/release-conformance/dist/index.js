@@ -12263,7 +12263,9 @@ const scanJob = ({ job, env }) => {
                     runsCode = true;
                     return false;
                 }
-                return inner.publishes && !inner.runsOtherCode;
+                // In an OIDC job a confined install beside the publish is code, as on a `run:` line (the token rule
+                // allows it on purpose), so the body is judged by the job's own standard.
+                return inner.publishes && !inner.runsOtherCode && !(idToken && inner.runsCode);
             });
         // `id-token: write` is a publish credential like a token, so a script that is more than the publish
         // (or cannot be read) is code in that job, as the same text on a `run:` line would be. The token rules
