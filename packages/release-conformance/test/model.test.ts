@@ -284,7 +284,8 @@ suite('canonical profile', () => {
       contents: 'write',
       'pull-requests': 'write',
       'id-token': 'write',
-      attestations: 'write'
+      attestations: 'write',
+      actions: 'read'
     });
     assert.deepEqual(Object.keys(profile.allowedEvents).sort(), ['push', 'workflow_dispatch']);
     assert.deepEqual(profile.allowedEvents['workflow_dispatch']?.inputs, ['snapshot_tag']);
@@ -303,11 +304,12 @@ suite('canonical profile', () => {
     assert.deepEqual({ ...after, floor: before.floor }, before);
   });
 
-  test('allows `actions: read` in the ceiling without requiring it in either floor', () => {
+  // The publish-preflight job reads the npm-publish environment, so both shapes require `actions: read`.
+  test('requires `actions: read` in both floors and allows it in the ceiling', () => {
     for (const shape of ['pr1', 'pr2'] as const) {
       const profile = profileFor(shape);
       assert.equal(profile.ceiling['actions'], 'read');
-      assert.equal(profile.floor['actions'], undefined);
+      assert.equal(profile.floor['actions'], 'read');
     }
   });
 

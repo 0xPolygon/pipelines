@@ -152,6 +152,7 @@ suite('failing callers: each fixture fails exactly the intended rule', () => {
     { name: 'fail-ceiling-packages-write.yml', rule: 'caller/permissions-ceiling' },
     { name: 'fail-ceiling-actions-write.yml', rule: 'caller/permissions-ceiling' },
     { name: 'fail-floor-missing-attestations.yml', rule: 'caller/permissions-floor', profile: pr2 },
+    { name: 'fail-floor-actions-read-missing.yml', rule: 'caller/permissions-floor', profile: pr2 },
     { name: 'fail-scope-second-job-inherits.yml', rule: 'caller/publish-permission-scope' },
     { name: 'fail-scope-second-job-token.yml', rule: 'caller/publish-permission-scope' },
     { name: 'fail-secrets-inherit.yml', rule: 'caller/secrets-inherit' },

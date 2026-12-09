@@ -17,7 +17,11 @@ name: npm release
 #   attest    runs only when there are tarballs. Downloads the artifact and
 #             records a build provenance attestation for each tarball. It
 #             checks out and installs no repository code.
-#   publish   runs after attest. Downloads the artifact, verifies every
+#   publish-preflight
+#             runs only when there are tarballs. Fails, before publish
+#             starts, unless the repository's `npm-publish` environment is
+#             protected. The only job with `actions: read`.
+#   publish   runs after attest and publish-preflight. Downloads the artifact, verifies every
 #             tarball's attestation, then publishes the tarballs with the npm
 #             client that ships with the pinned Node version, authenticating
 #             through OIDC trusted publishing. It checks out and installs no
@@ -56,6 +60,9 @@ on:
           real version string would silently publish under that
           dist-tag without doing the rest of the release. The job
           validates the input and aborts on a semver-shaped value.
+
+          **Must not be `latest` or `previous`** (any letter case), the
+          dist-tags reserved for releases; the job aborts on either.
         type: string
         required: false
         default: ''
@@ -80,7 +87,7 @@ on:
 # Default-deny: every job below declares its own `permissions:`, so nothing
 # here is inherited, and a job added later without a block gets no grant.
 # Callers must still grant the union of the job-level blocks (contents write,
-# pull-requests write, id-token write, attestations write) — a caller cannot grant less than a
+# pull-requests write, id-token write, attestations write, actions read) — a caller cannot grant less than a
 # called job requests.
 permissions: {}
 
@@ -479,6 +486,40 @@ jobs:
         with:
           subject-path: ${{ runner.temp }}/npm-tarballs/*.tgz
 
+  publish-preflight:
+    # Fails closed, before `publish` starts, unless the repository's
+    # `npm-publish` environment exists and is protected. GitHub creates a
+    # missing environment, with no protection, the moment a job that names it
+    # starts. `publish` is the only job that names it and it waits for this
+    # job, so a failed preflight means GitHub never auto-creates an
+    # unprotected `npm-publish`. Runs whenever there are tarballs to publish.
+    #
+    # The only job in this workflow with `actions: read`: that scope lets it
+    # read the environment's protection rules and branch policies through the
+    # API (a private repository answers 404 without it). It holds no other
+    # credential, installs nothing and checks out no caller code; the script
+    # is read from this workflow's own commit.
+    needs: [version, build]
+    if: inputs.snapshot_tag == '' && needs.build.outputs.has_tarballs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read # read the npm-publish environment and its branch policies
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .pipelines
+          sparse-checkout: scripts/check-publish-environment.sh
+          persist-credentials: false
+
+      - name: Check the npm-publish environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPOSITORY: ${{ github.repository }}
+        run: bash .pipelines/scripts/check-publish-environment.sh "$TARGET_REPOSITORY"
+
   publish:
     # Runs only when build packed at least one tarball. Checks out and
     # installs no repository code: it downloads the artifact, verifies each
@@ -488,11 +529,11 @@ jobs:
     # tag-collection failure must stop it rather than leave versions published
     # with no tags. The status function keeps a skipped need (collect-tags on
     # 2.x) from skipping this job implicitly, so the condition must also
-    # require attest's success explicitly: without that, a failed attest would
-    # not stop the publish.
-    needs: [version, build, collect-tags, attest]
+    # require attest's and publish-preflight's success explicitly: without
+    # that, a failed attest or preflight would not stop the publish.
+    needs: [version, build, collect-tags, attest, publish-preflight]
     # The ${{ }} wrapper is required: a plain YAML scalar cannot start with `!`.
-    if: ${{ !cancelled() && inputs.snapshot_tag == '' && needs.build.result == 'success' && needs.build.outputs.has_tarballs == 'true' && needs.attest.result == 'success' && ((needs.version.outputs.cli_major == '3' && needs.collect-tags.result == 'success') || (needs.version.outputs.cli_major == '2' && needs.collect-tags.result == 'skipped')) }}
+    if: ${{ !cancelled() && inputs.snapshot_tag == '' && needs.build.result == 'success' && needs.build.outputs.has_tarballs == 'true' && needs.attest.result == 'success' && needs.publish-preflight.result == 'success' && ((needs.version.outputs.cli_major == '3' && needs.collect-tags.result == 'success') || (needs.version.outputs.cli_major == '2' && needs.collect-tags.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # The environment's reviewers approve the publish. A repository that
@@ -500,7 +541,8 @@ jobs:
     # reviewers, self-review prevented, no administrator bypass, and
     # deployment limited to the default branch. The workflow does not create
     # or configure the environment; verify it with
-    # scripts/check-publish-environment.sh. The name is fixed (npm trust
+    # scripts/check-publish-environment.sh (the `publish-preflight` job runs it
+    # and blocks this job when it fails). The name is fixed (npm trust
     # configs pin it). A release with nothing public skips this job and asks
     # no approval.
     environment: npm-publish
@@ -833,6 +875,11 @@ jobs:
         run: |
           if [[ "$SNAPSHOT_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([+-].*)?$ ]]; then
             echo "::error title=Invalid snapshot_tag::snapshot_tag '$SNAPSHOT_TAG' looks like a semver release version. The snapshot path bypasses the release pipeline (no git tag, no GitHub Release). For a real release, merge the changesets Release / Deploy PR. Use a non-semver dist-tag (e.g. 'pre-3.9.8', 'canary', 'next-feature-x')."
+            exit 1
+          fi
+          lowered="$(printf '%s' "$SNAPSHOT_TAG" | tr '[:upper:]' '[:lower:]')"
+          if [[ "$lowered" == "latest" || "$lowered" == "previous" ]]; then
+            echo "::error title=Reserved snapshot_tag::snapshot_tag '$SNAPSHOT_TAG' is a reserved dist-tag. The dist-tags 'latest' and 'previous' are reserved for releases, so a snapshot cannot be published under either (any letter case). Use another dist-tag (e.g. 'pre-3.9.8', 'canary', 'next-feature-x')."
             exit 1
           fi
 
