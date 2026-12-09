@@ -476,19 +476,32 @@ describe('attestation verification', () => {
     assert.equal(calls.length, 0);
   });
 
-  it('does not pass GH_TOKEN to commands other than gh', () => {
-    const before = process.env.GH_TOKEN;
+  it('passes GH_TOKEN to gh only, never to other commands', () => {
+    const beforeToken = process.env.GH_TOKEN;
+    const beforePath = process.env.PATH;
+    // A stand-in `gh` that echoes the token it received, so the real CLI is never run.
+    const bin = mkdtempSync(join(tmpdir(), 'fake-gh-'));
+    writeFileSync(join(bin, 'gh'), '#!/bin/sh\nprintf %s "${GH_TOKEN-}"\n', { mode: 0o755 });
     process.env.GH_TOKEN = 'token-for-gh';
+    process.env.PATH = `${bin}:${beforePath ?? ''}`;
     try {
+      assert.equal(defaultRun('gh', []).stdout, 'token-for-gh');
       const { stdout } = defaultRun(process.execPath, [
         '-e',
         'process.stdout.write(process.env.GH_TOKEN ?? "")'
       ]);
       assert.equal(stdout, '');
     } finally {
-      if (before === undefined) delete process.env.GH_TOKEN;
-      else process.env.GH_TOKEN = before;
+      if (beforeToken === undefined) delete process.env.GH_TOKEN;
+      else process.env.GH_TOKEN = beforeToken;
+      process.env.PATH = beforePath;
+      rmSync(bin, { recursive: true, force: true });
     }
+  });
+
+  it('the action step that runs the script is given the job token as GH_TOKEN', () => {
+    const action = readFileSync(join(import.meta.dirname, 'action.yml'), 'utf8');
+    assert.match(action, /^ {8}GH_TOKEN: \$\{\{ github\.token \}\}$/m);
   });
 });
 

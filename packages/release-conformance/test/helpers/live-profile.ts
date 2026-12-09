@@ -12,8 +12,6 @@ export const RELEASE = 'apps-npm-release.yml';
 const repoRoot = join(import.meta.dirname, '..', '..', '..', '..');
 /** The repository's own release workflow and trigger: the shape that is on main. */
 export const liveWorkflows = join(repoRoot, '.github', 'workflows');
-/** Skeleton of the attestation shape that is not on main yet. */
-export const skeletonDir = join(import.meta.dirname, '..', 'fixtures', 'canonical', 'pr2');
 
 export const profileFrom = ({ dir }: { dir: string }): Profile => {
   const read = (name: string) =>
@@ -23,4 +21,3 @@ export const profileFrom = ({ dir }: { dir: string }): Profile => {
 
 /** The profile derived from the live files, through the same loader and derivation the CLI uses. */
 export const liveProfile = (): Profile => profileFrom({ dir: liveWorkflows });
-export const skeletonProfile = (): Profile => profileFrom({ dir: skeletonDir });
