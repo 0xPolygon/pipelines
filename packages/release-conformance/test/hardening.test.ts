@@ -96,7 +96,8 @@ suite('publishers are recognised in more workflow forms', () => {
     {
       name: 'tag-and-publish-script.yml',
       class: 'bespoke-publisher',
-      errors: ['publisher/environment', 'publisher/split']
+      // The fixture has no package.json, so the script the step calls cannot be read and counts as code.
+      errors: ['publisher/environment', 'publisher/id-token-with-code', 'publisher/split']
     }
   ];
   for (const expected of cases) {

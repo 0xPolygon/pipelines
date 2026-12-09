@@ -1103,7 +1103,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
   // commands); a nested script name or any other command in the body is other code and fails closed.
   const publishingScript = (ref: ScriptRef): boolean => {
     const { bodies } = env.reader.lookup(ref);
-    return (
+    const isPublish =
       bodies.length > 0 &&
       bodies.every((body) => {
         const inner = analyzeShell({ text: body });
@@ -1115,8 +1115,12 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
           return false;
         }
         return inner.publishes && !inner.runsOtherCode;
-      })
-    );
+      });
+    // `id-token: write` is a publish credential like a token, so a script that is more than the publish
+    // (or cannot be read) is code in that job, as the same text on a `run:` line would be. The token rules
+    // already read `runsOtherCode`, so only the OIDC credential needs the flag.
+    if (!isPublish && idToken) runsCode = true;
+    return isPublish;
   };
 
   /**
