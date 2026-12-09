@@ -10,7 +10,7 @@ import type { CheckResult, Finding, Profile } from '../src/types.ts';
 import { runChecks } from '../src/engine.ts';
 import { NEVER_WAIVABLE_RULE_IDS, WAIVABLE_RULE_IDS } from '../src/exceptions.ts';
 import { analyzeShell } from '../src/shell-commands.ts';
-import { liveProfile } from './helpers/live-profile.ts';
+import { liveProfile, liveWorkflows } from './helpers/live-profile.ts';
 
 const fixtures = join(import.meta.dirname, 'fixtures');
 const scratch: string[] = [];
@@ -332,7 +332,7 @@ void describe('runner/registry-fetch: severity and exit status', () => {
   const canonical = tree({});
   mkdirSync(join(canonical, '.github/workflows'), { recursive: true });
   for (const name of ['apps-npm-release-trigger.yml', 'apps-npm-release.yml'])
-    cpSync(join(fixtures, 'canonical/pr2', name), join(canonical, '.github/workflows', name));
+    cpSync(join(liveWorkflows, name), join(canonical, '.github/workflows', name));
   const exitOf = (workflow: string): number | null =>
     spawnSync(
       process.execPath,

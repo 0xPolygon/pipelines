@@ -126,6 +126,35 @@ suite('resolvePins', () => {
     });
   });
 
+  // The floor is the merge that added the attestation control. Literal SHAs and URLs, not the
+  // exported constant, so moving the constant back fails these.
+  const ATTESTATION_MERGE = '657b133eca35de04127d006dfe2dfd36264c5e2f';
+  const BEFORE_ATTESTATION = '04f6373c6a0197562386116d2c1b0f4139be18e7';
+
+  test('a pin at the attestation merge is verified', async () => {
+    const { fetchFn } = fake({
+      [`${BASE}/${ATTESTATION_MERGE}...main?per_page=1`]: ok('ahead'),
+      [`${BASE}/${ATTESTATION_MERGE}...${ATTESTATION_MERGE}?per_page=1`]: ok('identical')
+    });
+    assert.deepEqual(
+      (await resolvePins({ shas: [ATTESTATION_MERGE], fetchFn })).get(ATTESTATION_MERGE),
+      {
+        kind: 'verified'
+      }
+    );
+  });
+
+  test('a pin from before the attestation merge is older than the floor', async () => {
+    const { fetchFn } = fake({
+      [`${BASE}/${BEFORE_ATTESTATION}...main?per_page=1`]: ok('ahead'),
+      [`${BASE}/${ATTESTATION_MERGE}...${BEFORE_ATTESTATION}?per_page=1`]: ok('behind')
+    });
+    assert.deepEqual(
+      (await resolvePins({ shas: [BEFORE_ATTESTATION], fetchFn })).get(BEFORE_ATTESTATION),
+      { kind: 'older-than-floor' }
+    );
+  });
+
   const failures: { name: string; reply: Reply; reason: RegExp }[] = [
     { name: '404', reply: { status: 404 }, reason: /HTTP 404/ },
     { name: '403 rate limit', reply: { status: 403 }, reason: /HTTP 403/ },

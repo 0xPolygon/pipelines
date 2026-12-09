@@ -13,7 +13,6 @@ import {
   liveWorkflows,
   profileFrom,
   RELEASE,
-  skeletonProfile,
   TRIGGER
 } from './helpers/live-profile.ts';
 
@@ -34,26 +33,13 @@ after(() => {
 const readExpected = (name: string): Profile =>
   JSON.parse(readFileSync(join(fixtures, 'expected-profiles', name), 'utf8')) as Profile;
 
-/** The live shape (on main), and the attestation shape that a skeleton stands in for until it lands. */
 const expectedLive = readExpected('npm-release.json');
-const expectedAttestation = readExpected('npm-release.pr2.json');
 
 suite('canonical profile', () => {
   test('the profile derived from the live trigger and release workflow equals the committed one', () => {
     // Failing here means the live workflow changed shape: update
     // fixtures/expected-profiles/npm-release.json on purpose, in the same change.
     assert.deepEqual(liveProfile(), expectedLive);
-  });
-
-  test('the committed attestation profile is the one derived from its skeleton', () => {
-    assert.deepEqual(skeletonProfile(), expectedAttestation);
-  });
-
-  test('the two committed profiles differ only in the attestation floor', () => {
-    const { floor: floor1, ...rest1 } = expectedLive;
-    const { floor: floor2, ...rest2 } = expectedAttestation;
-    assert.deepEqual(rest1, rest2);
-    assert.deepEqual(floor2, { ...floor1, attestations: 'write' });
   });
 
   // The live shape is the only one that must carry `version_script`; a release workflow that dropped

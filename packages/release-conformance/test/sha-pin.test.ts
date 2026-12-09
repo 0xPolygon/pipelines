@@ -6,10 +6,10 @@ import { after, describe, it } from 'node:test';
 
 import type { PinVerdict, RuleContext } from '../src/types.ts';
 
-import { RELEASE_PIN_FLOOR_SHA, deriveProfile } from '../src/canonical.ts';
+import { RELEASE_PIN_FLOOR_SHA } from '../src/canonical.ts';
 import { scanRepo } from '../src/repo-scan.ts';
 import { checkSharedCaller } from '../src/rules/shared-caller.ts';
-import { parseWorkflow } from '../src/workflow-model.ts';
+import { liveProfile } from './helpers/live-profile.ts';
 
 const suite = (name: string, body: () => void): void => {
   void describe(name, body);
@@ -19,15 +19,7 @@ const test = (name: string, body: () => void): void => {
 };
 
 const fixtures = join(import.meta.dirname, 'fixtures');
-const read = (name: string) =>
-  parseWorkflow({
-    file: name,
-    text: readFileSync(join(fixtures, 'canonical/pr2', name), 'utf8')
-  });
-const profile = deriveProfile({
-  trigger: read('apps-npm-release-trigger.yml'),
-  release: read('apps-npm-release.yml')
-});
+const profile = liveProfile();
 const template = readFileSync(join(fixtures, 'shared-caller/pass-canonical-shape.yml'), 'utf8');
 
 const scratch: string[] = [];

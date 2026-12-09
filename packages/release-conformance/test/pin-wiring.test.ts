@@ -15,10 +15,9 @@ import { after, describe, it } from 'node:test';
 
 import type { FetchLike } from '../src/pin-resolver.ts';
 
-import { deriveProfile } from '../src/canonical.ts';
 import { collectPinnedShas, resolveScannedPins } from '../src/pin-collection.ts';
 import { scanRepo } from '../src/repo-scan.ts';
-import { parseWorkflow } from '../src/workflow-model.ts';
+import { liveProfile, liveWorkflows } from './helpers/live-profile.ts';
 
 const suite = (name: string, body: () => void): void => {
   void describe(name, body);
@@ -30,12 +29,7 @@ const test = (name: string, body: () => void | Promise<void>): void => {
 const fixtures = join(import.meta.dirname, 'fixtures');
 const entry = join(import.meta.dirname, '../src/index.ts');
 const stub = join(import.meta.dirname, 'helpers/stub-fetch.mjs');
-const read = (name: string) =>
-  parseWorkflow({ file: name, text: readFileSync(join(fixtures, 'canonical/pr2', name), 'utf8') });
-const profile = deriveProfile({
-  trigger: read('apps-npm-release-trigger.yml'),
-  release: read('apps-npm-release.yml')
-});
+const profile = liveProfile();
 const template = readFileSync(join(fixtures, 'shared-caller/pass-canonical-shape.yml'), 'utf8');
 
 const scratch: string[] = [];
@@ -190,7 +184,7 @@ const canonicalDir = (() => {
   const dir = tmp();
   mkdirSync(join(dir, '.github/workflows'), { recursive: true });
   for (const name of ['apps-npm-release-trigger.yml', 'apps-npm-release.yml']) {
-    cpSync(join(fixtures, 'canonical/pr2', name), join(dir, '.github/workflows', name));
+    cpSync(join(liveWorkflows, name), join(dir, '.github/workflows', name));
   }
   return dir;
 })();

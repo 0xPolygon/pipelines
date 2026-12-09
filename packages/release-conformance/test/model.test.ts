@@ -11,7 +11,7 @@ import { runChecks } from '../src/engine.ts';
 import { scanRepo } from '../src/repo-scan.ts';
 import { MAX_WORKFLOW_BYTES, parseWorkflow } from '../src/workflow-model.ts';
 import { materialiseFixtureRepo } from './helpers/fixture-repo.ts';
-import { liveProfile, skeletonProfile } from './helpers/live-profile.ts';
+import { liveProfile } from './helpers/live-profile.ts';
 
 /** `node:test` registration returns a promise that runner bookkeeping owns; callers never await it. */
 const suite = (name: string, body: () => void): void => {
@@ -275,11 +275,8 @@ suite('local call graph', () => {
 });
 
 suite('canonical profile', () => {
-  const profileFor = (shape: 'pr1' | 'pr2') =>
-    shape === 'pr1' ? liveProfile() : skeletonProfile();
-
   test('derives the live profile', () => {
-    const profile = profileFor('pr1');
+    const profile = liveProfile();
     assert.deepEqual(profile.floor, {
       contents: 'write',
       'pull-requests': 'write',
@@ -296,27 +293,16 @@ suite('canonical profile', () => {
     assert.deepEqual(profile.allowedRefs, ['main']);
   });
 
-  test('derives a post-attestation floor that differs by exactly `attestations: write`', () => {
-    const before = profileFor('pr1');
-    const after = profileFor('pr2');
-    assert.deepEqual(after.floor, { ...before.floor, attestations: 'write' });
-    assert.deepEqual({ ...after, floor: before.floor }, before);
+  test('allows `actions: read` in the ceiling without requiring it in the floor', () => {
+    const profile = liveProfile();
+    assert.equal(profile.ceiling['actions'], 'read');
+    assert.equal(profile.floor['actions'], undefined);
   });
 
-  test('allows `actions: read` in the ceiling without requiring it in either floor', () => {
-    for (const shape of ['pr1', 'pr2'] as const) {
-      const profile = profileFor(shape);
-      assert.equal(profile.ceiling['actions'], 'read');
-      assert.equal(profile.floor['actions'], undefined);
-    }
-  });
-
-  test('keeps the ceiling above both floors', () => {
-    for (const shape of ['pr1', 'pr2'] as const) {
-      const profile = profileFor(shape);
-      for (const scope of Object.keys(profile.floor)) {
-        assert.ok(profile.ceiling[scope], `${scope} missing from the ceiling`);
-      }
+  test('keeps the ceiling above the floor', () => {
+    const profile = liveProfile();
+    for (const scope of Object.keys(profile.floor)) {
+      assert.ok(profile.ceiling[scope], `${scope} missing from the ceiling`);
     }
   });
 });
