@@ -713,7 +713,10 @@ model.
 The lock file is compiled from `ai-platform-polygon-autofix.md`. Edit the `.md`, then
 recompile with the gh-aw version pinned in
 `scripts/test-polygon-autofix-workflow.sh`; that test fails when the two
-disagree. Never edit the lock file by hand.
+disagree. Never edit the lock file by hand. Activation also checks the pinned
+version against gh-aw's list of blocked versions, and posts nothing on the PR
+when it stops a run. If every run stops in activation, check whether gh-aw has
+blocked the pinned version; if it has, pin a newer one and recompile.
 
 ### What a consuming repository configures
 
