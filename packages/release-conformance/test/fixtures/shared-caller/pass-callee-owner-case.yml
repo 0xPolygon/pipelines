@@ -11,6 +11,7 @@ permissions:
   pull-requests: write
   id-token: write
   attestations: write
+  actions: read
 jobs:
   release:
     uses: 0xpolygon/Pipelines/.github/workflows/apps-npm-release.yml@main

@@ -15,6 +15,7 @@ permissions:
   pull-requests: write
   id-token: write
   attestations: write
+  actions: read
 
 jobs:
   release:

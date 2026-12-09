@@ -31,7 +31,7 @@ in its own separate GitHub Actions job with its own runner.
 | `apps-ci.yml` | Lint, typecheck, and test on PRs | _(none)_ |
 | `apps-changeset-check.yml` | PR gate: requires a changeset (posts/deletes instructions comment) and that intra-workspace dependencies use `workspace:` | _(none)_ |
 | `apps-codegen-drift-check.yml` | PR gate: runs `pnpm -r --include-workspace-root run --if-present codegen-drift-check` (no-op when no package defines the script) | _(none)_ |
-| `apps-npm-release.yml` | Changesets release pipeline in jobs `version` (release PR), `build` (pack tarballs), `attest` (build provenance attestation per tarball), `publish` (verifies each attestation, then an approval-gated npm publish via the `npm-publish` environment), `collect-tags` (3.x only: create the local tags with no write token), `finalize` (git tags and GitHub Releases), plus on-demand snapshot publish via the `snapshot_tag` input and an opt-in `version_script` input. See [npm release](#npm-release-what-a-consuming-repository-must-configure) | `CHANGESET_RELEASE_BOT_APP_ID`, `CHANGESET_RELEASE_BOT_APP_PRIVATE_KEY` |
+| `apps-npm-release.yml` | Changesets release pipeline in jobs `version` (release PR), `build` (pack tarballs), `attest` (build provenance attestation per tarball), `publish-preflight` (fails closed unless the `npm-publish` environment is protected), `publish` (verifies each attestation, then an approval-gated npm publish via the `npm-publish` environment), `collect-tags` (3.x only: create the local tags with no write token), `finalize` (git tags and GitHub Releases), plus on-demand snapshot publish via the `snapshot_tag` input and an opt-in `version_script` input. See [npm release](#npm-release-what-a-consuming-repository-must-configure) | `CHANGESET_RELEASE_BOT_APP_ID`, `CHANGESET_RELEASE_BOT_APP_PRIVATE_KEY` |
 | `apps-release-conformance.yml` | PR and merge-queue gate: checks that a repository's npm release workflows follow the shared release standard. Also callable with `workflow_call`. See [Release workflow conformance](#release-workflow-conformance) | _(none)_ |
 | `apps-docker-release.yml` | GCP image push on version tag (delegates to `gcp_pipeline_release_image.yaml`) | `build_params_gh_secret_keys` |
 | `apps-static-deploy.yml` | Build a static site and deploy it to Cloudflare Workers with wrangler, in two jobs: `build` (no secret; uploads the built assets, and the bundled Worker when there is one) and `deploy` (runs in the GitHub environment named by the caller, with a wrangler pinned by this repository, in a directory that holds only the configuration the guard wrote from the site's wrangler configuration, the built site and the bundled Worker; the Cloudflare credential reaches the deploy step only). Production deploys only from a release tag. See [Static deploy](#static-deploy-what-a-consuming-repository-must-configure) | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` |
@@ -198,9 +198,10 @@ directory rather than as a compiled bundle.
 
 `apps-npm-release.yml` runs from a push to the default branch only; any other
 event with an empty `snapshot_tag` fails. Its jobs are `version`, `build`,
-`collect-tags` (3.x only), `attest`, `publish` and `finalize` (formerly a single `release` job, so anything keyed
-on the old job name needs updating). A repository with only private packages
-skips `publish` and is tagged by `finalize` without any approval.
+`collect-tags` (3.x only), `attest`, `publish-preflight`, `publish` and
+`finalize` (formerly a single `release` job, so anything keyed on the old job
+name needs updating). A repository with only private packages skips `publish`
+and is tagged by `finalize` without any approval.
 
 - **`@changesets/cli` 2.x or 3.x.** The workflow reads the resolved
   `@changesets/cli` major from the installed repository and runs the matching
@@ -241,12 +242,21 @@ skips `publish` and is tagged by `finalize` without any approval.
   reviewers, "prevent self-review" on, administrator bypass off, and
   deployment branches limited to the default branch. The workflow does not
   create or configure the environment; verify it with
-  `scripts/check-publish-environment.sh <owner>/<repo>`. The script cannot
-  check two conditions, which need a human: that the required reviewers hold
-  no npm publish rights, and that only organisation admins can edit the
-  environment's protection rules. The release trigger grants `actions: read`
-  so the release workflow can read the `npm-publish` environment's protection
-  rules.
+  `scripts/check-publish-environment.sh <owner>/<repo>`.
+  The `publish-preflight` job runs the same script before `publish` and fails
+  the release, publishing nothing, when the environment is missing, has no
+  required reviewers, allows self-review, lets administrators bypass, or has
+  no deployment branch policy. Because `publish` never starts, GitHub never
+  auto-creates an unprotected environment. On a private repository GitHub
+  answers 404 (or 403) both when the environment is missing and when the token
+  lacks `actions: read`, so the failure message names both causes: create and
+  protect the environment, or grant `actions: read` on the job that calls the
+  release workflow. The check never passes on either.
+  The calling job must therefore grant `actions: read`; only
+  `publish-preflight` uses it.
+  The script cannot check two conditions, which need a human: that the
+  required reviewers hold no npm publish rights, and that only organisation
+  admins can edit the environment's protection rules.
 - **Trust config.** Each package's npm trusted-publisher configuration names
   the repository's release trigger workflow file and the environment
   `npm-publish`. Verify the environment with the script **before** recreating
