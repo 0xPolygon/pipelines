@@ -715,8 +715,10 @@ recompile with the gh-aw version pinned in
 `scripts/test-polygon-autofix-workflow.sh`; that test fails when the two
 disagree. Never edit the lock file by hand. Activation also checks the pinned
 version against gh-aw's list of blocked versions, and posts nothing on the PR
-when it stops a run. If every run stops in activation, check whether gh-aw has
-blocked the pinned version; if it has, pin a newer one and recompile.
+when it stops a run. If every run stops in activation, the activation log says
+why: either the daily budget (`GH_AW_DEFAULT_MAX_DAILY_AI_CREDITS`, below) is
+spent, or gh-aw has blocked the pinned version. For a blocked version, pin a
+newer one and recompile.
 
 ### What a consuming repository configures
 
