@@ -1,0 +1,40 @@
+name: Untrusted PR input
+description: >
+  Writes the text of a pull request that its author, commenters and reviewers
+  control (title, body, branch names, commit messages, diff, issue comments,
+  reviews and review comments) into files in `output-dir`, each item wrapped in
+  <UNTRUSTED_INPUT> tags, plus an index.md that lists the files and pre-scan
+  signals and holds no pull request text. An item cannot close its own tag:
+  tag-like text in the content is escaped, and invisible characters are shown
+  as [U+XXXX]. For an AI agent that must treat this text as data: it reads the
+  files instead of fetching the text itself, and its prompt states the rules.
+  Only reads from the GitHub API; prints no pull request text to the log.
+
+inputs:
+  pull-request:
+    description: Number of the pull request to read, in this repository.
+    required: true
+  output-dir:
+    description: >
+      Absolute path of the directory to write. It is deleted and created again.
+      Keep it outside the repository checkout, for example under runner.temp,
+      so the pull request cannot place files in it.
+    required: true
+  token:
+    description: Token that can read the pull request, its commits, reviews and comments.
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Write the pull request text as untrusted input
+      shell: bash
+      env:
+        # Inputs and the action path are assigned to env vars before shell use
+        # to prevent expression injection.
+        ACTION_PATH: ${{ github.action_path }}
+        PR_NUMBER: ${{ inputs.pull-request }}
+        OUTPUT_DIR: ${{ inputs.output-dir }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+      run: node "$ACTION_PATH/untrusted-pr-input.mjs"
