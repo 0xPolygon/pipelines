@@ -12252,7 +12252,7 @@ const scanJob = ({ job, env }) => {
     // commands); a nested script name or any other command in the body is other code and fails closed.
     const publishingScript = (ref) => {
         const { bodies } = env.reader.lookup(ref);
-        return (bodies.length > 0 &&
+        const isPublish = bodies.length > 0 &&
             bodies.every((body) => {
                 const inner = shell_commands_analyzeShell({ text: body });
                 // The exact self-upgrade in a script body is code once the job holds registry text, as in a `run:` line.
@@ -12263,8 +12263,16 @@ const scanJob = ({ job, env }) => {
                     runsCode = true;
                     return false;
                 }
-                return inner.publishes && !inner.runsOtherCode;
-            }));
+                // In an OIDC job a confined install beside the publish is code, as on a `run:` line (the token rule
+                // allows it on purpose), so the body is judged by the job's own standard.
+                return inner.publishes && !inner.runsOtherCode && !(idToken && inner.runsCode);
+            });
+        // `id-token: write` is a publish credential like a token, so a script that is more than the publish
+        // (or cannot be read) is code in that job, as the same text on a `run:` line would be. The token rules
+        // already read `runsOtherCode`, so only the OIDC credential needs the flag.
+        if (!isPublish && idToken)
+            runsCode = true;
+        return isPublish;
     };
     /**
      * Whether a command an action is given (a `changesets/action` publish or version input, in the job or in a
