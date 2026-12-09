@@ -31,7 +31,7 @@ in its own separate GitHub Actions job with its own runner.
 | `apps-ci.yml` | Lint, typecheck, and test on PRs | _(none)_ |
 | `apps-changeset-check.yml` | PR gate: requires a changeset (posts/deletes instructions comment) and that intra-workspace dependencies use `workspace:` | _(none)_ |
 | `apps-codegen-drift-check.yml` | PR gate: runs `pnpm -r --include-workspace-root run --if-present codegen-drift-check` (no-op when no package defines the script) | _(none)_ |
-| `apps-npm-release.yml` | Changesets release pipeline in jobs `version` (release PR), `build` (pack tarballs), `publish` (approval-gated npm publish via the `npm-publish` environment), `collect-tags` (3.x only: create the local tags with no write token), `finalize` (git tags and GitHub Releases), plus on-demand snapshot publish via the `snapshot_tag` input and an opt-in `version_script` input. See [npm release](#npm-release-what-a-consuming-repository-must-configure) | `CHANGESET_RELEASE_BOT_APP_ID`, `CHANGESET_RELEASE_BOT_APP_PRIVATE_KEY` |
+| `apps-npm-release.yml` | Changesets release pipeline in jobs `version` (release PR), `build` (pack tarballs), `attest` (build provenance attestation per tarball), `publish` (verifies each attestation, then an approval-gated npm publish via the `npm-publish` environment), `collect-tags` (3.x only: create the local tags with no write token), `finalize` (git tags and GitHub Releases), plus on-demand snapshot publish via the `snapshot_tag` input and an opt-in `version_script` input. See [npm release](#npm-release-what-a-consuming-repository-must-configure) | `CHANGESET_RELEASE_BOT_APP_ID`, `CHANGESET_RELEASE_BOT_APP_PRIVATE_KEY` |
 | `apps-release-conformance.yml` | PR and merge-queue gate: checks that a repository's npm release workflows follow the shared release standard. Also callable with `workflow_call`. See [Release workflow conformance](#release-workflow-conformance) | _(none)_ |
 | `apps-docker-release.yml` | GCP image push on version tag (delegates to `gcp_pipeline_release_image.yaml`) | `build_params_gh_secret_keys` |
 | `apps-static-deploy.yml` | Build a static site and deploy it to Cloudflare Workers with wrangler, in two jobs: `build` (no secret; uploads the built assets, and the bundled Worker when there is one) and `deploy` (runs in the GitHub environment named by the caller, with a wrangler pinned by this repository, in a directory that holds only the configuration the guard wrote from the site's wrangler configuration, the built site and the bundled Worker; the Cloudflare credential reaches the deploy step only). Production deploys only from a release tag. See [Static deploy](#static-deploy-what-a-consuming-repository-must-configure) | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` |
@@ -198,7 +198,7 @@ directory rather than as a compiled bundle.
 
 `apps-npm-release.yml` runs from a push to the default branch only; any other
 event with an empty `snapshot_tag` fails. Its jobs are `version`, `build`,
-`collect-tags` (3.x only), `publish` and `finalize` (formerly a single `release` job, so anything keyed
+`collect-tags` (3.x only), `attest`, `publish` and `finalize` (formerly a single `release` job, so anything keyed
 on the old job name needs updating). A repository with only private packages
 skips `publish` and is tagged by `finalize` without any approval.
 
@@ -330,6 +330,21 @@ skips `publish` and is tagged by `finalize` without any approval.
   permission. The `snapshot` job does not run the hook; it uses plain
   `changeset version --snapshot`. Pass a YAML boolean `true`, not a string; a
   string expression is not supported.
+- **Attestations (`attestations: write`).** The `attest` job records a build
+  provenance attestation for each packed tarball; it checks out no repository
+  code and installs nothing, and holds only `id-token: write` and
+  `attestations: write`. Before it publishes anything, `publish` (which holds
+  `attestations: read`) runs `gh attestation verify` on every tarball, bound to
+  the calling repository, the commit and ref being released, and this
+  workflow at the exact commit the run uses. Any failure publishes nothing, and
+  `finalize` tags only when `attest` and `publish` both succeeded (or both were
+  skipped because there was nothing to publish). The calling job in the trigger must
+  grant `attestations: write`; without it the run fails at startup.
+  What it proves: the bytes `publish` uploads are the bytes that passed through
+  this workflow's `attest` job at this commit. It is not npm provenance, which
+  npm records separately at publish. Snapshot publishes (`snapshot_tag`) are
+  not attested: that path packs and publishes in one job, so there is no
+  hand-off between jobs to protect.
 - **Trigger permissions.** Copy `apps-npm-release-trigger.yml`;
   the calling job's `permissions` must cover every scope the called jobs request.
 

@@ -11,11 +11,11 @@
 set -uo pipefail
 
 # --- Expected shape. Change these in one place when jobs are added. ---
-EXPECTED_JOBS="version build collect-tags publish finalize snapshot"
+EXPECTED_JOBS="version build collect-tags attest publish finalize snapshot"
 # Jobs that may hold `id-token: write`, sorted, space separated.
-EXPECTED_ID_TOKEN_JOBS="publish snapshot"
+EXPECTED_ID_TOKEN_JOBS="attest publish snapshot"
 # Jobs that must run release-guard, and jobs that must not.
-GUARDED_JOBS="version collect-tags publish finalize"
+GUARDED_JOBS="version collect-tags attest publish finalize"
 UNGUARDED_JOBS="snapshot"
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -107,6 +107,29 @@ check "publish setup-node uses an exact x.y.z node-version" $?
 grep -qE '^[[:space:]]+check-latest: false$' "$PUB"
 check "publish setup-node has check-latest: false" $?
 
+# --- attest job: no caller code, no install; publish and finalize wait for it ---
+# Blocks are captured into files first: `job_block | grep -q` under pipefail
+# can SIGPIPE the producer on a large block and report a false failure.
+ATT="$WORK/attest.yml"
+job_block attest >"$ATT"
+! grep -qE 'pnpm/action-setup|pnpm install|actions/setup-node|pnpm exec|npm (ci|install)' "$ATT"
+check "attest does not set up pnpm or node, or install" $?
+awk '
+  function flush() { if (inco && !(own && dst)) bad=1; inco=0; own=0; dst=0 }
+  /^      - /{ flush(); if ($0 ~ /actions\/checkout@/) inco=1 }
+  inco && /job\.workflow_repository/ { own=1 }
+  inco && /^[[:space:]]+path: \.pipelines$/ { dst=1 }
+  END { flush(); exit bad }' "$ATT"
+check "attest checks out only the workflow's own repository into .pipelines" $?
+! grep -qE '^[[:space:]]+run:' "$ATT"
+check "attest runs no shell step (no repository script)" $?
+grep -qE '^    needs: \[version, build\]$' "$ATT"
+check "attest needs [version, build]" $?
+grep -qE '^    needs: \[version, build, collect-tags, attest\]$' "$PUB"
+check "publish needs [version, build, collect-tags, attest]" $?
+grep -qE '^      attestations: read( #.*)?$' "$PUB"
+check "publish has attestations: read" $?
+
 # --- finalize tags services-only releases without approval (publish skipped) ---
 job_block finalize | awk '/^    if:/{f=1;next} f&&/^    [a-z-]+:/{f=0} f' >"$WORK/final-if"
 grep -qF "needs.publish.result == 'skipped'" "$WORK/final-if"
@@ -159,7 +182,7 @@ const idTokenJobs = Object.entries(jobs)
   .map(([n]) => n)
   .sort()
   .join(' ');
-check('id-token permission only in: publish snapshot', idTokenJobs === 'publish snapshot', idTokenJobs);
+check('id-token permission only in: attest publish snapshot', idTokenJobs === 'attest publish snapshot', idTokenJobs);
 check('no job requests id-token other than write', Object.values(jobs).every((j) => !isMap(j.permissions) || !('id-token' in j.permissions) || j.permissions['id-token'] === 'write'));
 
 // Exact job conditions and needs.
@@ -167,17 +190,18 @@ const expectedIf = {
   version: "inputs.snapshot_tag == ''",
   build: "inputs.snapshot_tag == '' && needs.version.outputs.has_changesets == 'false'",
   publish:
-    "${{ !cancelled() && inputs.snapshot_tag == '' && needs.build.result == 'success' && needs.build.outputs.has_tarballs == 'true' && ((needs.version.outputs.cli_major == '3' && needs.collect-tags.result == 'success') || (needs.version.outputs.cli_major == '2' && needs.collect-tags.result == 'skipped')) }}",
+    "${{ !cancelled() && inputs.snapshot_tag == '' && needs.build.result == 'success' && needs.build.outputs.has_tarballs == 'true' && needs.attest.result == 'success' && ((needs.version.outputs.cli_major == '3' && needs.collect-tags.result == 'success') || (needs.version.outputs.cli_major == '2' && needs.collect-tags.result == 'skipped')) }}",
+  attest: "inputs.snapshot_tag == '' && needs.build.outputs.has_tarballs == 'true'",
   'collect-tags':
     "inputs.snapshot_tag == '' && needs.version.outputs.has_changesets == 'false' && needs.version.outputs.cli_major == '3'",
   finalize:
-    "always() && inputs.snapshot_tag == '' && needs.version.outputs.has_changesets == 'false' && needs.build.result == 'success' && (needs.collect-tags.result == 'success' || needs.version.outputs.cli_major != '3') && (needs.publish.result == 'success' || (needs.publish.result == 'skipped' && needs.build.outputs.has_tarballs == 'false'))",
+    "always() && inputs.snapshot_tag == '' && needs.version.outputs.has_changesets == 'false' && needs.build.result == 'success' && (needs.collect-tags.result == 'success' || needs.version.outputs.cli_major != '3') && ((needs.build.outputs.has_tarballs == 'true' && needs.attest.result == 'success' && needs.publish.result == 'success') || (needs.build.outputs.has_tarballs == 'false' && needs.attest.result == 'skipped' && needs.publish.result == 'skipped'))",
   snapshot: "inputs.snapshot_tag != ''"
 };
 for (const [name, want] of Object.entries(expectedIf)) {
   check(`${name} if: is exactly the expected condition`, norm(jobs[name]?.if) === want, norm(jobs[name]?.if));
 }
-const expectedNeeds = { version: [], build: ['version'], 'collect-tags': ['version', 'build'], publish: ['version', 'build', 'collect-tags'], finalize: ['version', 'build', 'collect-tags', 'publish'], snapshot: [] };
+const expectedNeeds = { version: [], build: ['version'], 'collect-tags': ['version', 'build'], attest: ['version', 'build'], publish: ['version', 'build', 'collect-tags', 'attest'], finalize: ['version', 'build', 'collect-tags', 'attest', 'publish'], snapshot: [] };
 for (const [name, want] of Object.entries(expectedNeeds)) {
   const have = [].concat(jobs[name]?.needs ?? []);
   check(`${name} needs: [${want.join(', ')}]`, json(have) === json(want), json(have));
@@ -197,7 +221,8 @@ const evalPublishIf = (expr, ctx) => {
     "needs.version.outputs.cli_major == '3'": ctx.major === '3',
     "needs.version.outputs.cli_major == '2'": ctx.major === '2',
     "needs.collect-tags.result == 'success'": ctx.collect === 'success',
-    "needs.collect-tags.result == 'skipped'": ctx.collect === 'skipped'
+    "needs.collect-tags.result == 'skipped'": ctx.collect === 'skipped',
+    "needs.attest.result == 'success'": (ctx.attest ?? 'success') === 'success'
   };
   let js = p;
   for (const [a, v] of Object.entries(atoms)) js = js.split(a).join(String(v));
@@ -213,6 +238,7 @@ try {
   }
   check('publish if: true only for (3, success) and (2, skipped)', json(rows.sort()) === json(['2/skipped', '3/success']), rows.join(', '));
   check("publish if: on 3.x a skipped collect-tags does not satisfy it", !evalPublishIf(pubIf, { snapshot: '', build: 'success', tarballs: 'true', major: '3', collect: 'skipped' }));
+  check('publish if: an attest that did not succeed never satisfies it', ['2', '3'].every((major) => ['failure', 'cancelled', 'skipped'].every((attest) => !evalPublishIf(pubIf, { snapshot: '', build: 'success', tarballs: 'true', major, collect: major === '3' ? 'success' : 'skipped', attest }))));
   check('publish if: a build that did not succeed never satisfies it', ['2', '3'].every((major) => ['failure', 'cancelled', 'skipped'].every((build) => !evalPublishIf(pubIf, { snapshot: '', build, tarballs: 'true', major, collect: major === '3' ? 'success' : 'skipped' }))));
 } catch (e) {
   check('publish if: truth table evaluates', false, String(e.message));
@@ -224,9 +250,12 @@ try {
 const finalIf = norm(jobs.finalize?.if);
 const publishTests = [...finalIf.matchAll(/needs\.publish\.result\s*(==|!=)\s*'([a-z]+)'/g)].map((m) => `${m[1]} ${m[2]}`).sort();
 check('finalize if: tests publish only for == success and == skipped', json(publishTests) === json(['== skipped', '== success']), publishTests.join(', '));
-check('finalize if: publish skipped is accepted only with has_tarballs == false', /needs\.publish\.result == 'skipped' && needs\.build\.outputs\.has_tarballs == 'false'/.test(finalIf));
+check('finalize if: publish skipped is accepted only with has_tarballs == false and attest skipped', /needs\.build\.outputs\.has_tarballs == 'false' && needs\.attest\.result == 'skipped' && needs\.publish\.result == 'skipped'/.test(finalIf));
+check('finalize if: publish success requires has_tarballs == true and attest success', /needs\.build\.outputs\.has_tarballs == 'true' && needs\.attest\.result == 'success' && needs\.publish\.result == 'success'/.test(finalIf));
+const attestTests = [...finalIf.matchAll(/needs\.attest\.result\s*(==|!=)\s*'([a-z]+)'/g)].map((m) => `${m[1]} ${m[2]}`).sort();
+check('finalize if: tests attest only for == success and == skipped', json(attestTests) === json(['== skipped', '== success']), attestTests.join(', '));
 check('publish timeout-minutes covers the registry read-back window (>= 20)', Number(jobs.publish?.['timeout-minutes']) >= 20, String(jobs.publish?.['timeout-minutes']));
-check('finalize needs publish', [].concat(jobs.finalize?.needs ?? []).includes('publish'));
+check('finalize needs attest and publish', ['attest', 'publish'].every((n) => [].concat(jobs.finalize?.needs ?? []).includes(n)));
 
 // Nothing may continue past a failure.
 const coe = [];
@@ -243,12 +272,12 @@ const keyJobs = Object.entries(jobs)
   .sort()
   .join(' ');
 check('app private key and token minting only in: finalize version', keyJobs === 'finalize version', keyJobs);
-const secretJobs = ['build', 'collect-tags', 'publish', 'snapshot'].filter((n) => /secrets\./.test(json(jobs[n])));
-check('build, collect-tags, publish and snapshot reference no secrets.*', secretJobs.length === 0, secretJobs.join(' '));
+const secretJobs = ['build', 'collect-tags', 'attest', 'publish', 'snapshot'].filter((n) => /secrets\./.test(json(jobs[n])));
+check('build, collect-tags, attest, publish and snapshot reference no secrets.*', secretJobs.length === 0, secretJobs.join(' '));
 check('no job-level or step-level env in build and publish', ['build', 'publish'].every((n) => !('env' in (jobs[n] ?? {})) && (jobs[n]?.steps ?? []).every((st) => !('env' in st))));
 
 // Guard: first release-guard step precedes anything that mints a token or publishes.
-for (const name of ['version', 'collect-tags', 'publish', 'finalize']) {
+for (const name of ['version', 'collect-tags', 'attest', 'publish', 'finalize']) {
   const steps = jobs[name]?.steps ?? [];
   const g = steps.findIndex((st) => stepUses(st)?.endsWith('/release-guard'));
   const risky = steps.findIndex((st) =>
@@ -272,6 +301,28 @@ const pb = pubSteps.findIndex((st) => stepUses(st)?.endsWith('/npm-publish-tarba
 check('publish downloads before it publishes', dl >= 0 && pb > dl);
 const sn = pubSteps[0]?.with ?? {};
 check('publish setup-node: exact node-version, check-latest false, no cache, package-manager-cache absent or false', /^\d+\.\d+\.\d+$/.test(String(sn['node-version'])) && sn['check-latest'] === false && !('cache' in sn) && (!('package-manager-cache' in sn) || sn['package-manager-cache'] === false));
+
+// Attest: holds id-token and attestations: write, so it runs no caller code.
+// Allowlist of steps, in order, with nothing else.
+const attSteps = jobs.attest?.steps ?? [];
+const attWant = ['actions/checkout', './.pipelines/.github/actions/release-guard', 'actions/download-artifact', 'actions/attest-build-provenance'];
+const attHave = attSteps.map(stepUses);
+check('attest steps are exactly the allowlist, in order', json(attHave) === json(attWant), json(attHave));
+const attKeys = attSteps.flatMap((st, i) => Object.keys(st).filter((k) => !['uses', 'with', 'name', 'id'].includes(k)).map((k) => `step${i}.${k}`));
+check('attest steps carry only uses/with/name/id (no run, if, env, shell, continue-on-error)', attKeys.length === 0, attKeys.join(' '));
+check('attest permissions are exactly id-token: write and attestations: write', json(jobs.attest?.permissions) === json({ 'id-token': 'write', attestations: 'write' }), json(jobs.attest?.permissions));
+const attCheckout = attSteps[0]?.with ?? {};
+check("attest checkout is the workflow's own repo and commit, sparse (release-guard only), into .pipelines", attCheckout.repository === '${{ job.workflow_repository }}' && attCheckout.ref === '${{ job.workflow_sha }}' && attCheckout.path === '.pipelines' && attCheckout['sparse-checkout'] === '.github/actions/release-guard' && attCheckout['persist-credentials'] === false, json(attCheckout));
+check('attest downloads npm-tarballs into the tarball directory', attSteps[2]?.with?.name === 'npm-tarballs' && attSteps[2]?.with?.path === '${{ runner.temp }}/npm-tarballs');
+check('attest subject-path is exactly the tarballs', attSteps[3]?.with?.['subject-path'] === '${{ runner.temp }}/npm-tarballs/*.tgz', String(attSteps[3]?.with?.['subject-path']));
+const attJobKeys = Object.keys(jobs.attest ?? {}).filter((k) => !['needs', 'if', 'runs-on', 'timeout-minutes', 'permissions', 'steps'].includes(k));
+check('attest job carries only the expected keys', attJobKeys.length === 0, attJobKeys.join(' '));
+check('publish permissions are exactly id-token: write and attestations: read', json(jobs.publish?.permissions) === json({ 'id-token': 'write', 'attestations': 'read' }), json(jobs.publish?.permissions));
+const verifyWith = pubSteps[pb]?.with ?? {};
+check('publish verifies attestations: signer workflow from job.workflow_repository, digest from job.workflow_sha', verifyWith['signer-workflow'] === '${{ job.workflow_repository }}/.github/workflows/apps-npm-release.yml' && verifyWith['signer-digest'] === '${{ job.workflow_sha }}', json(verifyWith));
+const trigWf = YAML.parse(fs.readFileSync(trigPath, 'utf8'));
+const trigCaller = Object.values(trigWf.jobs ?? {}).find((j) => /apps-npm-release\.yml$/.test(String(j?.uses ?? '').split('@')[0]));
+check("trigger's calling job grants attestations: write", trigCaller?.permissions?.attestations === 'write', json(trigCaller?.permissions));
 
 // No dependency cache anywhere (including setup-node's package-manager-cache).
 const cacheHits = [];

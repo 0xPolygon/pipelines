@@ -14,10 +14,14 @@ name: npm release
 #             @changesets/cli 3.x only. Creates the local git tags with the
 #             repository's own CLI in a job that holds no token, and uploads
 #             the tags and the expected tag set as one artifact.
-#   publish   runs only when there are tarballs. Downloads the artifact and
-#             publishes the tarballs with the npm client that ships with the
-#             pinned Node version, authenticating through OIDC trusted
-#             publishing. It checks out and installs no repository code.
+#   attest    runs only when there are tarballs. Downloads the artifact and
+#             records a build provenance attestation for each tarball. It
+#             checks out and installs no repository code.
+#   publish   runs after attest. Downloads the artifact, verifies every
+#             tarball's attestation, then publishes the tarballs with the npm
+#             client that ships with the pinned Node version, authenticating
+#             through OIDC trusted publishing. It checks out and installs no
+#             repository code.
 #   finalize  runs after publish (or straight after build when there was
 #             nothing public to publish). Creates the git tag and GitHub
 #             Release for each taggable package, so service repos that only
@@ -76,7 +80,7 @@ on:
 # Default-deny: every job below declares its own `permissions:`, so nothing
 # here is inherited, and a job added later without a block gets no grant.
 # Callers must still grant the union of the job-level blocks (contents write,
-# pull-requests write, id-token write) — a caller cannot grant less than a
+# pull-requests write, id-token write, attestations write) — a caller cannot grant less than a
 # called job requests.
 permissions: {}
 
@@ -440,17 +444,55 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  attest:
+    # Runs only when build packed at least one tarball. Records a build
+    # provenance attestation for each tarball so publish can verify the bytes
+    # it publishes passed through this job. Checks out and installs no
+    # repository code; the only checkout is this workflow's own release guard.
+    # Snapshot releases are not attested: that path packs and publishes in one
+    # job, so there is no hand-off between jobs to protect.
+    needs: [version, build]
+    if: inputs.snapshot_tag == '' && needs.build.outputs.has_tarballs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      id-token: write # sign the attestation
+      attestations: write # store the attestation
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .pipelines
+          sparse-checkout: .github/actions/release-guard
+          persist-credentials: false
+
+      - uses: ./.pipelines/.github/actions/release-guard
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-tarballs
+          path: ${{ runner.temp }}/npm-tarballs
+
+      # Tarballs only: manifest.json is not an artifact that gets published.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/npm-tarballs/*.tgz
+
   publish:
     # Runs only when build packed at least one tarball. Checks out and
-    # installs no repository code: it downloads the artifact and publishes it
-    # with the npm client bundled with the pinned Node version, using the
-    # runner's OIDC identity. It waits for collect-tags because publishing is
-    # the one irreversible step: a tag-collection failure must stop it rather
-    # than leave versions published with no tags. The status function keeps a
-    # skipped need (collect-tags on 2.x) from skipping this job implicitly.
-    needs: [version, build, collect-tags]
+    # installs no repository code: it downloads the artifact, verifies each
+    # tarball's attestation, and publishes it with the npm client bundled with
+    # the pinned Node version, using the runner's OIDC identity. It waits for
+    # collect-tags because publishing is the one irreversible step: a
+    # tag-collection failure must stop it rather than leave versions published
+    # with no tags. The status function keeps a skipped need (collect-tags on
+    # 2.x) from skipping this job implicitly, so the condition must also
+    # require attest's success explicitly: without that, a failed attest would
+    # not stop the publish.
+    needs: [version, build, collect-tags, attest]
     # The ${{ }} wrapper is required: a plain YAML scalar cannot start with `!`.
-    if: ${{ !cancelled() && inputs.snapshot_tag == '' && needs.build.result == 'success' && needs.build.outputs.has_tarballs == 'true' && ((needs.version.outputs.cli_major == '3' && needs.collect-tags.result == 'success') || (needs.version.outputs.cli_major == '2' && needs.collect-tags.result == 'skipped')) }}
+    if: ${{ !cancelled() && inputs.snapshot_tag == '' && needs.build.result == 'success' && needs.build.outputs.has_tarballs == 'true' && needs.attest.result == 'success' && ((needs.version.outputs.cli_major == '3' && needs.collect-tags.result == 'success') || (needs.version.outputs.cli_major == '2' && needs.collect-tags.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # The environment's reviewers approve the publish. A repository that
@@ -484,6 +526,7 @@ jobs:
       queue: max
     permissions:
       id-token: write # npm OIDC trusted publishing
+      attestations: read # verify each tarball's attestation
     steps:
       # An exact Node version, so the bundled npm is the same on every run:
       # Node 24.22.3 ships npm 11.19.1, above the 11.5.1 that trusted
@@ -517,21 +560,27 @@ jobs:
       - uses: ./.pipelines/.github/actions/npm-publish-tarballs
         with:
           directory: ${{ runner.temp }}/npm-tarballs
+          signer-workflow: ${{ job.workflow_repository }}/.github/workflows/apps-npm-release.yml
+          signer-digest: ${{ job.workflow_sha }}
 
   finalize:
     # Creates the git tag and GitHub Release for each taggable package. Runs
     # after publish succeeds, or after build when there was nothing public to
-    # publish (publish is then skipped, not failed).
-    needs: [version, build, collect-tags, publish]
+    # publish. "Skipped" publish is only acceptable without tarballs: with
+    # tarballs, a failed or skipped attest or publish must not reach tagging.
+    needs: [version, build, collect-tags, attest, publish]
     if: >-
       always() && inputs.snapshot_tag == ''
       && needs.version.outputs.has_changesets == 'false'
       && needs.build.result == 'success'
       && (needs.collect-tags.result == 'success'
           || needs.version.outputs.cli_major != '3')
-      && (needs.publish.result == 'success'
-          || (needs.publish.result == 'skipped'
-              && needs.build.outputs.has_tarballs == 'false'))
+      && ((needs.build.outputs.has_tarballs == 'true'
+           && needs.attest.result == 'success'
+           && needs.publish.result == 'success')
+          || (needs.build.outputs.has_tarballs == 'false'
+              && needs.attest.result == 'skipped'
+              && needs.publish.result == 'skipped'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
