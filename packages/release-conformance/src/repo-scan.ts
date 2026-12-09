@@ -12,6 +12,7 @@ import type {
   JobScan,
   ScanResult,
   ScannedFile,
+  StepModel,
   UsesRef,
   WorkflowModel
 } from './types.ts';
@@ -37,6 +38,7 @@ import {
 } from './shell-commands.ts';
 import {
   MAX_WORKFLOW_BYTES,
+  NPM_REGISTRY_CLASS,
   NPM_TOKEN_KEYS,
   parseWorkflow,
   secretReferences,
@@ -784,6 +786,64 @@ const INERT_ACTIONS = new Set([
   'actions/download-artifact'
 ]);
 
+/** The only `registry-url` that keeps the npm self-upgrade on the registry the job already trusts. */
+const NPMJS_REGISTRY_URL = /^https:\/\/registry\.npmjs\.org\/?$/;
+
+/** `actions/setup-node` handed a `registry-url` other than npmjs.org (an expression counts as another). */
+const setupNodeMovesRegistry = ({
+  uses,
+  inputs
+}: {
+  uses: string;
+  inputs: Record<string, string>;
+}): boolean => {
+  const url = inputs['registry-url'];
+  return (
+    uses.split('@')[0]?.toLowerCase() === 'actions/setup-node' &&
+    url !== undefined &&
+    !NPMJS_REGISTRY_URL.test(url.trim())
+  );
+};
+
+/** Deepest chain of local composite actions read for registry text; a deeper chain fails closed. */
+const MAX_COMPOSITE_DEPTH = 8;
+
+/** Whether a local composite action, or one it uses in turn, holds registry text (see `touchesRegistry`). */
+const compositeTouchesRegistry = ({
+  path,
+  env,
+  depth
+}: {
+  path: string;
+  env: ScanEnvironment;
+  depth: number;
+}): boolean => {
+  if (depth > MAX_COMPOSITE_DEPTH) return true;
+  const read = readLocalAction({ root: env.root, path, calleeContext: env.calleeContext });
+  return (read.steps ?? []).some(
+    (step) =>
+      (step.run !== undefined && NPM_REGISTRY_CLASS.test(step.run)) ||
+      Object.entries(step.env).some(
+        ([key, value]) => NPM_REGISTRY_CLASS.test(key) || NPM_REGISTRY_CLASS.test(value)
+      ) ||
+      (step.uses !== undefined &&
+        !step.local &&
+        setupNodeMovesRegistry({ uses: step.uses, inputs: step.with })) ||
+      (step.uses !== undefined &&
+        step.local &&
+        compositeTouchesRegistry({ path: step.uses, env, depth: depth + 1 }))
+  );
+};
+
+/** Whether one step of the job, or the local composite action it uses, holds registry text. */
+const stepTouchesRegistry = ({ step, env }: { step: StepModel; env: ScanEnvironment }): boolean =>
+  step.registryEnv ||
+  (step.run !== undefined && NPM_REGISTRY_CLASS.test(step.run)) ||
+  (step.uses !== undefined &&
+    !step.uses.local &&
+    setupNodeMovesRegistry({ uses: step.uses.raw, inputs: step.with })) ||
+  (step.uses?.local === true && compositeTouchesRegistry({ path: step.uses.path, env, depth: 1 }));
+
 /** True for a `with:` value that switches an install on (`run_install: true`, or a list of install settings); an expression counts as on. */
 const truthyInput = (value: string | undefined): boolean =>
   value !== undefined && !['', 'false', 'null', '0', 'no'].includes(value.trim().toLowerCase());
@@ -1047,14 +1107,42 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       bodies.length > 0 &&
       bodies.every((body) => {
         const inner = analyzeShell({ text: body });
+        // The exact self-upgrade in a script body is code once the job holds registry text, as in a `run:` line.
+        for (const upgrade of inner.npmUpgrades)
+          if (!upgrade.allowed || touchesRegistry) blockedUpgrades.push(upgrade.command);
+        if (inner.npmSelfUpgrade === true && touchesRegistry) {
+          runsCode = true;
+          return false;
+        }
         return inner.publishes && !inner.runsOtherCode;
       })
     );
   };
 
-  /** Whether a command an action is given runs other code, judged as a `run:` line is. */
-  const commandsRunCode = (text: string): boolean =>
-    analyzeShell({ text, publishingScript }).runsOtherCode;
+  /**
+   * Whether a command an action is given (a `changesets/action` publish or version input, in the job or in a
+   * local composite action) runs other code, judged as a `run:` line is: the exact npm self-upgrade is code
+   * once the job holds registry text, and is then named in the finding like a `run:` line's.
+   */
+  const commandsRunCode = (text: string): boolean => {
+    const facts = analyzeShell({ text, publishingScript });
+    for (const upgrade of facts.npmUpgrades)
+      if (!upgrade.allowed || touchesRegistry) blockedUpgrades.push(upgrade.command);
+    // As in `readShell`, the blocked self-upgrade is also what the `id-token: write` rule reads.
+    if (facts.npmSelfUpgrade === true && touchesRegistry) runsCode = true;
+    return facts.runsOtherCode;
+  };
+
+  /**
+   * Whether any text of the job (step scripts, comments included; `env` keys and values at step, job and
+   * workflow level; the same of every local composite action it uses; `actions/setup-node` with a
+   * `registry-url` other than npmjs.org) names the registry, an `.npmrc` or an npm config variable. The check
+   * cannot follow every way such text can send an npm self-upgrade to another registry, so any mention counts.
+   */
+  const touchesRegistry =
+    job.registryEnv || job.steps.some((step) => stepTouchesRegistry({ step, env }));
+  /** Self-upgrade commands the check does not clear, named in the finding. */
+  const blockedUpgrades: string[] = [];
 
   const readShell = ({
     text,
@@ -1077,6 +1165,13 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     if (facts.tooDeep) tooDeep = true;
     if (facts.runsCode) runsCode = true;
     if (facts.runsOtherCode) runsOtherCode = true;
+    // The exact self-upgrade is cleared only while nothing in the job can point npm at another registry.
+    if (facts.npmSelfUpgrade && touchesRegistry) {
+      runsCode = true;
+      runsOtherCode = true;
+    }
+    for (const upgrade of facts.npmUpgrades)
+      if (!upgrade.allowed || touchesRegistry) blockedUpgrades.push(upgrade.command);
     for (const ref of facts.scripts) {
       const found = env.reader.lookup(ref);
       if (!found.defined && ref.optional !== true) unresolved.add(ref.name);
@@ -1248,6 +1343,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     runsOtherCode,
     npmTokenReach: npmToken ? reach : [],
     unreadableActions: unreadable,
+    blockedNpmUpgrades: blockedUpgrades,
     unresolvedScripts: [...unresolved]
   };
 };
