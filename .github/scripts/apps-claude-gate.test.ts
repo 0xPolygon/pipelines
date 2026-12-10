@@ -248,25 +248,25 @@ const fixture = ({
   issueBody = 'no mention'
 }: {
   kind: string;
-  association: string;
+  /** `undefined` leaves the `author_association` property out of the payload. */
+  association: string | null | undefined;
   body?: string | null;
   title?: string;
   headRef?: string;
   /** The body of the issue an `issue_comment` is made on, written by an OWNER. */
   issueBody?: string;
 }): Record<string, Value> => {
+  const authored: Record<string, Value> =
+    association === undefined ? {} : { author_association: association };
   const pullRequest = { number: 1, author_association: 'OWNER', head: { ref: headRef } };
   const prLink = { url: 'https://api.github.com/repos/x/y/pulls/1' };
   const events: Record<string, [string, Record<string, Value>]> = {
-    'issues opened': [
-      'issues',
-      { action: 'opened', issue: { title, body, author_association: association } }
-    ],
+    'issues opened': ['issues', { action: 'opened', issue: { title, body, ...authored } }],
     'issues assigned': [
       'issues',
       {
         action: 'assigned',
-        issue: { title, body, author_association: association },
+        issue: { title, body, ...authored },
         assignee: { login: 'someone' }
       }
     ],
@@ -275,7 +275,7 @@ const fixture = ({
       {
         action: 'created',
         issue: { title, body: issueBody, author_association: 'OWNER' },
-        comment: { body, author_association: association }
+        comment: { body, ...authored }
       }
     ],
     'issue_comment on a pull request': [
@@ -283,14 +283,14 @@ const fixture = ({
       {
         action: 'created',
         issue: { title, body: issueBody, author_association: 'OWNER', pull_request: prLink },
-        comment: { body, author_association: association }
+        comment: { body, ...authored }
       }
     ],
     pull_request_review: [
       'pull_request_review',
       {
         action: 'submitted',
-        review: { body, author_association: association },
+        review: { body, ...authored },
         pull_request: pullRequest
       }
     ],
@@ -298,7 +298,7 @@ const fixture = ({
       'pull_request_review_comment',
       {
         action: 'created',
-        comment: { body, author_association: association },
+        comment: { body, ...authored },
         pull_request: pullRequest
       }
     ]
@@ -393,6 +393,35 @@ suite('apps-claude.yml job gate', () => {
         });
       }
     }
+
+    // A payload without the field, or with it null, never counts as a member.
+    for (const kind of EVENT_KINDS) {
+      test(`${name}: ${kind} with author_association missing is skipped`, () => {
+        assert.equal(runs(fixture({ kind, association: undefined })), false);
+      });
+      test(`${name}: ${kind} with author_association null is skipped`, () => {
+        assert.equal(runs(fixture({ kind, association: null })), false);
+      });
+    }
+
+    test(`${name}: workflow_dispatch is skipped, even with @claude in every field the gate reads`, () => {
+      const mention = { body: '@claude please take a look', author_association: 'OWNER' };
+      const context: Record<string, Value> = {
+        github: {
+          event_name: 'workflow_dispatch',
+          repository: REPO,
+          event: {
+            inputs: { prompt: '@claude please take a look' },
+            issue: { ...mention, title: '@claude' },
+            comment: mention,
+            review: mention,
+            pull_request: { author_association: 'OWNER', head: { ref: 'feature/branch' } },
+            sender: { login: 'actor' }
+          }
+        }
+      };
+      assert.equal(runs(context), false);
+    });
 
     for (const kind of ['pull_request_review', 'pull_request_review_comment']) {
       test(`${name}: ${kind} on a changeset-release/ head ref is skipped`, () => {
