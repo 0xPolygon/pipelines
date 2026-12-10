@@ -42,6 +42,10 @@ jobs:
       !startsWith(github.head_ref, 'changeset-release/') &&
       !contains(github.event.pull_request.labels.*.name, 'disable-claude-code-review')
     runs-on: ubuntu-latest
+    # Comment mode now waits for its review agents (see the env on that step),
+    # so a stuck review would otherwise run until GitHub's 6-hour job default.
+    # 20 minutes is a ceiling, not a target; raise it if reviews legitimately run longer.
+    timeout-minutes: 20
     permissions:
       contents: read
       pull-requests: write
@@ -105,6 +109,13 @@ jobs:
           prompt: '/code-review:code-review --comment'
           additional_permissions: |
             actions: read
+        env:
+          # The code-review plugin launches several review agents in parallel.
+          # By default Claude Code starts them in the background, so a headless
+          # run can end its turn "waiting for the review agents" and finish
+          # successfully with nothing posted. This makes Claude wait for each
+          # agent to finish before it continues.
+          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1'
 
       # A comment-mode run can succeed and post nothing: the plugin stops
       # silently on PRs it judges closed, draft, not needing review, or
