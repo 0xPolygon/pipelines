@@ -247,8 +247,11 @@ for pat in 'Edit(**/.git)' 'Edit(**/.git/**)' 'Bash(git *--output*)' 'Bash(gh pr
   check "B2/M1/m4 each --disallowedTools line includes $pat" 0 \
     "$(nc | grep -- '--disallowedTools' | grep -cvF "$pat" || true)"
 done
-check "m6 both agent steps block writes outside the working directory" 2 \
-  "$(nc | cnt -F "settings: '{\"permissions\":{\"blockWritesOutsideWorkingDirectories\":true}}'")"
+# With the policy enforced the settings come from the hook step's file, which
+# carries the same permission (checked in the hook section below); with no
+# policy the inline value stays.
+check "m6 both agent steps fall back to blocking writes outside the working directory" 2 \
+  "$(nc | cnt -F "settings: \${{ steps.hook.outputs.settings || '{\"permissions\":{\"blockWritesOutsideWorkingDirectories\":true}}' }}")"
 
 echo "Requester gate and dependency-bot list"
 check "G11 dependency-bot list defined once" 1 \
@@ -294,6 +297,27 @@ check "H1 trigger sets no allowed_bots and no '*' value" "0 0" \
   "$(nct | cnt 'allowed_bots') $(nct | cnt -E "['\"]\\*['\"]")"
 check "H1 no non-comment '*' default or fallback for allowed_bots in the workflow" 0 \
   "$(nc | cnt -E "allowed_bots.*default.*'\\*'|default: '\\*'")"
+
+echo "Failing-checks fixer is off by default"
+# The input's declaration lines (its key down to the next input or `secrets:`).
+check "F1 fix_failing_checks input has type boolean and default false" "boolean false" \
+  "$(nc | awk '/^      fix_failing_checks:/ { on = 1; next } on && /^      [a-z_]+:|^    secrets:/ { on = 0 } on && /^        type:/ { t = $2 } on && /^        default:/ { d = $2 } END { print t " " d }')"
+# The job-level `if:` of JOB, non-comment lines from `if:` to `runs-on:`.
+job_if() {
+  nc | awk -v job="$1" '
+    /^jobs:/ { injobs = 1 }
+    injobs && /^  [a-z][a-z-]*:[[:space:]]*$/ { cur = $1; sub(/:$/, "", cur); on = 0 }
+    cur == job && /^    if:/ { on = 1 }
+    cur == job && /^    runs-on:/ { on = 0 }
+    on { print }
+  '
+}
+check "F2 dispatch-failing-checks if: requires fix_failing_checks == true" 1 \
+  "$(job_if dispatch-failing-checks | cnt -F 'inputs.fix_failing_checks == true')"
+check "F3 fix-failing-checks if: requires fix_failing_checks == true" 1 \
+  "$(job_if fix-failing-checks | cnt -F 'inputs.fix_failing_checks == true')"
+check "F4 trigger does not set fix_failing_checks" 0 \
+  "$(nct | cnt 'fix_failing_checks')"
 
 SCRATCH="$(mktemp -d)"
 trap 'rm -rf "$SCRATCH"' EXIT
@@ -597,6 +621,340 @@ check "D2 fix-failing-checks: name containing '..' is refused" false "$(fixer_pr
 check "D2 fix-failing-checks: name with '?' or '%' is refused" "false false" \
   "$(fixer_pr 'a?b') $(fixer_pr 'a%23b')"
 check "D2 fix-failing-checks: name with a space is refused" false "$(fixer_pr 'a b')"
+
+echo "Path policy hook (structure)"
+HOOK_STEP="Install path policy hook"
+REPORT_STEP="Report blocked writes"
+AGENT_NAME_fix_review_feedback="Fix review feedback"
+AGENT_NAME_fix_failing_checks="Fix failing checks"
+# Non-comment lines of the step NAME in JOB (from its name line to the next
+# step at the same indent).
+step_of() {
+  awk -v job="$1" -v name="$2" '
+    /^jobs:/ { injobs = 1 }
+    injobs && /^  [a-z][a-z-]*:[[:space:]]*$/ { cur = $1; sub(/:$/, "", cur) }
+    cur == job && $0 == "      - name: " name { on = 1; print; next }
+    on && /^      - / { on = 0 }
+    on && $0 !~ /^[[:space:]]*#/ { print }
+  ' "$F"
+}
+# The run: block of that step with comments kept, dedented.
+run_of() {
+  awk -v job="$1" -v name="$2" '
+    /^jobs:/ { injobs = 1 }
+    injobs && /^  [a-z][a-z-]*:[[:space:]]*$/ { cur = $1; sub(/:$/, "", cur) }
+    cur == job && $0 == "      - name: " name { on = 1; next }
+    on && /^      - / { exit }
+    on && /^        run: \|$/ { inrun = 1; next }
+    inrun && /^          / { sub(/^          /, ""); print; next }
+    inrun && /^[[:space:]]*$/ { print ""; next }
+    inrun { exit }
+  ' "$F"
+}
+for job in fix-review-feedback fix-failing-checks; do
+  agent_name_var="AGENT_NAME_${job//-/_}"
+  AGENT_STEP="${!agent_name_var}"
+  check "H3 $job: hook step defined once with id hook" "1 1" \
+    "$(step_of "$job" "$HOOK_STEP" | cnt -Fx '      - name: Install path policy hook') $(step_of "$job" "$HOOK_STEP" | cnt -Fx '        id: hook')"
+  check "H3 $job: hook installed only when the policy is enforced and the attempt cap passed" 1 \
+    "$(step_of "$job" "$HOOK_STEP" | cnt -Fx "        if: steps.attempts.outputs.proceed == 'true' && steps.policy.outputs.enforce == 'true'")"
+  check_before "H3 $job: policy parse precedes the hook install" "$job" \
+    'id: policy' 'name: Install path policy hook'
+  check_before "H3 $job: hook install precedes the agent step" "$job" \
+    'name: Install path policy hook' 'claude-code-action@'
+  check_before "H3 $job: hard gate precedes the blocked-writes report" "$job" \
+    'name: Enforce path policy' 'name: Report blocked writes'
+  check_before "H3 $job: blocked-writes report precedes the failure comment" "$job" \
+    'name: Report blocked writes' 'name: Notify on autofix failure'
+  check "H3 $job: the agent step takes its settings from the hook step and runs only when an enforced policy got its hook" "1 1" \
+    "$(step_of "$job" "$AGENT_STEP" | cnt -F 'settings: ${{ steps.hook.outputs.settings ||') $(step_of "$job" "$AGENT_STEP" | cnt -F "(steps.policy.outputs.enforce != 'true' || steps.hook.outcome == 'success')")"
+  check "H3 $job: the report step runs after any outcome, only when the hook was installed" 1 \
+    "$(step_of "$job" "$REPORT_STEP" | cnt -Fx "        if: always() && steps.hook.outcome == 'success'")"
+  # The hard gate is the backstop and stays as it was: still the same matcher
+  # call, still gated on the pre-run snapshot, and not aware of the hook.
+  check "H3 $job: hard gate still runs the matcher in check mode, always(), and does not mention the hook" "1 1 0" \
+    "$(step_of "$job" 'Enforce path policy' | cnt -F 'pathpolicy.py" check "$RUNNER_TEMP/denied_paths.txt"') $(step_of "$job" 'Enforce path policy' | cnt -Fx "        if: always() && steps.before.outcome == 'success'") $(step_of "$job" 'Enforce path policy' | cnt -i 'hook')"
+  check "H3 $job: the hook step writes only under \$RUNNER_TEMP (hook, denial log, settings)" "3 0" \
+    "$(step_of "$job" "$HOOK_STEP" | grep -E '(^|[^>])> "|cat > "' | cnt 'RUNNER_TEMP/autofix-') $(step_of "$job" "$HOOK_STEP" | grep -E '(^|[^>])> "|cat > "' | grep -v 'RUNNER_TEMP/autofix-' | cnt -v '^$')"
+  run_of "$job" "$HOOK_STEP" > "$SCRATCH/hook_install.$job.sh"
+done
+check "H3 the hook step's script is identical in both jobs" 0 \
+  "$(diff "$SCRATCH/hook_install.fix-review-feedback.sh" "$SCRATCH/hook_install.fix-failing-checks.sh" | cnt '^[<>]')"
+check "H3 the settings name exactly the two remote-writing tools, as one exact list, in both jobs" 2 \
+  "$(nc | cnt -F '"mcp__github_file_ops__commit_files|mcp__github_file_ops__delete_files" "$HOOK_CMD"')"
+# Every tool the agent is allowed that writes to the remote is one of the two
+# the hook matches: the only mcp__ entries in the lists are those two, once per
+# agent step (the other write-capable entries are PR comments and labels).
+check "H3 the only mcp__ entries in the command lists are the two hooked tools, twice each" "4 0" \
+  "$(allow_entries | cnt '^mcp__') $(allow_entries | grep '^mcp__' | grep -cvxE 'mcp__github_file_ops__(commit|delete)_files' || true)"
+check "H3 the report step is defined once per job and fails the job with one error line" "2 2" \
+  "$(nc | cnt 'name: Report blocked writes') $(nc | cnt -F 'echo "::error::Claude autofix tried to write paths denied by denied_paths')"
+
+echo "Path policy hook (extracted install step and hook command)"
+# The real matcher, as the policy step writes it.
+run_of fix-review-feedback "Parse and validate path policy" \
+  | awk '/^cat > "\$RUNNER_TEMP\/pathpolicy.py" <<'"'"'PYEOF'"'"'$/ { on = 1; next } on && /^PYEOF$/ { exit } on { print }' \
+  > "$SCRATCH/pathpolicy.real.py"
+if [ -s "$SCRATCH/pathpolicy.real.py" ]; then
+  pass "H3 the matcher script can be extracted from the policy step"
+else
+  fail "H3 the matcher script can be extracted from the policy step (not found)"
+fi
+# The matcher needs pathspec. Without it the real matcher exits 1 on import,
+# which reads as "violations" and would make every deny case pass for the
+# wrong reason, so the cases that use it run only when pathspec is importable.
+# On CI (CI=true) it is installed at the workflow's own pin, into scratch, and
+# a missing module fails the run instead of skipping it.
+PATHSPEC_PIN="$(nc | grep -oE 'pathspec==[0-9.]+' | head -1)"
+PATHSPEC_REQ="$(dirname "$0")/requirements-pathspec.txt"
+# The install is hash-pinned: the committed requirements file holds the one
+# wheel's sha256, and its version must be the workflow's own pin (nc | sort -u
+# gives one line only when every pip pin in the workflow agrees).
+check "H3 the workflow pins pathspec once, and the hashed requirements file pins the same version" "1 1 $PATHSPEC_PIN" \
+  "$(nc | grep -oE 'pathspec==[0-9.]+' | sort -u | wc -l | tr -d ' ') $(grep -cE "^$PATHSPEC_PIN --hash=sha256:[0-9a-f]{64}\$" "$PATHSPEC_REQ") $(grep -oE '^pathspec==[0-9.]+' "$PATHSPEC_REQ")"
+if ! python3 -P -c 'import pathspec' 2> /dev/null && [ "${CI:-}" = "true" ] && [ -n "$PATHSPEC_PIN" ]; then
+  # Wheel only, hash required, no dependencies: nothing runs a build backend or
+  # resolves anything the file does not name. pip's output is left visible.
+  python3 -P -m pip install --require-hashes --no-deps --only-binary=:all: --target "$SCRATCH/pylib" -r "$PATHSPEC_REQ"
+  export PYTHONPATH="$SCRATCH/pylib${PYTHONPATH:+:$PYTHONPATH}"
+fi
+if python3 -P -c 'import pathspec' 2> /dev/null; then
+  HAVE_PATHSPEC=1
+else
+  HAVE_PATHSPEC=0
+fi
+if [ "$HAVE_PATHSPEC" = 0 ]; then
+  if [ "${CI:-}" = "true" ]; then
+    fail "H3 pathspec is importable on CI, so the real-matcher hook cases run"
+  else
+    echo "  skip: pathspec is not installed here; the real-matcher hook cases need it and run on CI"
+  fi
+fi
+
+sha256_of() { if command -v sha256sum > /dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+
+# A stand-in for the matcher's protocol only (mode and policy file as arguments,
+# NUL-delimited paths on stdin, exit 0 / 1 with violations on stdout), matching
+# exact entries and 'dir/**' prefixes. It lets the hook's own logic run without
+# pathspec; the real matcher runs the same cases when pathspec is importable.
+cat > "$SCRATCH/pathpolicy.stub.py" <<'PYEOF'
+import sys
+pats = [l.strip() for l in open(sys.argv[2]).read().splitlines() if l.strip() and not l.strip().startswith("#")]
+hits = []
+for raw in sys.stdin.buffer.read().split(b"\0"):
+    if not raw:
+        continue
+    f = raw.decode("utf-8", "surrogateescape")
+    if any(f == p or (p.endswith("/**") and f.startswith(p[:-2])) for p in pats) and f not in hits:
+        hits.append(f)
+print("\n".join(hits))
+sys.exit(1 if hits else 0)
+PYEOF
+printf 'import sys\nsys.exit(3)\n' > "$SCRATCH/pathpolicy.error3.py"
+printf 'import sys\nsys.exit(1)\n' > "$SCRATCH/pathpolicy.crash.py"
+POLICY='# the policy
+.github/**
+secrets/key.pem'
+
+# hook_fixture DIR MATCHER_FILE POLICY_TEXT: the files the policy step and the
+# hook step leave in $RUNNER_TEMP, made by running the extracted install step.
+hook_fixture() {
+  rm -rf "$1"
+  mkdir -p "$1"
+  cp "$2" "$1/pathpolicy.py"
+  printf '%s\n' "$3" > "$1/denied_paths.txt"
+  : > "$1/out"
+  # The checkout the tools write into: a denied directory, a clean directory
+  # and regular files.
+  mkdir -p "$1/ws/.github/workflows" "$1/ws/secrets" "$1/ws/src" "$1/ws/docs"
+  : > "$1/ws/.github/workflows/ci.yml"
+  : > "$1/ws/secrets/key.pem"
+  : > "$1/ws/src/a.ts"
+  : > "$1/ws/docs/b.md"
+  RUNNER_TEMP="$1" GITHUB_WORKSPACE="$1/ws" SCRIPT_SHA="$(sha256_of "$1/pathpolicy.py")" GITHUB_OUTPUT="$1/out" \
+    bash "$SCRATCH/hook_install.fix-review-feedback.sh" > "$1/install.log" 2>&1 || echo "install failed: $(cat "$1/install.log")"
+}
+# hook_run DIR STDIN_TEXT -> exit code of the hook command from the generated
+# settings, run through a shell as Claude Code runs it.
+hook_run() {
+  local cmd rc
+  cmd=$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$1/autofix-hook-settings.json")
+  : > "$1/autofix-hook-denials.log"
+  set +e
+  printf '%s' "$2" | sh -c "$cmd" > "$1/stdout" 2> "$1/stderr"
+  rc=$?
+  set -e
+  echo "$rc"
+}
+denials() { wc -l < "$1/autofix-hook-denials.log" | tr -d ' '; }
+CF=mcp__github_file_ops__commit_files
+DF=mcp__github_file_ops__delete_files
+# call TOOL INPUT_JSON -> the hook input Claude Code sends for that call
+call() { jq -cn --arg t "$1" --argjson i "$2" '{hook_event_name: "PreToolUse", tool_name: $t, tool_input: $i}'; }
+
+# hook_suite LABEL MATCHER_FILE: every case, against that matcher.
+hook_suite() {
+  local L="$1" M="$2" D="$SCRATCH/hook-$1"
+  hook_fixture "$D" "$M" "$POLICY"
+  check "H3 [$L] commit_files with a denied path is blocked, with the path in the reason and one denial recorded" "2 1 1" \
+    "$(hook_run "$D" "$(call $CF '{"files":[".github/workflows/ci.yml"],"message":"m"}')") $(cnt -F '.github/workflows/ci.yml' < "$D/stderr") $(denials "$D")"
+  check "H3 [$L] delete_files with a denied path is blocked" "2 1" \
+    "$(hook_run "$D" "$(call $DF '{"paths":["secrets/key.pem"],"message":"m"}')") $(denials "$D")"
+  check "H3 [$L] commit_files with only clean paths passes, silently" "0 0 0" \
+    "$(hook_run "$D" "$(call $CF '{"files":["src/a.ts","docs/b.md"],"message":"m"}')") $(wc -c < "$D/stderr" | tr -d ' ') $(denials "$D")"
+  check "H3 [$L] delete_files with a clean path passes" 0 \
+    "$(hook_run "$D" "$(call $DF '{"paths":["src/a.ts"],"message":"m"}')")"
+  # A directory is not a file the matcher can judge: refused for both tools,
+  # whether or not anything under it is denied, and with a trailing '/'.
+  check "H3 [$L] delete_files on the directories .github and secrets, and on .github/, is blocked" "2 2 2" \
+    "$(hook_run "$D" "$(call $DF '{"paths":[".github"],"message":"m"}')") $(hook_run "$D" "$(call $DF '{"paths":["secrets"],"message":"m"}')") $(hook_run "$D" "$(call $DF '{"paths":[".github/"],"message":"m"}')")"
+  check "H3 [$L] delete_files on a clean directory is blocked, with the path in the reason and one denial recorded" "2 1 1" \
+    "$(hook_run "$D" "$(call $DF '{"paths":["src"],"message":"m"}')") $(cnt -F "'src'" < "$D/stderr") $(denials "$D")"
+  check "H3 [$L] commit_files on a directory, a trailing-slash path and a dotted spelling of a directory is blocked" "2 2 2 2" \
+    "$(hook_run "$D" "$(call $CF '{"files":[".github"],"message":"m"}')") $(hook_run "$D" "$(call $CF '{"files":["src/"],"message":"m"}')") $(hook_run "$D" "$(call $CF '{"files":["./src/."],"message":"m"}')") $(hook_run "$D" "$(call $CF '{"files":["src/a.ts","docs//"],"message":"m"}')")"
+  check "H3 [$L] a trailing '/' is refused even when nothing is at that path, for both tools" "2 2" \
+    "$(hook_run "$D" "$(call $CF '{"files":["no/such/dir/"],"message":"m"}')") $(hook_run "$D" "$(call $DF '{"paths":["no-such-dir/"],"message":"m"}')")"
+  check "H3 [$L] a directory in a mixed list blocks the whole call; a regular clean file still passes" "2 0" \
+    "$(hook_run "$D" "$(call $CF '{"files":["src/a.ts","docs"],"message":"m"}')") $(hook_run "$D" "$(call $CF '{"files":["docs/b.md"],"message":"m"}')")"
+  check "H3 [$L] a mixed list (clean first, denied second) is blocked as a whole" "2 1" \
+    "$(hook_run "$D" "$(call $CF '{"files":["src/a.ts",".github/x.yml"],"message":"m"}')") $(cnt -F '.github/x.yml' < "$D/stderr")"
+  check "H3 [$L] './', '//' and '/./' spellings of a denied path are blocked as the gate would see them" "2 2 2" \
+    "$(hook_run "$D" "$(call $CF '{"files":["./.github/x.yml"],"message":"m"}')") $(hook_run "$D" "$(call $CF '{"files":[".github//x.yml"],"message":"m"}')") $(hook_run "$D" "$(call $DF '{"paths":["secrets/./key.pem"],"message":"m"}')")"
+  check "H3 [$L] a '..' segment is blocked even when the result would be clean" "2 2" \
+    "$(hook_run "$D" "$(call $CF '{"files":["src/../ok.ts"],"message":"m"}')") $(hook_run "$D" "$(call $DF '{"paths":["../x"],"message":"m"}')")"
+  check "H3 [$L] an absolute path is blocked even when it is inside the repository" "2 2" \
+    "$(hook_run "$D" "$(call $CF '{"files":["/home/runner/work/r/r/src/a.ts"],"message":"m"}')") $(hook_run "$D" "$(call $DF '{"paths":["/etc/passwd"],"message":"m"}')")"
+  check "H3 [$L] an unrelated tool is not this hook's business and passes" "0 0 0" \
+    "$(hook_run "$D" "$(call Read '{"file_path":".github/x.yml"}')") $(hook_run "$D" "$(call mcp__github_comment__update_claude_comment '{"body":"b"}')") $(denials "$D")"
+  check "H3 [$L] unparseable, empty and non-object stdin are blocked" "2 2 2 2" \
+    "$(hook_run "$D" 'not json') $(hook_run "$D" '') $(hook_run "$D" '[1,2]') $(hook_run "$D" '"x"')"
+  check "H3 [$L] no tool_name, or a tool_name that is not a string, is blocked" "2 2" \
+    "$(hook_run "$D" '{"tool_input":{"files":["a"]}}') $(hook_run "$D" '{"tool_name":7,"tool_input":{"files":["a"]}}')"
+  check "H3 [$L] a hooked tool with a missing, empty or wrongly shaped list is blocked" "2 2 2 2 2 2" \
+    "$(hook_run "$D" "$(call $CF '{"message":"m"}')") $(hook_run "$D" "$(call $CF '{"files":[],"message":"m"}')") $(hook_run "$D" "$(call $CF '{"files":"a","message":"m"}')") $(hook_run "$D" "$(call $CF '{"files":[7],"message":"m"}')") $(hook_run "$D" "$(call $DF '{"files":["a"]}')") $(hook_run "$D" '{"tool_name":"mcp__github_file_ops__commit_files"}')"
+  check "H3 [$L] an empty path and a path with a NUL byte are blocked" "2 2" \
+    "$(hook_run "$D" "$(call $CF '{"files":[""],"message":"m"}')") $(hook_run "$D" "$(call $CF '{"files":["a\u0000b"],"message":"m"}')")"
+  check "H3 [$L] a denial line in the log is one line of JSON with no '%' in it" "2 0 1" \
+    "$(hook_run "$D" "$(call $CF '{"files":["%0A::error::x/../y"],"message":"m"}')") $(grep -c '%' "$D/autofix-hook-denials.log" || true) $(jq -e '.tool == "mcp__github_file_ops__commit_files"' "$D/autofix-hook-denials.log" > /dev/null && echo 1 || echo 0)"
+  # Failing closed on the policy and the matcher.
+  hook_fixture "$D" "$M" "$POLICY"; rm "$D/denied_paths.txt"
+  check "H3 [$L] a missing policy file blocks a clean call" 2 \
+    "$(hook_run "$D" "$(call $CF '{"files":["src/a.ts"],"message":"m"}')")"
+  hook_fixture "$D" "$M" "# nothing here
+"
+  check "H3 [$L] a policy with no patterns blocks a clean call" 2 \
+    "$(hook_run "$D" "$(call $CF '{"files":["src/a.ts"],"message":"m"}')")"
+  hook_fixture "$D" "$M" "$POLICY"; rm "$D/pathpolicy.py"
+  check "H3 [$L] a missing matcher blocks a clean call" 2 \
+    "$(hook_run "$D" "$(call $CF '{"files":["src/a.ts"],"message":"m"}')")"
+  hook_fixture "$D" "$M" "$POLICY"; printf '\n# edited\n' >> "$D/pathpolicy.py"
+  check "H3 [$L] a matcher that no longer has its recorded hash blocks a clean call" 2 \
+    "$(hook_run "$D" "$(call $CF '{"files":["src/a.ts"],"message":"m"}')")"
+}
+hook_suite stub "$SCRATCH/pathpolicy.stub.py"
+if [ "$HAVE_PATHSPEC" = 1 ]; then
+  hook_suite real "$SCRATCH/pathpolicy.real.py"
+  # What only the real matcher decides: gitignore-style globs, a directory
+  # pattern and a character class.
+  D="$SCRATCH/hook-real-globs"
+  hook_fixture "$D" "$SCRATCH/pathpolicy.real.py" '.github/**
+docs/
+src/gen-[0-9].ts
+**/*.pem'
+  check "H3 [real] glob, directory, character-class and any-depth patterns block" "2 2 2 2" \
+    "$(hook_run "$D" "$(call $CF '{"files":[".github/actions/x/action.yml"],"message":"m"}')") $(hook_run "$D" "$(call $CF '{"files":["docs/a/b.md"],"message":"m"}')") $(hook_run "$D" "$(call $DF '{"paths":["src/gen-7.ts"],"message":"m"}')") $(hook_run "$D" "$(call $CF '{"files":["a/b/c.pem"],"message":"m"}')")"
+  check "H3 [real] near-miss paths pass" "0 0 0" \
+    "$(hook_run "$D" "$(call $CF '{"files":["github/x.yml"],"message":"m"}')") $(hook_run "$D" "$(call $CF '{"files":["src/gen-a.ts"],"message":"m"}')") $(hook_run "$D" "$(call $CF '{"files":["docs.md"],"message":"m"}')")"
+fi
+# Matcher failures, with whichever matcher stand-in: any result but "none denied" blocks.
+D="$SCRATCH/hook-matcher-errors"
+hook_fixture "$D" "$SCRATCH/pathpolicy.error3.py" "$POLICY"
+check "H3 a matcher that fails with an error exit blocks a clean call" 2 \
+  "$(hook_run "$D" "$(call $CF '{"files":["src/a.ts"],"message":"m"}')")"
+hook_fixture "$D" "$SCRATCH/pathpolicy.crash.py" "$POLICY"
+check "H3 a matcher that exits 1 without naming a path (a crash on import) blocks a clean call" 2 \
+  "$(hook_run "$D" "$(call $CF '{"files":["src/a.ts"],"message":"m"}')")"
+# The hook command itself: anything but a clean exit 0 from the script is a block.
+D="$SCRATCH/hook-command"
+hook_fixture "$D" "$SCRATCH/pathpolicy.stub.py" "$POLICY"
+OK_IN="$(call $CF '{"files":["src/a.ts"],"message":"m"}')"
+check "H3 the hook command lets a clean call through" 0 "$(hook_run "$D" "$OK_IN")"
+rm -f "$D/autofix-path-hook.py"
+check "H3 the hook command blocks when the hook script is gone" 2 "$(hook_run "$D" "$OK_IN")"
+printf 'import sys\nsys.exit(1)\n' > "$D/autofix-path-hook.py"
+check "H3 the hook command turns the script's own exit 1 (an uncaught error) into a block" 2 "$(hook_run "$D" "$OK_IN")"
+printf 'import sys\nsys.exit(0)\n' > "$D/autofix-path-hook.py"
+check "H3 the hook command passes only on exit 0" 0 "$(hook_run "$D" "$OK_IN")"
+
+echo "Path policy hook (generated settings)"
+D="$SCRATCH/hook-settings"
+hook_fixture "$D" "$SCRATCH/pathpolicy.stub.py" "$POLICY"
+SETTINGS="$D/autofix-hook-settings.json"
+check "H3 settings file is valid JSON with the output path recorded" "0 settings=$D/autofix-hook-settings.json" \
+  "$(jq -e . "$SETTINGS" > /dev/null; echo $?) $(cat "$D/out")"
+check "H3 settings keep the write-scope permission and add one PreToolUse entry with one command hook" "true 1 1 command" \
+  "$(jq -r '.permissions.blockWritesOutsideWorkingDirectories' "$SETTINGS") $(jq '.hooks.PreToolUse | length' "$SETTINGS") $(jq '.hooks.PreToolUse[0].hooks | length' "$SETTINGS") $(jq -r '.hooks.PreToolUse[0].hooks[0].type' "$SETTINGS")"
+check "H3 the PreToolUse matcher is exactly the two tool names, with no pattern characters" "$CF|$DF" \
+  "$(jq -r '.hooks.PreToolUse[0].matcher' "$SETTINGS")"
+check "H3 the hook command runs an absolute python with -P on a script and directory under RUNNER_TEMP, and ends by turning a non-zero exit into 2" "1 1" \
+  "$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$SETTINGS" | cnt -E "^/[^ ]+/python[0-9.]* -P $D/autofix-path-hook\.py $D [0-9a-f]{64} $D/ws; rc=\\\$\\?; \\[ \\\$rc -eq 0 \\] \\|\\| exit 2\$") $(jq -r '.hooks.PreToolUse[0].hooks[0].timeout' "$SETTINGS" | cnt -x '30')"
+check "H3 hook script, denial log and settings all exist under the temp directory" "3" \
+  "$(ls "$D/autofix-path-hook.py" "$D/autofix-hook-denials.log" "$SETTINGS" | wc -l | tr -d ' ')"
+# install_exit RUNNER_TEMP SCRIPT_SHA -> exit code of the install step
+install_exit() {
+  mkdir -p "$SCRATCH/inst"
+  : > "$SCRATCH/inst/out"
+  set +e
+  RUNNER_TEMP="$1" GITHUB_WORKSPACE="${3-$SCRATCH/inst-ok}" SCRIPT_SHA="$2" GITHUB_OUTPUT="$SCRATCH/inst/out" bash "$SCRATCH/hook_install.fix-review-feedback.sh" > /dev/null 2>&1
+  local rc=$?
+  set -e
+  echo "$rc"
+}
+SHA64="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+mkdir -p "$SCRATCH/inst-ok" "$SCRATCH/inst space"
+check "H3 the install step refuses a missing hash, a short hash, a non-hex hash and an unsafe temp directory" "1 1 1 1 1 0" \
+  "$(install_exit "$SCRATCH/inst-ok" '') $(install_exit "$SCRATCH/inst-ok" "${SHA64:0:63}") $(install_exit "$SCRATCH/inst-ok" "${SHA64:0:63}g") $(install_exit "$SCRATCH/inst space" "$SHA64") $(install_exit 'relative/dir' "$SHA64") $(install_exit "$SCRATCH/inst-ok" "$SHA64")"
+check "H3 the install step refuses an empty, a relative and an unsafe workspace path" "1 1 1" \
+  "$(install_exit "$SCRATCH/inst-ok" "$SHA64" '') $(install_exit "$SCRATCH/inst-ok" "$SHA64" 'relative/ws') $(install_exit "$SCRATCH/inst-ok" "$SHA64" "$SCRATCH/inst space")"
+
+echo "Path policy hook (stall alarm)"
+# Claude Code lets a call through when a hook times out. The script arms an
+# alarm that exits 2 before it reads anything, so a stall after the interpreter
+# starts is a block, not a timeout. Structural: the alarm is armed in main
+# before the first stdin read, and its handler exits 2.
+HOOK_PY="$SCRATCH/hook-settings/autofix-path-hook.py"
+check "H3 the hook script arms a SIGALRM handler that exits 2 before it reads stdin" "1 1 1" \
+  "$(awk '/signal\.alarm\(/ { a = NR } /sys\.stdin/ && !s { s = NR } END { print (a > 0 && s > 0 && a < s) ? 1 : 0 }' "$HOOK_PY") $(cnt -F 'signal.signal(signal.SIGALRM, stalled)' < "$HOOK_PY") $(awk '/^def stalled/ { on = 1 } on && /os\._exit\(2\)/ { f = 1 } END { print f + 0 }' "$HOOK_PY")"
+
+echo "Path policy hook (blocked-writes report step)"
+run_of fix-review-feedback "$REPORT_STEP" > "$SCRATCH/report.sh"
+if [ -s "$SCRATCH/report.sh" ]; then
+  pass "H3 the report step is a run block that can be extracted"
+else
+  fail "H3 the report step is a run block that can be extracted (not found)"
+fi
+check "H3 the report step is the same in both jobs" 0 \
+  "$(run_of fix-failing-checks "$REPORT_STEP" | diff - "$SCRATCH/report.sh" | cnt '^[<>]')"
+# report LOG_TEXT|missing -> "<exit code> <::error:: line count>"
+report() {
+  local d="$SCRATCH/report-dir" out rc
+  rm -rf "$d"; mkdir -p "$d"
+  if [ "$1" != missing ]; then printf '%s' "$1" > "$d/autofix-hook-denials.log"; fi
+  set +e
+  out=$(RUNNER_TEMP="$d" bash "$SCRATCH/report.sh" 2>&1)
+  rc=$?
+  set -e
+  echo "$rc $(printf '%s\n' "$out" | cnt '^::error::')"
+}
+check "H3 report: no denial passes without an error line" "0 0" "$(report '')"
+check "H3 report: one denial fails the job with exactly one error line" "1 1" \
+  "$(report '{"tool": "x", "reason": "r", "paths": [".github/x"]}
+')"
+check "H3 report: several denials still give exactly one error line" "1 1" \
+  "$(report '{"a": 1}
+{"b": 2}
+')"
+check "H3 report: a missing denial log fails the job with one error line" "1 1" "$(report missing)"
 
 echo
 echo "Passed: $PASS  Failed: $FAIL"
