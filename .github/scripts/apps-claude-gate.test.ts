@@ -244,13 +244,16 @@ const fixture = ({
   association,
   body = '@claude please take a look',
   title = 'A title',
-  headRef = 'feature/branch'
+  headRef = 'feature/branch',
+  issueBody = 'no mention'
 }: {
   kind: string;
   association: string;
   body?: string | null;
   title?: string;
   headRef?: string;
+  /** The body of the issue an `issue_comment` is made on, written by an OWNER. */
+  issueBody?: string;
 }): Record<string, Value> => {
   const pullRequest = { number: 1, author_association: 'OWNER', head: { ref: headRef } };
   const prLink = { url: 'https://api.github.com/repos/x/y/pulls/1' };
@@ -271,7 +274,7 @@ const fixture = ({
       'issue_comment',
       {
         action: 'created',
-        issue: { title, body: 'no mention', author_association: 'OWNER' },
+        issue: { title, body: issueBody, author_association: 'OWNER' },
         comment: { body, author_association: association }
       }
     ],
@@ -279,7 +282,7 @@ const fixture = ({
       'issue_comment',
       {
         action: 'created',
-        issue: { title, body: 'no mention', author_association: 'OWNER', pull_request: prLink },
+        issue: { title, body: issueBody, author_association: 'OWNER', pull_request: prLink },
         comment: { body, author_association: association }
       }
     ],
@@ -371,6 +374,25 @@ suite('apps-claude.yml job gate', () => {
         false
       );
     });
+
+    // On issue_comment only the comment counts: a mention in the issue body,
+    // written by a member, must not let a non-member's comment start the job.
+    for (const kind of ['issue_comment on an issue', 'issue_comment on a pull request']) {
+      for (const association of ['NONE', 'CONTRIBUTOR']) {
+        test(`${name}: ${kind} by ${association} without a mention, on an OWNER's @claude issue, is skipped`, () => {
+          assert.equal(
+            runs(fixture({ kind, association, body: 'thanks', issueBody: '@claude please fix' })),
+            false
+          );
+        });
+        test(`${name}: ${kind} by ${association} with a mention, on an OWNER's @claude issue, is skipped`, () => {
+          assert.equal(
+            runs(fixture({ kind, association, issueBody: '@claude please fix' })),
+            false
+          );
+        });
+      }
+    }
 
     for (const kind of ['pull_request_review', 'pull_request_review_comment']) {
       test(`${name}: ${kind} on a changeset-release/ head ref is skipped`, () => {
