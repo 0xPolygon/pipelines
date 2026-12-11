@@ -8,7 +8,7 @@ import type { Finding, Profile } from '../src/types.ts';
 
 import { runChecks } from '../src/engine.ts';
 import { NEVER_WAIVABLE_RULE_IDS, WAIVABLE_RULE_IDS } from '../src/exceptions.ts';
-import { liveProfile, skeletonProfile } from './helpers/live-profile.ts';
+import { liveProfile } from './helpers/live-profile.ts';
 
 const suite = (name: string, body: () => void): void => {
   void describe(name, body);
@@ -25,14 +25,11 @@ after(() => {
   for (const dir of scratch) rmSync(dir, { recursive: true, force: true });
 });
 
-const loadProfile = (shape: 'pr1' | 'pr2'): Profile =>
-  shape === 'pr1' ? liveProfile() : skeletonProfile();
-const profiles = { pr1: loadProfile('pr1'), pr2: loadProfile('pr2') };
+const profile: Profile = liveProfile();
 
 interface Fixture {
   /** Path under `fixtures/`. */
   path: string;
-  profile?: keyof typeof profiles;
   defaultBranch?: string;
 }
 interface Case {
@@ -83,8 +80,8 @@ const CASES: Record<string, Case> = {
     ]
   },
   'caller/permissions-floor': {
-    passing: [{ path: 'shared-caller/pass-canonical-shape.yml', profile: 'pr2' }],
-    failing: [{ path: 'shared-caller/fail-floor-missing-attestations.yml', profile: 'pr2' }]
+    passing: [{ path: 'shared-caller/pass-canonical-shape.yml' }],
+    failing: [{ path: 'shared-caller/fail-floor-missing-attestations.yml' }]
   },
   'caller/publish-permission-scope': {
     passing: [{ path: 'shared-caller/pass-extra-steps-job.yml' }],
@@ -287,7 +284,7 @@ const run = ({
   );
   const { findings } = runChecks({
     root,
-    profile: profiles[fixture.profile ?? 'pr1'],
+    profile,
     context: {
       defaultBranch: fixture.defaultBranch ?? 'main',
       repository: 'example-org/example',

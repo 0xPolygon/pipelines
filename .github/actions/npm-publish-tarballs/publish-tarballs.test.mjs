@@ -17,13 +17,33 @@ import {
   isStagedOutput,
   main,
   meetsMinimum,
-  publishAll,
+  publishAll as publishAllWithArgs,
   readManifest,
   READ_BACK_REQUEST_TIMEOUT_MS,
   READ_BACK_WINDOW_MS,
   sha512Integrity,
+  verifyAttestation,
   versionDocumentUrl
 } from './publish-tarballs.mjs';
+
+// What the workflow passes to the verification: the calling repository, the
+// commit and ref being released, and the signer workflow at its own commit.
+const ATTEST = {
+  repository: 'acme/widgets',
+  signerWorkflow: 'acme/pipelines/.github/workflows/apps-npm-release.yml',
+  signerDigest: 'a'.repeat(40),
+  sourceDigest: 'b'.repeat(40),
+  sourceRef: 'refs/heads/main'
+};
+const ATTEST_ENV = {
+  GITHUB_REPOSITORY: ATTEST.repository,
+  SIGNER_WORKFLOW: ATTEST.signerWorkflow,
+  SIGNER_DIGEST: ATTEST.signerDigest,
+  SOURCE_DIGEST: ATTEST.sourceDigest,
+  SOURCE_REF: ATTEST.sourceRef
+};
+/** The attestation arguments are the same in nearly every test. */
+const publishAll = (args) => publishAllWithArgs({ ...ATTEST, ...args });
 
 const sha = (text) => createHash('sha256').update(text).digest('hex');
 
@@ -63,11 +83,17 @@ function entry(name, overrides = {}, innerExtra = {}) {
 }
 
 /** Fake command runner; records every call. `views` and `publishes` override per package. */
-function fakeRun({ npmVersion = '11.6.0', views = {}, publishes = {} } = {}) {
+function fakeRun({
+  npmVersion = '11.6.0',
+  views = {},
+  publishes = {},
+  gh = () => ({ status: 0, stdout: '', stderr: '' })
+} = {}) {
   const calls = [];
   const run = (command, args) => {
     calls.push([command, ...args]);
     if (command === 'tar') return defaultRun(command, args);
+    if (command === 'gh') return gh(args);
     if (args[0] === '--version') return { status: 0, stdout: `${npmVersion}\n`, stderr: '' };
     if (args[0] === 'view') {
       const spec = args[1];
@@ -346,6 +372,139 @@ describe('publishAll', () => {
   });
 });
 
+describe('attestation verification', () => {
+  const ghCalls = (calls) => calls.filter((c) => c[0] === 'gh');
+
+  it('verifies every tarball against the repository, signer workflow, signer digest, commit and ref before any publish', async () => {
+    writeManifest([entry('a'), entry('b')]);
+    const { run, calls } = fakeRun();
+    const result = await publishAll({ directory: dir, ...net(), run, log: quiet });
+    assert.deepEqual(result.failures, []);
+    const verifies = ghCalls(calls);
+    assert.equal(verifies.length, 2);
+    assert.deepEqual(verifies[0], [
+      'gh',
+      'attestation',
+      'verify',
+      join(dir, 'a-1.0.0.tgz'),
+      '--repo',
+      ATTEST.repository,
+      '--signer-workflow',
+      ATTEST.signerWorkflow,
+      '--signer-digest',
+      ATTEST.signerDigest,
+      '--source-digest',
+      ATTEST.sourceDigest,
+      '--source-ref',
+      ATTEST.sourceRef
+    ]);
+    const firstPublish = calls.findIndex((c) => c[1] === 'publish');
+    assert.ok(calls.indexOf(verifies[1]) < firstPublish, 'both verified before the first publish');
+  });
+
+  it('publishes nothing when one tarball has no attestation', async () => {
+    writeManifest([entry('a'), entry('b')]);
+    const { run, calls } = fakeRun({
+      gh: (args) =>
+        args[2].endsWith('b-1.0.0.tgz')
+          ? { status: 1, stdout: '', stderr: 'no attestations found' }
+          : { status: 0, stdout: '', stderr: '' }
+    });
+    await assert.rejects(
+      publishAll({ directory: dir, ...net(), run, log: quiet }),
+      /b@1\.0\.0: attestation verification failed\nno attestations found/
+    );
+    assert.equal(publishCalls(calls).length, 0);
+  });
+
+  it('publishes nothing when the attestation is from another signer or commit', async () => {
+    writeManifest([entry('a')]);
+    const { run, calls } = fakeRun({
+      gh: () => ({ status: 1, stdout: '', stderr: 'signer workflow digest does not match' })
+    });
+    await assert.rejects(
+      publishAll({ directory: dir, ...net(), run, log: quiet }),
+      /attestation verification failed\nsigner workflow digest does not match/
+    );
+    assert.equal(publishCalls(calls).length, 0);
+  });
+
+  it('fails closed when gh is missing or cannot run', async () => {
+    writeManifest([entry('a')]);
+    const { run, calls } = fakeRun({
+      gh: () => ({ status: 1, stdout: '', stderr: 'spawnSync gh ENOENT' })
+    });
+    await assert.rejects(
+      publishAll({ directory: dir, ...net(), run, log: quiet }),
+      /attestation verification failed/
+    );
+    assert.equal(publishCalls(calls).length, 0);
+  });
+
+  it('never reaches gh for a tarball whose identity check fails', async () => {
+    writeManifest([entry('a', {}, { name: 'other' })]);
+    const { run, calls } = fakeRun();
+    await assert.rejects(
+      publishAll({ directory: dir, ...net(), run, log: quiet }),
+      /does not match the manifest/
+    );
+    assert.equal(ghCalls(calls).length, 0);
+  });
+
+  it('verifyAttestation passes on status 0 and names the package on failure', () => {
+    const base = { path: '/x.tgz', entry: { name: 'p', version: '1.0.0' }, ...ATTEST };
+    verifyAttestation({ ...base, run: () => ({ status: 0, stdout: '', stderr: '' }) });
+    assert.throws(
+      () => verifyAttestation({ ...base, run: () => ({ status: 1, stdout: '', stderr: 'bad\n' }) }),
+      /^Error: p@1\.0\.0: attestation verification failed\nbad$/
+    );
+  });
+
+  it('main fails before running anything when an attestation input is missing', async () => {
+    writeManifest([entry('a')]);
+    const { run, calls } = fakeRun();
+    const lines = [];
+    const { SIGNER_DIGEST, ...incomplete } = ATTEST_ENV;
+    const code = await main({
+      env: { TARBALL_DIRECTORY: dir, ...incomplete },
+      ...net(),
+      run,
+      log: (l) => lines.push(l)
+    });
+    assert.equal(code, 1);
+    assert.match(lines.join('\n'), /SIGNER_DIGEST.*must be set/);
+    assert.equal(calls.length, 0);
+  });
+
+  it('passes GH_TOKEN to gh only, never to other commands', () => {
+    const beforeToken = process.env.GH_TOKEN;
+    const beforePath = process.env.PATH;
+    // A stand-in `gh` that echoes the token it received, so the real CLI is never run.
+    const bin = mkdtempSync(join(tmpdir(), 'fake-gh-'));
+    writeFileSync(join(bin, 'gh'), '#!/bin/sh\nprintf %s "${GH_TOKEN-}"\n', { mode: 0o755 });
+    process.env.GH_TOKEN = 'token-for-gh';
+    process.env.PATH = `${bin}:${beforePath ?? ''}`;
+    try {
+      assert.equal(defaultRun('gh', []).stdout, 'token-for-gh');
+      const { stdout } = defaultRun(process.execPath, [
+        '-e',
+        'process.stdout.write(process.env.GH_TOKEN ?? "")'
+      ]);
+      assert.equal(stdout, '');
+    } finally {
+      if (beforeToken === undefined) delete process.env.GH_TOKEN;
+      else process.env.GH_TOKEN = beforeToken;
+      process.env.PATH = beforePath;
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+
+  it('the action step that runs the script is given the job token as GH_TOKEN', () => {
+    const action = readFileSync(join(import.meta.dirname, 'action.yml'), 'utf8');
+    assert.match(action, /^ {8}GH_TOKEN: \$\{\{ github\.token \}\}$/m);
+  });
+});
+
 describe('read-back after publish', () => {
   it('passes when the version is visible with the integrity of the published tarball', async () => {
     writeManifest([entry('a')]);
@@ -529,7 +688,7 @@ describe('shared read-back deadline', () => {
     const network = fakeNet({ a: [{ status: 404 }], b: [{ status: 404 }], c: [{ status: 404 }] });
     const lines = [];
     const code = await main({
-      env: { TARBALL_DIRECTORY: dir },
+      env: { TARBALL_DIRECTORY: dir, ...ATTEST_ENV },
       run,
       log: (l) => lines.push(l),
       ...network
@@ -670,7 +829,7 @@ describe('main', () => {
     const { run } = fakeRun({ publishes: { a: { status: 1, stdout: '', stderr: 'boom' } } });
     const lines = [];
     const code = await main({
-      env: { TARBALL_DIRECTORY: dir },
+      env: { TARBALL_DIRECTORY: dir, ...ATTEST_ENV },
       ...net(),
       run,
       log: (l) => lines.push(l)
@@ -684,7 +843,7 @@ describe('main', () => {
     const { run } = fakeRun();
     const lines = [];
     const code = await main({
-      env: { TARBALL_DIRECTORY: dir, SOME_SECRET: 'hunter2' },
+      env: { TARBALL_DIRECTORY: dir, ...ATTEST_ENV, SOME_SECRET: 'hunter2' },
       ...net(),
       run,
       log: (l) => lines.push(l)

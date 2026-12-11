@@ -8621,7 +8621,7 @@ const FIXED_ALLOWED_REFS = ['main'];
  * required release control lands, so a pin that predates the control fails the
  * check instead of silently running without it.
  */
-const RELEASE_PIN_FLOOR_SHA = '04f6373c6a0197562386116d2c1b0f4139be18e7';
+const RELEASE_PIN_FLOOR_SHA = '657b133eca35de04127d006dfe2dfd36264c5e2f';
 /** A full commit SHA, the only pin form accepted besides the allowed branch refs. */
 const FULL_SHA = /^[0-9a-f]{40}$/;
 const RANK = { none: 0, read: 1, write: 2 };
@@ -9392,7 +9392,8 @@ const noFacts = () => ({
     runsOtherCode: false,
     scripts: [],
     registryRunners: [],
-    runnerSites: []
+    runnerSites: [],
+    npmUpgrades: []
 });
 const merge = (into, from) => {
     if (from.publishes)
@@ -9408,6 +9409,9 @@ const merge = (into, from) => {
         into.runsOtherCode = true;
     if (from.tooDeep)
         into.tooDeep = true;
+    if (from.npmSelfUpgrade)
+        into.npmSelfUpgrade = true;
+    into.npmUpgrades.push(...from.npmUpgrades);
     into.scripts.push(...from.scripts);
     into.registryRunners.push(...from.registryRunners);
     into.runnerSites.push(...from.runnerSites);
@@ -9460,6 +9464,102 @@ const CODE_SUBCOMMANDS = new Set([
     'rebuild',
     'rb'
 ]);
+/** Subcommands that put a package on the machine's global path (or change one already there). */
+const GLOBAL_CHANGE_SUBCOMMANDS = new Set([
+    'install',
+    'i',
+    'add',
+    'ci',
+    'install-test',
+    'it',
+    'update',
+    'up',
+    'upgrade',
+    'link',
+    'ln'
+]);
+/** An npm self-upgrade names npm at one exact version, so what installs is fixed and reviewable. */
+const EXACT_NPM_SELF_UPGRADE = /^npm@\d+\.\d+\.\d+$/;
+const GLOBAL_FLAG_WORDS = new Set(['-g', '--global', '--location=global']);
+/** A redirection word: `>file`, `>>file`, `2>&1`, `&>file`, or a bare operator whose target is the next word. */
+const REDIRECTION_WORD = /^(?:[0-9]*|&)>>?(?:&[0-9-]+|\S*)$/;
+const REDIRECTION_OPERATOR = /^(?:[0-9]*|&)>>?$/;
+/** A forwarded-arguments word (`"$@"`, `$*`) stands for flags and packages the caller chose. */
+const FORWARDED_ARGS_WORD = /^["']?\$[@*]["']?$/;
+/**
+ * `npm install|i <global flag> npm@<x.y.z>` and nothing else: no other flag, word or forwarded arguments,
+ * and only shell redirections after it. The package manager's name has already been taken off `rest`.
+ */
+const isExactNpmSelfUpgrade = (rest) => {
+    const kept = [];
+    let redirected = false;
+    for (let index = 0; index < rest.length; index += 1) {
+        const token = rest[index] ?? '';
+        if (REDIRECTION_WORD.test(token)) {
+            redirected = true;
+            if (REDIRECTION_OPERATOR.test(token))
+                index += 1;
+        }
+        else if (redirected)
+            return false;
+        else
+            kept.push(token);
+    }
+    if (kept.some((token) => FORWARDED_ARGS_WORD.test(token)))
+        return false;
+    let globalFlags = 0;
+    const words = [];
+    for (let index = 0; index < kept.length; index += 1) {
+        const token = kept[index] ?? '';
+        if (!token.startsWith('-'))
+            words.push(token);
+        else if (GLOBAL_FLAG_WORDS.has(token))
+            globalFlags += 1;
+        else if (OUTPUT_ONLY_FLAGS.has(token))
+            continue;
+        else if (token === '--loglevel') {
+            // The value is the next word; any level outside the list (or none) leaves the flag unread.
+            if (!LOG_LEVELS.has(kept[index + 1] ?? ''))
+                return false;
+            index += 1;
+        }
+        else if (!(token.startsWith('--loglevel=') && LOG_LEVELS.has(token.slice(11))))
+            return false;
+    }
+    return (globalFlags === 1 &&
+        words.length === 2 &&
+        (words[0] === 'install' || words[0] === 'i') &&
+        EXACT_NPM_SELF_UPGRADE.test(words[1] ?? ''));
+};
+/** Flags that change only what npm prints or checks on the side, never what it installs or from where. */
+const OUTPUT_ONLY_FLAGS = new Set([
+    '--no-fund',
+    '--no-audit',
+    '--silent',
+    '-s',
+    '--quiet',
+    '-q',
+    '--no-progress',
+    '--no-update-notifier'
+]);
+const LOG_LEVELS = new Set([
+    'silent',
+    'error',
+    'warn',
+    'notice',
+    'http',
+    'info',
+    'verbose',
+    'silly'
+]);
+/** `corepack` subcommands that download a package manager, so they run code the repository did not vouch for. */
+const COREPACK_FETCH_SUBCOMMANDS = new Set(['prepare', 'install', 'use', 'up']);
+/** A command that carried the allowance but runs more than it names: the install now counts as code. */
+const withoutAllowedGlobal = (facts) => facts.allowedGlobal === true
+    ? { ...facts, allowedGlobal: false, npmSelfUpgrade: false, runsCode: true }
+    : { ...facts, allowedGlobal: false, npmSelfUpgrade: false };
+/** Commands that add arguments to, or choose, the command they run, so what runs is no longer what is written. */
+const ARGUMENT_ADDING_WRAPPERS = new Set(['xargs', 'parallel', 'find', 'fd', 'entr', 'rargs']);
 const CODE_SCRIPTS = /^(?:build|test|lint|prepublishOnly|prepublish|prepare|prepack)(?::.*)?$/;
 const RUN_SUBCOMMANDS = new Set(['run', 'run-script']);
 const EXEC_SUBCOMMANDS = new Set(['exec', 'dlx', 'x']);
@@ -9807,9 +9907,19 @@ const commandWords = (segment) => {
     let index = 0;
     let ignoreScripts = false;
     let overridden = false;
+    let prefixed = false;
     while (index < raw.length) {
         const token = raw[index] ?? '';
+        // `corepack enable` is judged as itself (it only writes shims); other corepack words run the manager that follows.
+        if (token === 'corepack' && raw[index + 1] === 'enable')
+            break;
+        // `corepack prepare`, `install`, `use` and `up` download a manager: judged as themselves, not as the manager that follows.
+        if (token === 'corepack' && COREPACK_FETCH_SUBCOMMANDS.has(raw[index + 1] ?? ''))
+            break;
         if (SHELL_KEYWORDS.has(token)) {
+            // `corepack npm ...` runs the manager corepack pins, which is not the manager as written.
+            if (token === 'corepack')
+                prefixed = true;
             index += 1;
             continue;
         }
@@ -9819,6 +9929,7 @@ const commandWords = (segment) => {
             continue;
         }
         if (shell_commands_ASSIGNMENT.test(token)) {
+            prefixed = true;
             if (IGNORE_SCRIPTS_ENV.test(token))
                 ignoreScripts = true;
             else if (IGNORE_SCRIPTS_OVERRIDE_ENV.test(token))
@@ -9829,7 +9940,7 @@ const commandWords = (segment) => {
         break;
     }
     const words = unquoteWords(raw.slice(index));
-    return ignoreScripts ? withIgnoreScripts({ words, overridden }) : words;
+    return { words: ignoreScripts ? withIgnoreScripts({ words, overridden }) : words, prefixed };
 };
 const basename = (word) => word.replace(/^.*\//, '');
 const tooDeepFacts = () => ({
@@ -9842,6 +9953,7 @@ const tooDeepFacts = () => ({
     scripts: [],
     registryRunners: [],
     runnerSites: [],
+    npmUpgrades: [],
     tooDeep: true
 });
 /** The command a wrapper runs: its own flags (and their values), assignments and a leading duration skipped. */
@@ -10045,11 +10157,15 @@ const classify = ({ words, dirs, depth = 0 }) => {
     const name = stripVersion(basename(first));
     const inner = (next) => next.length === 0 ? noFacts() : classify({ words: next, dirs, depth: depth + 1 });
     /** A command that always runs something: its own facts, with `runsOther` forced on. */
-    const alwaysRuns = (next) => ({ ...inner(next), runsOther: true });
+    const alwaysRuns = (next) => ({
+        ...inner(next),
+        runsOther: true,
+        allowedGlobal: false
+    });
     if (PACKAGE_MANAGERS.has(name)) {
         const facts = classifyManager({ manager: name, rest, dirs, depth });
         // A path-prefixed manager (`./tools/npm`) is repository code that only carries the manager's name.
-        return first.includes('/') ? { ...facts, runsOther: true } : facts;
+        return first.includes('/') ? { ...withoutAllowedGlobal(facts), runsOther: true } : facts;
     }
     if (BINARY_RUNNERS.has(name))
         return classifyExec({ rest, dirs, depth, runner: name });
@@ -10070,11 +10186,24 @@ const classify = ({ words, dirs, depth = 0 }) => {
         return alwaysRuns(afterCommandFlag(rest));
     if (name === 'command' && (rest[0] === '-v' || rest[0] === '-V'))
         return noFacts();
+    // `eval` runs text built at run time, which the check cannot read; its quoted strings are read as well.
+    if (name === 'eval')
+        return { ...noFacts(), runsCode: true, runsOther: true };
+    if (name === 'corepack' && COREPACK_FETCH_SUBCOMMANDS.has(rest[0] ?? ''))
+        return { ...noFacts(), runsCode: true, runsOther: true };
+    if (name === 'corepack' && rest[0] === 'enable' && !first.includes('/'))
+        return { ...noFacts(), runsOther: true, allowedGlobal: true };
     if (WRAPPER_VALUE_FLAGS.has(name) || name === 'corepack') {
         const next = wrappedCommand({ name, rest });
-        return next.length === 0
-            ? { ...noFacts(), runsOther: !WRAPPERS_INERT_ALONE.has(name) }
-            : inner(next);
+        if (next.length === 0)
+            return { ...noFacts(), runsOther: !WRAPPERS_INERT_ALONE.has(name) };
+        const facts = inner(next);
+        // `env NAME=value npm install -g npm@x` sets a variable the check cannot read (for example a registry).
+        const assigns = next[0] !== 'corepack' && rest.some((token) => shell_commands_ASSIGNMENT.test(token));
+        // `corepack <manager> ...` runs the manager corepack pins, which is not the manager as written.
+        return ARGUMENT_ADDING_WRAPPERS.has(name) || name === 'corepack' || assigns
+            ? withoutAllowedGlobal(facts)
+            : facts;
     }
     if (SHELL_NAMES.has(name)) {
         const command = shellCommandString(rest);
@@ -10082,7 +10211,7 @@ const classify = ({ words, dirs, depth = 0 }) => {
         return command.length === 0 ? { ...noFacts(), runsOther: true } : inner(command);
     }
     if (name === 'find')
-        return inner(findExecCommand(rest));
+        return withoutAllowedGlobal(inner(findExecCommand(rest)));
     if (name === 'nx') {
         // Nx's documented publish form is `nx release publish`; its flags are skipped to reach the words.
         const [verb, action] = rest.filter((token) => !token.startsWith('-'));
@@ -10157,6 +10286,7 @@ const classifyExec = ({ rest, dirs, depth, runner }) => {
         scripts: facts.scripts,
         registryRunners: [...own, ...facts.registryRunners],
         runnerSites: [],
+        npmUpgrades: [],
         ...(facts.tooDeep ? { tooDeep: true } : {})
     };
 };
@@ -10287,13 +10417,40 @@ const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
             ...(runner === undefined ? {} : { runner })
         });
     }
-    if (sub === 'global')
+    // `yarn global add <package>` installs a package and runs its lifecycle scripts.
+    if (sub === 'global') {
+        facts.runsCode = true;
         return facts;
+    }
+    // `pnpm fetch` downloads the lockfile's packages to the store ahead of an install.
+    if (manager === 'pnpm' && sub === 'fetch') {
+        facts.runsCode = true;
+        return facts;
+    }
+    // `pnpm self-update` and `pnpm env use|add` download a pnpm or a Node the repository did not vouch for.
+    if (manager === 'pnpm' &&
+        (sub === 'self-update' || (sub === 'env' && (second === 'use' || second === 'add')))) {
+        facts.runsCode = true;
+        return facts;
+    }
+    // `npm link` installs the working directory's package globally, which runs its lifecycle scripts.
+    if (manager === 'npm' && (sub === 'link' || sub === 'ln') && !ignoreScripts) {
+        facts.runsCode = true;
+        return facts;
+    }
+    if (global && GLOBAL_CHANGE_SUBCOMMANDS.has(sub)) {
+        if (manager === 'npm' && rest.some((word) => /^npm(?:@|$)/.test(word)))
+            facts.npmUpgradeAttempt = true;
+        if (manager === 'npm' && isExactNpmSelfUpgrade(rest)) {
+            facts.allowedGlobal = true;
+            facts.npmSelfUpgrade = true;
+        }
+        // Any other global install runs the installed package's own lifecycle scripts.
+        else
+            facts.runsCode = true;
+        return facts;
+    }
     if (CODE_SUBCOMMANDS.has(sub) || CODE_SCRIPTS.test(sub)) {
-        // A global install runs the installed package's own lifecycle scripts, so the token can reach code
-        // (`runsOther` stays on); it installs none of the repository's dependencies, so `runsCode` stays off.
-        if (INSTALL_SUBCOMMANDS.has(sub) && global)
-            return facts;
         facts.runsCode = true;
         // An install that reads neither lifecycle scripts nor (for pnpm) the pnpmfile cannot reach the token.
         // Only npm and pnpm are known to honour that; any other manager is never confined.
@@ -10748,7 +10905,7 @@ const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, pros
     const normalized = stripCasePatterns(normalizeShell(source));
     const functions = definedFunctions(normalized);
     for (const segment of splitSegments({ text: normalized, prose })) {
-        const words = commandWords(segment);
+        const { words, prefixed } = commandWords(segment);
         if (words.length === 0)
             continue;
         if (words[0] === 'cd') {
@@ -10760,10 +10917,16 @@ const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, pros
         if (functions.has(head))
             continue;
         const found = classify({ words, dirs });
+        // A variable set in front of the command (a registry, a config path) is not read, so nothing is allowed.
+        if (prefixed && words[0] !== 'corepack')
+            Object.assign(found, withoutAllowedGlobal(found));
+        if (found.npmUpgradeAttempt === true)
+            found.npmUpgrades.push({ command: segment.trim(), allowed: found.npmSelfUpgrade === true });
         if (trapHandlerIsRisky({ segment, functions }))
             found.runsOther = true;
         found.runsOtherCode =
             found.runsOther &&
+                found.allowedGlobal !== true &&
                 !found.publishes &&
                 !(publishingScript !== undefined &&
                     found.scripts.length > 0 &&
@@ -10884,6 +11047,15 @@ const usesSecretsDynamically = (text) => {
 };
 /** Environment variable names the npm client reads its registry token from. */
 const NPM_TOKEN_KEYS = new Set(['NODE_AUTH_TOKEN', 'NPM_TOKEN']);
+/**
+ * Text that can point the npm client at another registry: an npm config variable, an `.npmrc`, a registry
+ * named in any way, or a swapped user or global config file. A plain substring match, so it fails closed:
+ * every spelling the check could miss (set-then-export, `$GITHUB_ENV`, a config key) still contains one of these.
+ */
+const NPM_REGISTRY_CLASS = /npm_config_|npmrc|registry|userconfig|globalconfig/i;
+/** An `env` whose keys or values hold that text. */
+const setsRegistry = (env) => isRecord(env) &&
+    Object.entries(env).some(([key, value]) => NPM_REGISTRY_CLASS.test(key) || NPM_REGISTRY_CLASS.test(String(value)));
 /** Entries that reference a secret, plus every npm token variable whatever its value. */
 const envSecretRefs = (env) => {
     const refs = [];
@@ -11002,7 +11174,8 @@ const parseSteps = ({ raw, lines, jobId }) => {
                 lineOfKey(lines, ['jobs', jobId, 'steps']) ||
                 lineOfKey(lines, ['jobs', jobId]),
             with: toStringMap(step['with']),
-            envSecretRefs: envSecretRefs(step['env'])
+            envSecretRefs: envSecretRefs(step['env']),
+            registryEnv: setsRegistry(step['env'])
         };
         if (uses)
             model.uses = uses;
@@ -11016,7 +11189,7 @@ const parseSteps = ({ raw, lines, jobId }) => {
         return model;
     });
 };
-const parseJobs = ({ raw, topLevel, topLevelEnv, topLevelDirectory, lines }) => {
+const parseJobs = ({ raw, topLevel, topLevelEnv, topLevelRegistryEnv, topLevelDirectory, lines }) => {
     if (!isRecord(raw))
         return [];
     return Object.entries(raw).map(([id, value]) => {
@@ -11045,6 +11218,7 @@ const parseJobs = ({ raw, topLevel, topLevelEnv, topLevelDirectory, lines }) => 
             withTypes: toTypeMap(job['with']),
             // Workflow-level `env` reaches every job, so its secret references are held by each of them.
             envSecretRefs: [...topLevelEnv, ...envSecretRefs(job['env'])],
+            registryEnv: topLevelRegistryEnv || setsRegistry(job['env']),
             containerEnvRefs: containerEnvRefs(job),
             steps: parseSteps({ raw: job['steps'], lines, jobId: id })
         };
@@ -11114,6 +11288,7 @@ const parseWorkflow = ({ file, text }) => {
             raw: raw['jobs'],
             topLevel: permissions,
             topLevelEnv: envSecretRefs(raw['env']),
+            topLevelRegistryEnv: setsRegistry(raw['env']),
             ...(defaultWorkingDirectory(raw) === undefined
                 ? {}
                 : { topLevelDirectory: defaultWorkingDirectory(raw) }),
@@ -11853,6 +12028,38 @@ const INERT_ACTIONS = new Set([
     'actions/upload-artifact',
     'actions/download-artifact'
 ]);
+/** The only `registry-url` that keeps the npm self-upgrade on the registry the job already trusts. */
+const NPMJS_REGISTRY_URL = /^https:\/\/registry\.npmjs\.org\/?$/;
+/** `actions/setup-node` handed a `registry-url` other than npmjs.org (an expression counts as another). */
+const setupNodeMovesRegistry = ({ uses, inputs }) => {
+    const url = inputs['registry-url'];
+    return (uses.split('@')[0]?.toLowerCase() === 'actions/setup-node' &&
+        url !== undefined &&
+        !NPMJS_REGISTRY_URL.test(url.trim()));
+};
+/** Deepest chain of local composite actions read for registry text; a deeper chain fails closed. */
+const MAX_COMPOSITE_DEPTH = 8;
+/** Whether a local composite action, or one it uses in turn, holds registry text (see `touchesRegistry`). */
+const compositeTouchesRegistry = ({ path, env, depth }) => {
+    if (depth > MAX_COMPOSITE_DEPTH)
+        return true;
+    const read = readLocalAction({ root: env.root, path, calleeContext: env.calleeContext });
+    return (read.steps ?? []).some((step) => (step.run !== undefined && NPM_REGISTRY_CLASS.test(step.run)) ||
+        Object.entries(step.env).some(([key, value]) => NPM_REGISTRY_CLASS.test(key) || NPM_REGISTRY_CLASS.test(value)) ||
+        (step.uses !== undefined &&
+            !step.local &&
+            setupNodeMovesRegistry({ uses: step.uses, inputs: step.with })) ||
+        (step.uses !== undefined &&
+            step.local &&
+            compositeTouchesRegistry({ path: step.uses, env, depth: depth + 1 })));
+};
+/** Whether one step of the job, or the local composite action it uses, holds registry text. */
+const stepTouchesRegistry = ({ step, env }) => step.registryEnv ||
+    (step.run !== undefined && NPM_REGISTRY_CLASS.test(step.run)) ||
+    (step.uses !== undefined &&
+        !step.uses.local &&
+        setupNodeMovesRegistry({ uses: step.uses.raw, inputs: step.with })) ||
+    (step.uses?.local === true && compositeTouchesRegistry({ path: step.uses.path, env, depth: 1 }));
 /** True for a `with:` value that switches an install on (`run_install: true`, or a list of install settings); an expression counts as on. */
 const truthyInput = (value) => value !== undefined && !['', 'false', 'null', '0', 'no'].includes(value.trim().toLowerCase());
 /** `pnpm/action-setup` with `run_install` runs `pnpm install` itself, and with it every lifecycle script. */
@@ -12045,14 +12252,52 @@ const scanJob = ({ job, env }) => {
     // commands); a nested script name or any other command in the body is other code and fails closed.
     const publishingScript = (ref) => {
         const { bodies } = env.reader.lookup(ref);
-        return (bodies.length > 0 &&
+        const isPublish = bodies.length > 0 &&
             bodies.every((body) => {
                 const inner = shell_commands_analyzeShell({ text: body });
-                return inner.publishes && !inner.runsOtherCode;
-            }));
+                // The exact self-upgrade in a script body is code once the job holds registry text, as in a `run:` line.
+                for (const upgrade of inner.npmUpgrades)
+                    if (!upgrade.allowed || touchesRegistry)
+                        blockedUpgrades.push(upgrade.command);
+                if (inner.npmSelfUpgrade === true && touchesRegistry) {
+                    runsCode = true;
+                    return false;
+                }
+                // In an OIDC job a confined install beside the publish is code, as on a `run:` line (the token rule
+                // allows it on purpose), so the body is judged by the job's own standard.
+                return inner.publishes && !inner.runsOtherCode && !(idToken && inner.runsCode);
+            });
+        // `id-token: write` is a publish credential like a token, so a script that is more than the publish
+        // (or cannot be read) is code in that job, as the same text on a `run:` line would be. The token rules
+        // already read `runsOtherCode`, so only the OIDC credential needs the flag.
+        if (!isPublish && idToken)
+            runsCode = true;
+        return isPublish;
     };
-    /** Whether a command an action is given runs other code, judged as a `run:` line is. */
-    const commandsRunCode = (text) => shell_commands_analyzeShell({ text, publishingScript }).runsOtherCode;
+    /**
+     * Whether a command an action is given (a `changesets/action` publish or version input, in the job or in a
+     * local composite action) runs other code, judged as a `run:` line is: the exact npm self-upgrade is code
+     * once the job holds registry text, and is then named in the finding like a `run:` line's.
+     */
+    const commandsRunCode = (text) => {
+        const facts = shell_commands_analyzeShell({ text, publishingScript });
+        for (const upgrade of facts.npmUpgrades)
+            if (!upgrade.allowed || touchesRegistry)
+                blockedUpgrades.push(upgrade.command);
+        // As in `readShell`, the blocked self-upgrade is also what the `id-token: write` rule reads.
+        if (facts.npmSelfUpgrade === true && touchesRegistry)
+            runsCode = true;
+        return facts.runsOtherCode;
+    };
+    /**
+     * Whether any text of the job (step scripts, comments included; `env` keys and values at step, job and
+     * workflow level; the same of every local composite action it uses; `actions/setup-node` with a
+     * `registry-url` other than npmjs.org) names the registry, an `.npmrc` or an npm config variable. The check
+     * cannot follow every way such text can send an npm self-upgrade to another registry, so any mention counts.
+     */
+    const touchesRegistry = job.registryEnv || job.steps.some((step) => stepTouchesRegistry({ step, env }));
+    /** Self-upgrade commands the check does not clear, named in the finding. */
+    const blockedUpgrades = [];
     const readShell = ({ text, baseDirs, actionPathVars }) => {
         runs.push(normalizeShell(text));
         const facts = shell_commands_analyzeShell({
@@ -12070,6 +12315,14 @@ const scanJob = ({ job, env }) => {
             runsCode = true;
         if (facts.runsOtherCode)
             runsOtherCode = true;
+        // The exact self-upgrade is cleared only while nothing in the job can point npm at another registry.
+        if (facts.npmSelfUpgrade && touchesRegistry) {
+            runsCode = true;
+            runsOtherCode = true;
+        }
+        for (const upgrade of facts.npmUpgrades)
+            if (!upgrade.allowed || touchesRegistry)
+                blockedUpgrades.push(upgrade.command);
         for (const ref of facts.scripts) {
             const found = env.reader.lookup(ref);
             if (!found.defined && ref.optional !== true)
@@ -12231,6 +12484,7 @@ const scanJob = ({ job, env }) => {
         runsOtherCode,
         npmTokenReach: npmToken ? reach : [],
         unreadableActions: unreadable,
+        blockedNpmUpgrades: blockedUpgrades,
         unresolvedScripts: [...unresolved]
     };
 };
@@ -12398,6 +12652,14 @@ const publishingJobs = (scan) => {
     }
     return out;
 };
+/** Names the npm self-upgrade the check refused and how to make it acceptable. */
+const upgradeAdvice = (info) => {
+    const [command] = info.blockedNpmUpgrades;
+    if (command === undefined)
+        return '';
+    const shown = command.length > 80 ? `${command.slice(0, 77)}...` : command;
+    return ` It judged \`${shown}\`: pin an exact version (\`npm install -g npm@<x.y.z>\`) and keep the registry unchanged in that job (no registry, \`.npmrc\` or npm config text in it), or move the publish onto the shared release workflow.`;
+};
 const splitFindings = (params) => {
     const { model, scan } = params;
     const out = [];
@@ -12423,7 +12685,7 @@ const splitFindings = (params) => {
                 ruleId: idToken ? 'publisher/id-token-with-code' : 'publisher/token-with-code',
                 model,
                 line: job.line,
-                message: `Job \`${job.id}\` publishes with ${idToken ? 'the `id-token: write` credential' : 'a long-lived npm token'} and must not also run a dependency install, build, test or lint command; run those in an earlier job and pass the result as an artifact.${info.commandTooDeep ? ' A command in it nests wrappers more deeply than the check reads, so it is treated as one that runs code.' : ''}`
+                message: `Job \`${job.id}\` publishes with ${idToken ? 'the `id-token: write` credential' : 'a long-lived npm token'} and must not also run a dependency install, build, test or lint command; run those in an earlier job and pass the result as an artifact.${upgradeAdvice(info)}${info.commandTooDeep ? ' A command in it nests wrappers more deeply than the check reads, so it is treated as one that runs code.' : ''}`
             }));
         }
         if (job.defaultTokenPermissions) {

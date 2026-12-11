@@ -24,3 +24,12 @@ updates:
       actions:
         patterns: ['*']
         update-types: [minor, patch]
+  # The wrangler the static deploy workflow runs. It is pinned exactly, so its
+  # version changes only through a pull request here.
+  - package-ecosystem: npm
+    directory: '/.github/actions/static-deploy-guard/wrangler'
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7

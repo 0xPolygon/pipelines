@@ -63,6 +63,8 @@ export interface StepModel {
   run?: string;
   with: Record<string, string>;
   envSecretRefs: EnvSecretRef[];
+  /** A key or value of the step's `env` names the registry, an `.npmrc` or an npm config variable. */
+  registryEnv: boolean;
   /** Literal `working-directory`, when the step sets one. */
   workingDirectory?: string;
   /** The step's `shell`, as written; unset means the runner's default (bash). */
@@ -86,6 +88,8 @@ export interface JobModel {
   /** YAML type of each `with` value: a quoted `'true'` is a string, an unquoted `true` a boolean. */
   withTypes: Record<string, 'boolean' | 'string' | 'other'>;
   envSecretRefs: EnvSecretRef[];
+  /** A key or value of the job's or the workflow's `env` names the registry, an `.npmrc` or an npm config variable. */
+  registryEnv: boolean;
   /** Secret references in `container.env` and `services.*.env`: code in those containers reads them. */
   containerEnvRefs: EnvSecretRef[];
   /** Literal `defaults.run.working-directory` of the job or the workflow, when set. */
@@ -136,6 +140,8 @@ export interface JobScan {
   npmTokenReach: Array<{ line: number; what: string }>;
   /** Local actions the job uses that the checker could not read, with the reason. */
   unreadableActions: Array<{ path: string; reason: string }>;
+  /** Commands that globally install npm itself and that the check does not clear (not an exact version, or registry text in the job). */
+  blockedNpmUpgrades: string[];
   /** Package scripts the job runs by name that no package.json the checker reads defines. */
   unresolvedScripts: string[];
 }

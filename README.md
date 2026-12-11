@@ -31,10 +31,10 @@ in its own separate GitHub Actions job with its own runner.
 | `apps-ci.yml` | Lint, typecheck, and test on PRs | _(none)_ |
 | `apps-changeset-check.yml` | PR gate: requires a changeset (posts/deletes instructions comment) and that intra-workspace dependencies use `workspace:` | _(none)_ |
 | `apps-codegen-drift-check.yml` | PR gate: runs `pnpm -r --include-workspace-root run --if-present codegen-drift-check` (no-op when no package defines the script) | _(none)_ |
-| `apps-npm-release.yml` | Changesets release pipeline in jobs `version` (release PR), `build` (pack tarballs), `publish` (approval-gated npm publish via the `npm-publish` environment), `collect-tags` (3.x only: create the local tags with no write token), `finalize` (git tags and GitHub Releases), plus on-demand snapshot publish via the `snapshot_tag` input and an opt-in `version_script` input. See [npm release](#npm-release-what-a-consuming-repository-must-configure) | `CHANGESET_RELEASE_BOT_APP_ID`, `CHANGESET_RELEASE_BOT_APP_PRIVATE_KEY` |
+| `apps-npm-release.yml` | Changesets release pipeline in jobs `version` (release PR), `build` (pack tarballs), `attest` (build provenance attestation per tarball), `publish` (verifies each attestation, then an approval-gated npm publish via the `npm-publish` environment), `collect-tags` (3.x only: create the local tags with no write token), `finalize` (git tags and GitHub Releases), plus on-demand snapshot publish via the `snapshot_tag` input and an opt-in `version_script` input. See [npm release](#npm-release-what-a-consuming-repository-must-configure) | `CHANGESET_RELEASE_BOT_APP_ID`, `CHANGESET_RELEASE_BOT_APP_PRIVATE_KEY` |
 | `apps-release-conformance.yml` | PR and merge-queue gate: checks that a repository's npm release workflows follow the shared release standard. Also callable with `workflow_call`. See [Release workflow conformance](#release-workflow-conformance) | _(none)_ |
 | `apps-docker-release.yml` | GCP image push on version tag (delegates to `gcp_pipeline_release_image.yaml`) | `build_params_gh_secret_keys` |
-| `apps-static-deploy.yml` | Build a static site and deploy it to Cloudflare Workers with wrangler, in two jobs: `build` (no secret; uploads the built assets) and `deploy` (runs in the GitHub environment named by the caller; the Cloudflare credential reaches the deploy step only). Production deploys only from a release tag. See [Static deploy](#static-deploy-what-a-consuming-repository-must-configure) | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` |
+| `apps-static-deploy.yml` | Build a static site and deploy it to Cloudflare Workers with wrangler, in two jobs: `build` (no secret; uploads the built assets, and the bundled Worker when there is one) and `deploy` (runs in the GitHub environment named by the caller, with a wrangler pinned by this repository, in a directory that holds only the configuration the guard wrote from the site's wrangler configuration, the built site and the bundled Worker; the Cloudflare credential reaches the deploy step only). Production deploys only from a release tag. See [Static deploy](#static-deploy-what-a-consuming-repository-must-configure) | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` |
 | `apps-pr-labeler.yml` | Labels `.github/`-only PRs as `do-not-notify`; removes label when non-`.github/` changes are added | _(none)_ |
 | `apps-slack-merge-notify.yml` | Posts a Slack Block Kit message when a PR is merged | `SLACK_WEBHOOK_URL` |
 | `apps-claude-code-review.yml` | Automated Claude Code PR review | `CLAUDE_API_KEY` |
@@ -71,7 +71,7 @@ system state automatically.
 | `actions/check-version-script` | When the version hook is enabled, fail unless the root `package.json` defines `ci:version` | No — dependency-free Node script |
 | `actions/check-release-head` | Report whether a release run with changesets pending has been replaced by a newer push to its branch, so it leaves the release PR alone | No — dependency-free Node script |
 | `actions/release-guard` | Fail unless the run is a push to the repository's default branch | No — dependency-free Node script |
-| `actions/static-deploy-guard` | Checks used by `apps-static-deploy.yml`: the run may deploy to the named environment (production only from the release tag `<name>@<version>`), the build-time values are well formed, and the wrangler configuration has no custom build command | No — dependency-free Node script |
+| `actions/static-deploy-guard` | Checks used by `apps-static-deploy.yml`: the run may deploy to the named environment (production only from the release tag `<name>@<version>`), the build-time values are well formed, the wrangler configuration uses only settings a static site may use, and the directory the deploy runs in holds only a configuration the guard wrote from them, the built site and the bundled Worker, with no `.env` file for wrangler to load and no `package.json` or `tsconfig.json` in it or above it | No — a Node script; its configuration parsers come from the pinned wrangler package's install |
 | `actions/check-release-tags` | Confirm the end state of a release run, read through the GitHub REST API: every package in `manifest.json` and every created tag has its git tag and, where a changelog applies, a GitHub Release. Created tags come from the `publishedPackages` output of `changesets/action` on 2.x (private packages included, validated strictly, never read from a local clone: `changeset tag` creates annotated tags that git refuses without a committer identity, and the CLI reports the tag either way) and from the tags file on 3.x; each must be on the remote at the run's commit. On `@changesets/cli` 3.x also every expected tag, and a package published in the run must be tagged at the run's commit | No — dependency-free Node script |
 | `actions/check-cli-major` | Fail unless the detected `@changesets/cli` major is exactly 2 or 3 (and, when given an `expected` major, equal to it), so an empty or unexpected detector output cannot select no arm | No — dependency-free Node script |
 | `actions/release-conformance` | Check a repository's npm release workflow files against the shared release standard; reads files only | Yes — ncc bundle |
@@ -198,7 +198,7 @@ directory rather than as a compiled bundle.
 
 `apps-npm-release.yml` runs from a push to the default branch only; any other
 event with an empty `snapshot_tag` fails. Its jobs are `version`, `build`,
-`collect-tags` (3.x only), `publish` and `finalize` (formerly a single `release` job, so anything keyed
+`collect-tags` (3.x only), `attest`, `publish` and `finalize` (formerly a single `release` job, so anything keyed
 on the old job name needs updating). A repository with only private packages
 skips `publish` and is tagged by `finalize` without any approval.
 
@@ -330,6 +330,21 @@ skips `publish` and is tagged by `finalize` without any approval.
   permission. The `snapshot` job does not run the hook; it uses plain
   `changeset version --snapshot`. Pass a YAML boolean `true`, not a string; a
   string expression is not supported.
+- **Attestations (`attestations: write`).** The `attest` job records a build
+  provenance attestation for each packed tarball; it checks out no repository
+  code and installs nothing, and holds only `id-token: write` and
+  `attestations: write`. Before it publishes anything, `publish` (which holds
+  `attestations: read`) runs `gh attestation verify` on every tarball, bound to
+  the calling repository, the commit and ref being released, and this
+  workflow at the exact commit the run uses. Any failure publishes nothing, and
+  `finalize` tags only when `attest` and `publish` both succeeded (or both were
+  skipped because there was nothing to publish). The calling job in the trigger must
+  grant `attestations: write`; without it the run fails at startup.
+  What it proves: the bytes `publish` uploads are the bytes that passed through
+  this workflow's `attest` job at this commit. It is not npm provenance, which
+  npm records separately at publish. Snapshot publishes (`snapshot_tag`) are
+  not attested: that path packs and publishes in one job, so there is no
+  hand-off between jobs to protect.
 - **Trigger permissions.** Copy `apps-npm-release-trigger.yml`;
   the calling job's `permissions` must cover every scope the called jobs request.
 
@@ -391,22 +406,44 @@ it only skips the run in this repository and is always true in yours.
   `CLOUDFLARE_ACCOUNT_ID` or `CLOUDFLARE_API_TOKEN` takes precedence inside the deploy job. Environment
   secrets are recommended: the value is then released only to the job that runs in that environment, and
   never to the build job.
-- **wrangler.** `wrangler` must be a devDependency of the package in `working_directory`; the workflow
-  runs it with `pnpm exec`. The wrangler configuration must not define a custom build command: the
-  workflow builds in its own job, and the deploy job fails if wrangler is configured to build. It also
-  fails when wrangler would read a file other than the one in `working_directory`: a `wrangler.json`,
-  `wrangler.jsonc` or `wrangler.toml` in a directory above it, or a committed
-  `.wrangler/deploy/config.json`.
-- **What runs beside the credential.** The deploy job runs no dependency install script and no build.
-  Files committed to your repository are still read there: the wrangler configuration, the package
-  manager's configuration (`.npmrc`, a `.pnpmfile.cjs`) and a `.env` file in `working_directory`. Review
-  changes to them as you review the workflow.
+- **wrangler.** The deploy job runs a wrangler pinned by this repository (`.github/actions/static-deploy-guard/wrangler`,
+  installed from its own lockfile with no install script), by its absolute path. The pnpm and the Node that
+  install and run it are pinned by this repository too. A wrangler in your repository is for local development only:
+  the deploy neither installs nor runs it, so your repository's `.npmrc`, `pnpm-workspace.yaml`, lockfile, pnpm, Node
+  and wrangler version do not affect the deploy. The wrangler configuration must be exactly one of
+  `wrangler.toml`, `wrangler.json` or `wrangler.jsonc` in `working_directory`, and a regular file. It may use only these
+  settings, at the top level and under each `env.<name>`: `name`, `main`, `compatibility_date`, `compatibility_flags`,
+  `placement` (`mode`, `hint`), `workers_dev`, `preview_urls`, `send_metrics`, `assets` (`directory`, `binding`,
+  `not_found_handling`, `html_handling`, `run_worker_first`), `routes`, `route`, `vars` and `observability`. The deploy
+  fails on any other setting (settings that name files, modules, rules, a build or a container among them), on a key defined
+  twice, on a file that does not parse, and when `assets.directory` is not `assets_directory`. An environment name under `env` is letters, digits, `-` and `_` (starting
+  with a letter or digit) and is never the name of a setting such as `vars` or `assets`; a name in `vars` matches
+  `[A-Za-z_][A-Za-z0-9_]*`; the keys `__proto__`, `constructor` and `prototype` are refused anywhere. The deploy does not give your
+  file to wrangler: it writes the settings that passed, without `main`, as a new `wrangler.json`, and names that file
+  explicitly, so no other configuration and no committed `.wrangler/deploy/config.json` is read. The configuration is read
+  with parsers that the pinned wrangler package installs.
+- **Worker entry.** When the configuration names a Worker entry (`main`, at the top level or for the environment that
+  is deployed), the build job bundles it with the pinned wrangler, without deploying, and the deploy job deploys that
+  bundle. The build job runs on the Node version of your `.nvmrc`, which must meet the pinned wrangler's requirement
+  (its `engines` field). A site with no Worker entry has no bundle.
+- **What runs beside the credential.** The deploy job runs nothing from your repository: no install, no build and no
+  script. It checks out only the wrangler configuration files of `working_directory` and the `package.json` of the released
+  package, as exact paths built from the two inputs, and reads that `package.json` as data to check the release tag.
+  It writes the new `wrangler.json` into a new directory under the
+  runner's temporary directory, puts the built site and the bundled Worker there, and runs the pinned wrangler from
+  that directory with that file named explicitly. The job fails unless that directory holds only the
+  new configuration, the built site and a directory that holds only the bundle; when it holds a `.env` file that wrangler would load (`.env`,
+  `.env.local`, `.env.<wrangler environment>` or `.env.<wrangler environment>.local`); and when a `package.json` or
+  `tsconfig.json` exists in it or in any directory above it, because wrangler reads them while it prepares the
+  Worker. Review changes to the wrangler configuration as you review the workflow. `working_directory` and `package_directory`
+  must each be `.` or a plain relative path: no `.` or `..` segment, no empty segment, no trailing slash, none of
+  `*?[]`.
 - **Build-time values.** The build job receives no secret. Pass public build-time values (for example
   `VITE_*`) from repository variables: add a `build_env:` entry to the trigger's `with:` block, one
   `NAME=value` per line (the canonical trigger has none). They are visible in the built site.
-- **What is deployed.** Only `assets_directory`, as built by the build job. A committed copy of that
-  directory is ignored. `assets_directory` may not contain a `node_modules` segment or start with
-  `.wrangler`, `.git`, `.github` or `.pipelines`.
+- **What is deployed.** Only `assets_directory`, as built by the build job, and the bundled Worker when there is
+  one. A committed copy of the assets directory is ignored. `assets_directory` may not contain a `node_modules`
+  segment or start with `.wrangler`, `.git`, `.github`, `.pipelines` or `.worker-bundle`.
 - **Inputs.** `environment` (required), `production_environment`, `wrangler_environment`,
   `working_directory`, `package_directory` (when the released package is not the directory that holds the
   wrangler configuration), `build_script`, `assets_directory`, `build_env`. The workflow file documents
@@ -456,7 +493,7 @@ Rules for shared callers:
 
 | Rule | Requirement |
 |------|-------------|
-| `caller/callee` | Calls the shared release workflow at `@main` or at a full 40-character commit SHA that is the merge commit of a pull request merged into the shared repository's `main` and descends from the required floor commit (`04f6373`); tags, other branches, short or uppercase SHAs, off-main commits, commits older than the floor, and commits inside a merged branch or pushed straight to `main` are rejected. A pin the checker cannot verify (API error, rate limit, timeout, redirect) is an error (a rate limit clears on re-run); the lookup uses the calling job's own token when the action runs, sent only to api.github.com; `@main` always passes |
+| `caller/callee` | Calls the shared release workflow at `@main` or at a full 40-character commit SHA that is the merge commit of a pull request merged into the shared repository's `main` and descends from the required floor commit (`657b133`); tags, other branches, short or uppercase SHAs, off-main commits, commits older than the floor, and commits inside a merged branch or pushed straight to `main` are rejected. A pin the checker cannot verify (API error, rate limit, timeout, redirect) is an error (a rate limit clears on re-run); the lookup uses the calling job's own token when the action runs, sent only to api.github.com; `@main` always passes |
 | `caller/events` | Only events the canonical trigger has; `push` only on the default branch with no tags; `workflow_dispatch` inputs are a subset of the canonical's |
 | `caller/pull-request-target` | No `pull_request_target` trigger |
 | `caller/permissions-ceiling` | A top-level `permissions` block exists and no scope, at top level or on the calling job, exceeds the canonical's |
@@ -476,8 +513,8 @@ Rules for bespoke publishers:
 | `publisher/events` | Starts only on `push` to the default branch without `tags` or `tags-ignore`, or `release` of type `published`; a reusable publisher with no caller in the repository fails because the events that start it cannot be checked |
 | `publisher/publishing-dispatch` | No `workflow_dispatch` start for a publishing workflow |
 | `publisher/pull-request-target` | No `pull_request_target` trigger |
-| `publisher/id-token-with-code` | `id-token: write` is not held by a job that runs repository or dependency code |
-| `publisher/token-with-code` | A long-lived npm token is not held by a job that publishes and also installs, builds, tests or lints. Publishing includes `semantic-release`, `release-it` and `np`, run directly, through a runner or through a package script. A `trap` whose handler is a double-quoted string with a variable (`trap "rm -f $tmp" EXIT`), a quoted function name, or a `trap` glued to `(` counts as code and fails closed; write the handler single-quoted, with a space after `(`. It cannot be waived |
+| `publisher/id-token-with-code` | `id-token: write` is not held by a job that runs repository or dependency code; a package script a publishing step calls is read for code too, and a script that is more than the publish, or cannot be read, counts as code |
+| `publisher/token-with-code` | A long-lived npm token is not held by a job that publishes and also installs, builds, tests or lints. Publishing includes `semantic-release`, `release-it` and `np`, run directly, through a runner or through a package script. A `trap` whose handler is a double-quoted string with a variable (`trap "rm -f $tmp" EXIT`), a quoted function name, or a `trap` glued to `(` counts as code and fails closed; write the handler single-quoted, with a space after `(`. A global install (`pnpm add -g`, `npm install -g <tool>`, `yarn global add`) and `pnpm fetch` count as code in a publishing job; an npm self-upgrade must name an exact version (`npm install -g npm@11.5.1`; `npm@latest`, a range or a tag fails) and `corepack enable` is allowed. The exact self-upgrade passes only while the job's text holds none of `npm_config_`, `npmrc`, `registry`, `userconfig` or `globalconfig` (any case; step scripts including their comments, `env` keys and values at step, job and workflow level, and the same text of every local composite action the job uses), and any `actions/setup-node` `registry-url` is exactly `https://registry.npmjs.org` (that input is the one exempt mention). The match is a plain substring test so that no spelling of a registry move slips past it; a comment such as `# keep the registry as is` fires too, by design. The shared release workflow needs none of these (its Node ships a recent npm), so moving onto it is the general remedy. It cannot be waived |
 | `publisher/npm-token-unconfined` | A job that holds an npm token and does not publish keeps the token out of reach of code: not in job or workflow `env`, not written to `$GITHUB_ENV` or a shared `.npmrc`, and given only to an install run with `--ignore-scripts` (plus `--ignore-pnpmfile` for pnpm), directly or through a readable local action. A token confined that way stays a `publisher/unclassified-npm-token` notice. The check cannot see a token's scope, so a code-owner-reviewed marker may waive this one, and its reason must name who confirmed the token's scope and where |
 | `publisher/unreadable-local-action` | A job that holds a publishing credential does not use a local action the check cannot read: one outside `.github/actions/`, missing, not a composite action, or using a further local action |
 | `publisher/possible-publish` | A job that holds `id-token: write` names a package publish only in text that may not run one: an `echo` or `printf` argument that is not piped or substituted, or a word between `pnpm`, `yarn` or `bun` and `publish` that no `package.json` script explains (`pnpm wrangler publish`). Any other `<tool> [flags] publish` (`npm`, `pnpm`, `yarn`, `lerna`, `bun`, `changeset`), in a command, a quoted string or an action input, is a publish, not this finding. A code-owner-reviewed marker may waive this one |

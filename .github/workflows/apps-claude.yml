@@ -10,31 +10,33 @@ permissions: {}
 
 jobs:
   claude:
-    # Only run when @claude is mentioned AND either:
-    # - It's a regular issue (not a PR)
-    # - The PR is from the same repo (not a fork)
-    # - The comment author has write access or higher
+    # Run only when @claude is mentioned by someone who already has access to the
+    # repository (OWNER, MEMBER or COLLABORATOR), on every event type. Each event
+    # checks the author of the text that carries the mention: the comment, the
+    # review, or the issue itself. On `issues: assigned` the assigner is the
+    # actor, whose write access claude-code-action checks at run time.
+    # .github/scripts/apps-claude-gate.test.ts evaluates this expression over
+    # every event type and author association.
     # Skip changeset-release branches — those are automated version-bump PRs.
     # github.head_ref is not set for comment/review events; use event.pull_request.head.ref instead
     # (empty string for non-PR events, so the startsWith check safely passes through).
     if: |
       !startsWith(github.event.pull_request.head.ref, 'changeset-release/') && (
-        (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude')) ||
-        (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude')) ||
-        (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude')) ||
-        (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')))
-      ) && (
-        !github.event.issue.pull_request ||
-        github.event.issue.pull_request.head.repo.full_name == github.repository ||
-        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) ||
-        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.review.author_association)
+        (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude') &&
+          contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)) ||
+        (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@claude') &&
+          contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)) ||
+        (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@claude') &&
+          contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.review.author_association)) ||
+        (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')) &&
+          contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.issue.author_association))
       )
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: write
       issues: write
-      id-token: write
+      id-token: write # claude-code-action exchanges the OIDC token for its GitHub App token (no github_token input)
       actions: read
     steps:
       - name: Checkout repository

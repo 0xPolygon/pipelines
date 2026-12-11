@@ -8,12 +8,7 @@ import type { Finding, Profile, RuleContext } from '../src/types.ts';
 
 import { scanRepo } from '../src/repo-scan.ts';
 import { checkSharedCaller } from '../src/rules/shared-caller.ts';
-import {
-  liveProfile,
-  liveWorkflows,
-  skeletonDir,
-  skeletonProfile
-} from './helpers/live-profile.ts';
+import { liveProfile, liveWorkflows } from './helpers/live-profile.ts';
 
 /** `node:test` registration returns a promise that runner bookkeeping owns; callers never await it. */
 const suite = (name: string, body: () => void): void => {
@@ -26,10 +21,7 @@ const test = (name: string, body: () => void): void => {
 const fixtures = join(import.meta.dirname, 'fixtures');
 const callerDir = join(fixtures, 'shared-caller');
 
-const loadProfile = (shape: 'pr1' | 'pr2'): Profile =>
-  shape === 'pr1' ? liveProfile() : skeletonProfile();
-const pr1 = loadProfile('pr1');
-const pr2 = loadProfile('pr2');
+const live: Profile = liveProfile();
 
 const context: RuleContext = {
   defaultBranch: 'main',
@@ -75,31 +67,25 @@ const ruleIds = (findings: Finding[]): string[] =>
 
 suite('passing callers', () => {
   const passes: { name: string; profile: Profile; defaultBranch?: string; label: string }[] = [
-    { name: 'pass-canonical-shape.yml', profile: pr1, label: 'canonical shape against pr1' },
-    { name: 'pass-canonical-shape.yml', profile: pr2, label: 'canonical shape against pr2' },
+    { name: 'pass-canonical-shape.yml', profile: live, label: 'canonical shape' },
     {
       name: 'pass-master-branch.yml',
-      profile: pr2,
+      profile: live,
       defaultBranch: 'master',
       label: 'default branch master'
     },
-    { name: 'pass-no-dispatch.yml', profile: pr2, label: 'no workflow_dispatch' },
-    { name: 'pass-paths-filter.yml', profile: pr2, label: 'narrower paths filter' },
+    { name: 'pass-no-dispatch.yml', profile: live, label: 'no workflow_dispatch' },
+    { name: 'pass-paths-filter.yml', profile: live, label: 'narrower paths filter' },
     {
       name: 'pass-wrapper-extra-jobs.yml',
-      profile: pr2,
+      profile: live,
       label: 'job-level permissions under an empty top level, extra read-only job'
     },
-    { name: 'pass-actions-read.yml', profile: pr2, label: 'actions: read is allowed' },
+    { name: 'pass-actions-read.yml', profile: live, label: 'actions: read is allowed' },
     {
       name: 'pass-extra-steps-job.yml',
-      profile: pr2,
+      profile: live,
       label: 'extra job without publishing permission'
-    },
-    {
-      name: 'pass-canonical-shape.yml',
-      profile: pr1,
-      label: 'attestations: write against the pr1 profile'
     }
   ];
   for (const { name, profile, defaultBranch, label } of passes) {
@@ -112,28 +98,19 @@ suite('passing callers', () => {
     });
   }
 
-  for (const shape of ['pr1', 'pr2'] as const) {
-    test(`the ${shape === 'pr1' ? 'live' : 'attestation skeleton'} trigger passes in the checker's own repository`, () => {
-      const findings = runRule({
-        dir: shape === 'pr1' ? liveWorkflows : skeletonDir,
-        name: 'apps-npm-release-trigger.yml',
-        profile: shape === 'pr1' ? pr1 : pr2,
-        ctx: { ...context, repository: '0xPolygon/pipelines' }
-      });
-      assert.deepEqual(findings, []);
+  test("the live trigger passes in the checker's own repository", () => {
+    const findings = runRule({
+      dir: liveWorkflows,
+      name: 'apps-npm-release-trigger.yml',
+      profile: live,
+      ctx: { ...context, repository: '0xPolygon/pipelines' }
     });
-  }
-
-  test('a caller without the attestations scope passes the pr1 profile', () => {
-    assert.deepEqual(
-      runRule({ dir: callerDir, name: 'fail-floor-missing-attestations.yml', profile: pr1 }),
-      []
-    );
+    assert.deepEqual(findings, []);
   });
 });
 
 suite('failing callers: each fixture fails exactly the intended rule', () => {
-  const fails: { name: string; rule: string; profile?: Profile }[] = [
+  const fails: { name: string; rule: string }[] = [
     { name: 'fail-events-extra-input.yml', rule: 'caller/events' },
     { name: 'fail-events-pull-request-target.yml', rule: 'caller/pull-request-target' },
     { name: 'fail-events-push-tags.yml', rule: 'caller/events' },
@@ -148,16 +125,16 @@ suite('failing callers: each fixture fails exactly the intended rule', () => {
     { name: 'fail-ceiling-no-block.yml', rule: 'caller/permissions-ceiling' },
     { name: 'fail-ceiling-packages-write.yml', rule: 'caller/permissions-ceiling' },
     { name: 'fail-ceiling-actions-write.yml', rule: 'caller/permissions-ceiling' },
-    { name: 'fail-floor-missing-attestations.yml', rule: 'caller/permissions-floor', profile: pr2 },
+    { name: 'fail-floor-missing-attestations.yml', rule: 'caller/permissions-floor' },
     { name: 'fail-scope-second-job-inherits.yml', rule: 'caller/publish-permission-scope' },
     { name: 'fail-scope-second-job-token.yml', rule: 'caller/publish-permission-scope' },
     { name: 'fail-secrets-inherit.yml', rule: 'caller/secrets-inherit' },
     { name: 'fail-secrets-extra.yml', rule: 'caller/secrets' },
     { name: 'fail-inputs-extra.yml', rule: 'caller/inputs' }
   ];
-  for (const { name, rule, profile } of fails) {
+  for (const { name, rule } of fails) {
     test(`${name} fails ${rule}`, () => {
-      const findings = runRule({ dir: callerDir, name, profile: profile ?? pr2 });
+      const findings = runRule({ dir: callerDir, name, profile: live });
       assert.deepEqual(ruleIds(findings), [rule]);
       for (const finding of findings) {
         assert.equal(finding.severity, 'error');
@@ -168,12 +145,12 @@ suite('failing callers: each fixture fails exactly the intended rule', () => {
   }
 
   test('a push with tags reports the tags requirement', () => {
-    const findings = runRule({ dir: callerDir, name: 'fail-events-push-tags.yml', profile: pr2 });
+    const findings = runRule({ dir: callerDir, name: 'fail-events-push-tags.yml', profile: live });
     assert.ok(findings.some((f) => f.message.includes('tags')));
   });
 
   test('the message names the offending key', () => {
-    const findings = runRule({ dir: callerDir, name: 'fail-inputs-extra.yml', profile: pr2 });
+    const findings = runRule({ dir: callerDir, name: 'fail-inputs-extra.yml', profile: live });
     assert.ok(findings[0]?.message.includes('extra_key'));
   });
 });
@@ -185,7 +162,7 @@ suite('shared caller: allowed opt-in inputs', () => {
     'pass-opt-in-version-script-expression.yml'
   ]) {
     test(`${name} passes when the release workflow declares the input`, () => {
-      assert.deepEqual(runRule({ dir: callerDir, name, profile: pr1 }), []);
+      assert.deepEqual(runRule({ dir: callerDir, name, profile: live }), []);
     });
   }
 
@@ -193,7 +170,7 @@ suite('shared caller: allowed opt-in inputs', () => {
     const findings = runRule({
       dir: callerDir,
       name: 'fail-opt-in-version-script-string.yml',
-      profile: pr1
+      profile: live
     });
     assert.deepEqual(ruleIds(findings), ['caller/inputs']);
     assert.ok(findings[0]?.message.includes('version_script'));
@@ -204,7 +181,7 @@ suite('shared caller: allowed opt-in inputs', () => {
     'fail-opt-in-version-script-quoted-true.yml'
   ]) {
     test(`${name}: a quoted string is not a boolean`, () => {
-      const findings = runRule({ dir: callerDir, name, profile: pr1 });
+      const findings = runRule({ dir: callerDir, name, profile: live });
       assert.deepEqual(ruleIds(findings), ['caller/inputs']);
     });
   }
@@ -217,7 +194,7 @@ suite('shared caller: allowed opt-in inputs', () => {
     const text = base.replace('      version_script: true\n', `${yaml}\n`);
     assert.notEqual(text, base, 'the fixture line to replace moved');
     writeFileSync(join(dir, 'case.yml'), text);
-    return runRule({ dir, name: 'case.yml', profile: pr1 });
+    return runRule({ dir, name: 'case.yml', profile: live });
   };
 
   const rejectedValues: [string, string][] = [
@@ -248,7 +225,11 @@ suite('shared caller: allowed opt-in inputs', () => {
   });
 
   test('an unknown key still fails and the message lists the opt-ins', () => {
-    const findings = runRule({ dir: callerDir, name: 'fail-inputs-unknown-key.yml', profile: pr1 });
+    const findings = runRule({
+      dir: callerDir,
+      name: 'fail-inputs-unknown-key.yml',
+      profile: live
+    });
     assert.deepEqual(ruleIds(findings), ['caller/inputs']);
     assert.ok(findings[0]?.message.includes('foo'));
     assert.ok(findings[0]?.message.includes('Allowed opt-ins: version_script'));
@@ -257,7 +238,7 @@ suite('shared caller: allowed opt-in inputs', () => {
 
   test('the opt-in fails when the release workflow does not declare the input', () => {
     // Both committed shapes declare the input, so derive one that does not.
-    const undeclared: Profile = { ...pr1, optInWithKeys: [] };
+    const undeclared: Profile = { ...live, optInWithKeys: [] };
     const findings = runRule({
       dir: callerDir,
       name: 'pass-opt-in-version-script-true.yml',
