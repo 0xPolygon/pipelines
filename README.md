@@ -737,6 +737,96 @@ tooling dependencies run in CI too. A caller can narrow that with the `fail-on-s
 cooldown; minor and patch updates grouped, majors as separate PRs). The zizmor version (`version:` input) and the govulncheck version (`go install`) are
 pinned by hand and bumped deliberately.
 
+## Polygon Autofix (gh-aw + Pi + OpenRouter)
+
+`ai-platform-polygon-autofix.lock.yml` fixes pull requests the way the Claude autofix
+(`ai-platform-claude-autofix.yml`) does, on the same events: a
+changes-requested review (or `claude[bot]`'s "Changes needed:" review), a
+failed run of a named CI workflow, or a failed non-Actions check. It runs the
+Pi coding agent inside [GitHub Agentic Workflows](https://github.github.com/gh-aw/)
+(gh-aw) and reaches models through OpenRouter, so each repository picks its own
+model.
+
+The lock file is compiled from `ai-platform-polygon-autofix.md`. Edit the `.md`, then
+recompile with the gh-aw version pinned in
+`scripts/test-polygon-autofix-workflow.sh`; that test fails when the two
+disagree. Never edit the lock file by hand. Activation also checks the pinned
+version against gh-aw's list of blocked versions, and posts nothing on the PR
+when it stops a run. If every run stops in activation, the activation log says
+why: either the daily budget (`GH_AW_DEFAULT_MAX_DAILY_AI_CREDITS`, below) is
+spent, or gh-aw has blocked the pinned version. For a blocked version, pin a
+newer one and recompile.
+
+### What a consuming repository configures
+
+1. Copy `.github/workflows/ai-platform-polygon-autofix-trigger.yml`. Point `uses:` at
+   `0xPolygon/pipelines/.github/workflows/ai-platform-polygon-autofix.lock.yml@main` and
+   list the CI workflows to watch under `workflow_run.workflows`. Keep the job
+   id `polygon-autofix` (the workflow skips its own check runs by that name,
+   and the review dedupe finds earlier runs' agent jobs by it) and the job's
+   `if:` (its first line is always true outside this repo; the rest drops
+   approvals and passing checks before they queue).
+2. Add the `OPENROUTER_API_KEY` repository secret.
+3. Add the `GH_AW_CI_TRIGGER_TOKEN` repository secret: a fine-grained PAT,
+   ideally a machine user's, with Contents read and write on the repository.
+   GitHub starts no workflows for a push made with `GITHUB_TOKEN`, so without
+   this token the bot's fix commits get no CI: required checks stay missing
+   and a fix that still fails is never retried. With it, when a run pushes
+   exactly one commit (the prompt asks for one), gh-aw pushes an extra empty
+   commit, `ci: trigger checks`, with the token. CI on that commit runs as the
+   PAT's owner, who needs write access. A GitHub App installation token does
+   not work here: it expires after an hour. If the agent makes more than one
+   commit anyway, gh-aw pushes them all with the `[polygon-autofix]` tag, no
+   trigger commit follows, and each one counts toward `max_attempts`.
+4. Set `model` and `detection_model` to OpenRouter model IDs as
+   [openrouter.ai/models](https://openrouter.ai/models) lists them: an
+   open-weight model such as `moonshotai/kimi-k3`, an Anthropic model such as
+   `anthropic/claude-sonnet-4`, an OpenAI model, or any other model with tool
+   calling. The detection model reviews each patch before it is pushed and can
+   be smaller.
+5. Optional: set the budget variables at repository or organization level.
+   `-1` turns a budget off. Models missing from gh-aw's price table are charged
+   at 5 USD input and 25 USD output per million tokens against the budgets, so
+   a cheap model stops early rather than late.
+
+   | Variable | Limit | Default |
+   |----------|-------|---------|
+   | `GH_AW_DEFAULT_MAX_AI_CREDITS` | Agent, per run | `1000` (10 USD) |
+   | `GH_AW_DEFAULT_DETECTION_MAX_AI_CREDITS` | Detection, per run | `400` |
+   | `GH_AW_DEFAULT_MAX_DAILY_AI_CREDITS` | All runs of the workflow in the repository, per 24 hours; a run over it is blocked at activation | `5000` (50 USD) |
+
+6. Optional inputs: `max_attempts` (default 3), `max_turns` (default 60),
+   `allowed_bots` (default none). `claude[bot]`'s "Changes needed:" reviews
+   start a run only when `allowed_bots` lists `claude[bot]`.
+
+Do not enable it next to the Claude autofix in the same repository: both
+answer the same events.
+
+### How a run is contained
+
+| Job | Holds | Does |
+|-----|-------|------|
+| `resolve` | read token (including Actions runs), plus write on issues and PRs for the attempt-cap label | Decides whether to run: actor permission, open same-repo PR, not a dependency bot, not `sdlc/`, no `ai-needs-human` label, a failed check still on the head, attempt cap |
+| `agent` | read-only token, no model key | Pi in gh-aw's firewall sandbox. Network: OpenRouter through gh-aw's API proxy, which holds the key. Bash: read-only git plus commit |
+| `detection` | no write token | A second model checks the patch and comments for prompt injection, secret leaks and malicious code. A finding or an error stops the push |
+| `safe_outputs` | write token | Pushes signed commits, posts one comment, applies one label. Refuses a patch that touches `.github/` or another top-level dot-folder, `CODEOWNERS`, `README.md`, `AGENTS.md`, `CLAUDE.md` or a similar file in any directory, or a JavaScript, Go, Python, Ruby, JVM, .NET, Elixir, Haskell or Deno dependency manifest or lockfile. It does not refuse `Cargo.toml`, `Cargo.lock`, `foundry.toml`, `remappings.txt`, `pnpm-workspace.yaml` or a dot-file below the top level (gh-aw v1.4.8 cannot add names to its list): the prompt forbids them and `detection` is the only control that stops them |
+| `notify` | write on issues and PRs | On a failure or a refused push, comments and applies `ai-needs-human`, unless the PR head moved during the run |
+
+Runs for one pull request branch take turns: the trigger queues them
+(`queue: max`) instead of dropping pending ones. A review is fixed on the
+pull request's current head, so a review submitted during another run is
+handled after it, unless it was dismissed or the reviewer approved while it
+waited. It is also skipped when an earlier review run's agent started after
+the review was submitted, because that agent read every review. Runs that fix
+a failing check do not read reviews and do not count. A reviewer who is still
+not satisfied submits a new review. A check failure on a commit that is no
+longer the head is skipped; the new head gets its own checks.
+
+Every fix commit the workflow pushes ends in `[polygon-autofix]`; the empty
+`ci: trigger checks` commit has no tag and does not count. After
+`max_attempts` of them on one PR, or when the agent or `notify` applies
+`ai-needs-human`, the bot stops on that PR until a person removes the label.
+
 ## Shared org infrastructure workflows
 
 ### Current
