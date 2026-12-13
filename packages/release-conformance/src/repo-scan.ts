@@ -1010,15 +1010,16 @@ interface ScanEnvironment {
 }
 
 /** How many scripts deep a wrapper chain is read; a longer chain is treated as other code. */
-const MAX_SCRIPT_DEPTH = 8;
+export const MAX_SCRIPT_DEPTH = 8;
 
-const scriptKey = (ref: ScriptRef): string => `${ref.name}|${ref.dirs.join(',')}|${ref.wide}`;
+export const scriptKey = (ref: ScriptRef): string =>
+  `${ref.name}|${ref.dirs.join(',')}|${ref.wide}`;
 
 /**
  * A script called from the body of another script runs in that script's package: it inherits the
  * directories and the workspace-wide lookup the outer script was found through.
  */
-const nestedRef = ({ inner, outer }: { inner: ScriptRef; outer: ScriptRef }): ScriptRef => ({
+export const nestedRef = ({ inner, outer }: { inner: ScriptRef; outer: ScriptRef }): ScriptRef => ({
   ...inner,
   dirs: [...new Set([...inner.dirs, ...outer.dirs])],
   wide: inner.wide || outer.wide
@@ -1120,6 +1121,13 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
   const publishingScript = (ref: ScriptRef): boolean =>
     scriptIsPublish({ ref, depth: 0, stack: [] });
 
+  /**
+   * The verdict for a script at a depth, remembered so a workspace-wide run over many packages reads each
+   * script once per depth, not once per path to it. A script in a cycle is not only the publish on any path,
+   * so the remembered verdict does not depend on the stack it was first reached through.
+   */
+  const publishVerdicts = new Map<string, boolean>();
+
   const scriptIsPublish = ({
     ref,
     depth,
@@ -1129,10 +1137,29 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     depth: number;
     stack: string[];
   }): boolean => {
-    const { bodies } = env.reader.lookup(ref);
     const key = scriptKey(ref);
     // A cycle, or a chain deeper than the check reads, is not known to be only the publish.
     if (depth > MAX_SCRIPT_DEPTH || stack.includes(key)) return false;
+    const memo = `${key}@${depth}`;
+    const known = publishVerdicts.get(memo);
+    if (known !== undefined) return known;
+    const verdict = readScriptIsPublish({ ref, depth, stack, key });
+    publishVerdicts.set(memo, verdict);
+    return verdict;
+  };
+
+  const readScriptIsPublish = ({
+    ref,
+    depth,
+    stack,
+    key
+  }: {
+    ref: ScriptRef;
+    depth: number;
+    stack: string[];
+    key: string;
+  }): boolean => {
+    const { bodies } = env.reader.lookup(ref);
     const nestedStack = [...stack, key];
     // Only a job holding `id-token: write` reads past the first script; a token job keeps its one-level reading.
     const nested = (inner: ScriptRef): boolean =>
@@ -1146,6 +1173,12 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       bodies.length > 0 &&
       bodies.every((body) => {
         const inner = analyzeShell({ text: body, publishingScript: nested });
+        // A registry runner in a script reached through another script is code in an OIDC job, whatever it
+        // runs: the publish a wrapper reaches must not be one that fetches its tool at run time.
+        if (depth > 0 && idToken && inner.runnerSites.length > 0) {
+          runsCode = true;
+          return false;
+        }
         // The exact self-upgrade in a script body is code once the job holds registry text, as in a `run:` line.
         for (const upgrade of inner.npmUpgrades)
           if (!upgrade.allowed || touchesRegistry) blockedUpgrades.push(upgrade.command);
@@ -1222,6 +1255,9 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     for (const ref of facts.scripts) followScript({ ref, depth: 0, stack: [] });
   };
 
+  /** The shallowest depth each script was already read at, by script key. */
+  const followedAt = new Map<string, number>();
+
   /**
    * Reads a script's bodies for a publish and follows the scripts they call through the same reader, so a
    * wrapper (`"release": "npm run inner"`) is judged by what its inner script does. Only a job holding
@@ -1241,12 +1277,12 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     outer?: ScriptRef;
   }): void => {
     if (depth > 0 && !idToken) return;
+    const key = scriptKey(ref);
     const found = env.reader.lookup(ref);
     if (!found.defined && ref.optional !== true) {
       unresolved.add(ref.name);
       if (outer !== undefined && idToken) wordPublish = true;
     }
-    const key = scriptKey(ref);
     if (depth >= MAX_SCRIPT_DEPTH || stack.includes(key)) {
       if (found.bodies.length > 0) {
         tooDeep = true;
@@ -1254,6 +1290,11 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       }
       return;
     }
+    // Every effect below is a flag that only ever turns on, so a script already read at this depth or
+    // shallower adds nothing: this bounds a workspace-wide run to one reading per script and depth.
+    const seenAt = followedAt.get(key);
+    if (seenAt !== undefined && seenAt <= depth) return;
+    followedAt.set(key, depth);
     for (const body of found.bodies) {
       const inner = analyzeShell({ text: body });
       if (inner.livePublishes) livePublish = true;
