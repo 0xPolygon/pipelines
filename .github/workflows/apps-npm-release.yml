@@ -836,18 +836,22 @@ jobs:
             exit 1
           fi
 
-      # Credentials stay persisted here on purpose. `changeset version` finds the
-      # commit that added each changeset through @changesets/git, which deepens
-      # a shallow clone with `git fetch --deepen=50` in a loop that ignores the
-      # fetch's exit code: on a private or internal caller an unauthenticated
-      # fetch fails forever and the job hangs to its timeout (polygon-websites
-      # hit this, 0xPolygon/polygon-websites#497). The persisted token is this
-      # job's read-only github.token (contents: read, pull-requests: read), not
-      # the release bot; the release job's changesets/action authenticates its
-      # own deepen through ~/.netrc.
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1 # zizmor: ignore[artipacked]
+      # Credentials are not persisted into .git/config: every later step,
+      # including the install and the publish, would otherwise be able to read
+      # the token from disk. `changeset version` finds the commit that added
+      # each changeset through @changesets/git, which deepens a shallow clone
+      # with `git fetch --deepen=50` in a loop that ignores the fetch's exit
+      # code: on a private or internal caller an unauthenticated fetch fails
+      # forever and the job hangs to its timeout. So the two steps that fetch
+      # ("Check git can fetch" and "Version snapshot") are each given git auth
+      # for their own process only. The token is this job's read-only
+      # github.token (contents: read, pull-requests: read), not the release
+      # bot; the release job's changesets/action authenticates its own deepen
+      # through ~/.netrc.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061 # v4.2.0
 
@@ -869,8 +873,23 @@ jobs:
 
       # One authenticated deepen first, so broken git auth fails in seconds
       # instead of spinning changesets' deepen loop to the timeout.
+      # The auth header is a base64 of `x-access-token:<token>`, which a
+      # workflow expression cannot form, so each fetching step builds it in
+      # its own shell and hands it to git through GIT_CONFIG_* environment
+      # variables. Nothing is written to a file or to $GITHUB_ENV, so the
+      # install and publish steps never see it.
       - name: Check git can fetch (changesets deepens this shallow clone)
-        run: git fetch --deepen=1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0='http.https://github.com/.extraheader'
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+          git fetch --deepen=1
 
       - name: Version snapshot
         # Bumps versions on the runner only — never committed.
@@ -888,7 +907,14 @@ jobs:
           # directly and must set it too.
           GITHUB_TOKEN: ${{ github.token }}
         shell: bash
-        run: pnpm exec changeset version --snapshot "$SNAPSHOT_TAG"
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0='http.https://github.com/.extraheader'
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+          pnpm exec changeset version --snapshot "$SNAPSHOT_TAG"
 
       - name: Publish snapshot
         # `--snapshot` is intentionally NOT passed to `changeset publish`:
