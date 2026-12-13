@@ -289,7 +289,13 @@ const snapInstall = snap.filter((st) => /pnpm install/.test(String(st.run ?? '')
 const snapPublish = snap.filter((st) => /changeset publish/.test(String(st.run ?? '')));
 check('snapshot: exactly one install and one publish step, neither carrying git auth or the job token', snapInstall.length === 1 && snapPublish.length === 1 && ![...snapInstall, ...snapPublish].some(gitAuth), json([snapInstall.length, snapPublish.length]));
 check('snapshot: no job-level env and no step writes the token to GITHUB_ENV or a git config file', !('env' in (jobs.snapshot ?? {})) && !snap.some((st) => /GITHUB_ENV|git config|\.netrc|credential\./.test(String(st.run ?? ''))));
-check('no job-level or step-level env in build and publish',['build', 'publish'].every((n) => !('env' in (jobs[n] ?? {})) && (jobs[n]?.steps ?? []).every((st) => !('env' in st))));
+// The token or the header built from it may not leave the step's own process
+// by any other route: the step output and state files, or a redirect or tee of
+// the token variables into a file (a later step could read it back).
+const tokenVar = String.raw`\$\{?(?:auth|GITHUB_TOKEN|GIT_CONFIG_VALUE_0)\b`;
+const writesToken = (run) => /GITHUB_OUTPUT|GITHUB_STATE/.test(run) || new RegExp(`(?:>|\\btee\\b)[^\\n]*${tokenVar}|${tokenVar}[^\\n]*(?:>|\\btee\\b)`).test(run);
+check('snapshot: no step writes the token to GITHUB_OUTPUT or GITHUB_STATE, or redirects or tees it into a file', !snap.some((st) => writesToken(String(st.run ?? ''))));
+check('no job-level or step-level env in build and publish', ['build', 'publish'].every((n) => !('env' in (jobs[n] ?? {})) && (jobs[n]?.steps ?? []).every((st) => !('env' in st))));
 
 // Guard: first release-guard step precedes anything that mints a token or publishes.
 for (const name of ['version', 'collect-tags', 'attest', 'publish', 'finalize']) {
