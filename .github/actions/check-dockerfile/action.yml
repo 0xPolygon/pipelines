@@ -44,6 +44,8 @@ runs:
     # against `github.ref` is equivalent for the lookup and avoids treating
     # `inputs.tag` as a checkout ref (CodeQL `actions/untrusted-checkout`).
     - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      with:
+        persist-credentials: false
 
     - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061 # v4.2.0
 

@@ -55,7 +55,10 @@ Called via `uses: 0xPolygon/pipelines/.github/actions/<name>@<40-hex-sha> # main
 `github-actions` updates keep current (monthly, grouped). A fix to a composite
 action reaches consumers at their next bump; an urgent fix is a coordinated bump. Composite actions run in the calling job's
 environment — they inherit the job's `env:` block, runners, and file
-system state automatically.
+system state automatically. The checkout inside `actions/ci`, `actions/docker-test`
+and `actions/check-dockerfile` sets `persist-credentials: false`, so it leaves no git
+credential on disk for later steps; a step that needs git authentication has to be given a
+token explicitly.
 
 | Action | Purpose | Has compiled dist? |
 |--------|---------|-------------------|
