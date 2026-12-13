@@ -58,7 +58,7 @@ environment — they inherit the job's `env:` block, runners, and file
 system state automatically. The checkout inside `actions/ci`, `actions/docker-test`
 and `actions/check-dockerfile` sets `persist-credentials: false`, so it leaves no git
 credential on disk for later steps; a step that needs git authentication has to be given a
-token explicitly.
+token explicitly. One workflow keeps the checkout credential as a named exception: that job's action needs it for its first fetch.
 
 | Action | Purpose | Has compiled dist? |
 |--------|---------|-------------------|

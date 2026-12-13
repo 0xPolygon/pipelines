@@ -4,15 +4,21 @@
 # job's GitHub token in the git configuration for every later step to read, and
 # every consumer inherits that through the composites and the canonical trigger
 # files. A step that needs git authentication is given a token of its own
-# instead (claude-code-action configures its own; the dist rebuild commits
-# through the API with GITHUB_TOKEN in that step's env).
+# instead (the dist rebuild commits through the API with GITHUB_TOKEN in that
+# step's env).
 #
-# Scanned: every composite action under .github/actions and every
-# .github/workflows/apps-*.yml. Files owned by other teams are out of scope.
-# The one exception is the checkout in apps-npm-release.yml that carries
-# `# zizmor: ignore[artipacked]`; it is owned and tracked separately, and it is
-# matched by file and by that comment on that step's `uses:` line, so any other
-# checkout without the key fails.
+# Scanned: every composite action (action.yml or action.yaml) under
+# .github/actions and every .github/workflows/apps-*.yml. Files owned by other
+# teams are out of scope.
+#
+# Exactly two jobs are excepted, each matched by file and job id (EXCEPTIONS
+# below), and each may hold at most one checkout without the key:
+#   - apps-npm-release.yml, job snapshot: owned and tracked separately.
+#   - apps-claude.yml, job claude: this job's action needs the checkout
+#     credential for its first fetch. Review by 2027-03-13 and at every
+#     claude-code-action version bump.
+# Any other checkout without the key fails, including one in another job of
+# those two files.
 #
 # Usage: bash scripts/test-persist-credentials.sh [repo-root]
 # Requires: bash, node, and the repo's devDependencies installed
@@ -53,15 +59,19 @@ const out = [];
 const check = (desc, ok, detail = '') =>
   out.push(`${ok ? 'PASS' : 'FAIL'}: ${desc}${ok || !detail ? '' : ` (${detail})`}`);
 
-const EXEMPT_FILE = 'apps-npm-release.yml';
-const EXEMPT_MARKER = /zizmor: ignore\[artipacked\]/;
+const EXCEPTIONS = [
+  { file: 'apps-npm-release.yml', job: 'snapshot' },
+  { file: 'apps-claude.yml', job: 'claude' }
+];
 
 const compositeFiles = [];
 const actionsDir = path.join(root, '.github', 'actions');
 if (fs.existsSync(actionsDir)) {
   for (const d of fs.readdirSync(actionsDir).sort()) {
-    const f = path.join(actionsDir, d, 'action.yml');
-    if (fs.existsSync(f)) compositeFiles.push(f);
+    for (const name of ['action.yml', 'action.yaml']) {
+      const f = path.join(actionsDir, d, name);
+      if (fs.existsSync(f)) compositeFiles.push(f);
+    }
   }
 }
 const workflowsDir = path.join(root, '.github', 'workflows');
@@ -73,18 +83,18 @@ const workflowFiles = fs.existsSync(workflowsDir)
       .map((n) => path.join(workflowsDir, n))
   : [];
 
-// Every step node of a file, with a label for the report.
+// Every step node of a file as [jobId or null, label for the report, step].
 const stepsOf = (file, doc) => {
   const found = [];
   const seqItems = (node) => (YAML.isSeq(node) ? node.items : []);
   const runs = doc.getIn(['runs', 'steps'], true);
-  seqItems(runs).forEach((s, i) => found.push([`steps[${i}]`, s]));
+  seqItems(runs).forEach((s, i) => found.push([null, `steps[${i}]`, s]));
   const jobs = doc.get('jobs', true);
   if (YAML.isMap(jobs)) {
     for (const job of jobs.items) {
       const jobId = String(job.key);
       seqItems(job.value?.get?.('steps', true)).forEach((s, i) =>
-        found.push([`${jobId}.steps[${i}]`, s])
+        found.push([jobId, `${jobId}.steps[${i}]`, s])
       );
     }
   }
@@ -92,14 +102,13 @@ const stepsOf = (file, doc) => {
 };
 
 let checkoutCount = 0;
-let exempted = 0;
+const exempted = new Map();
 for (const file of [...compositeFiles, ...workflowFiles]) {
   const rel = path.relative(root, file);
   const doc = YAML.parseDocument(fs.readFileSync(file, 'utf8'));
-  for (const [label, step] of stepsOf(file, doc)) {
+  for (const [jobId, label, step] of stepsOf(file, doc)) {
     if (!YAML.isMap(step)) continue;
-    const usesNode = step.get('uses', true);
-    const uses = usesNode?.value;
+    const uses = step.get('uses', true)?.value;
     if (typeof uses !== 'string' || !uses.startsWith('actions/checkout@')) continue;
     checkoutCount += 1;
     const persist = step.get('with', true)?.get?.('persist-credentials');
@@ -107,11 +116,11 @@ for (const file of [...compositeFiles, ...workflowFiles]) {
     if (ok) {
       check(`${rel} ${label} sets persist-credentials: false`, true);
     } else if (
-      path.basename(file) === EXEMPT_FILE &&
-      EXEMPT_MARKER.test(usesNode.comment ?? '')
+      EXCEPTIONS.some((e) => e.file === path.basename(file) && e.job === jobId)
     ) {
-      exempted += 1;
-      check(`${rel} ${label} is the named zizmor artipacked exception`, true);
+      const key = `${path.basename(file)}:${jobId}`;
+      exempted.set(key, (exempted.get(key) ?? 0) + 1);
+      check(`${rel} ${label} is a named exception (file and job id)`, true);
     } else {
       check(`${rel} ${label} sets persist-credentials: false`, false, `got ${String(persist)}`);
     }
@@ -121,7 +130,7 @@ for (const file of [...compositeFiles, ...workflowFiles]) {
 check('composite actions were found', compositeFiles.length > 0);
 check('apps-*.yml workflows were found', workflowFiles.length > 0);
 check('checkouts were found', checkoutCount > 0, String(checkoutCount));
-check('at most one named exception is used', exempted <= 1, String(exempted));
+for (const [key, n] of exempted) check(`exception ${key} holds at most one keyless checkout`, n <= 1, String(n));
 
 console.log(out.join('\n'));
 NODE
