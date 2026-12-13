@@ -12173,6 +12173,18 @@ const referencesInput = ({ step, name }) => {
     const pattern = new RegExp(`\\binputs\\s*(?:\\.\\s*${escaped}\\b|\\[\\s*['"]${escaped}['"]\\s*\\])|toJSON\\s*\\(\\s*inputs\\s*\\)`);
     return [step.run ?? '', ...Object.values(step.env), ...Object.values(step.with)].some((text) => pattern.test(text));
 };
+/** How many scripts deep a wrapper chain is read; a longer chain is treated as other code. */
+const MAX_SCRIPT_DEPTH = 8;
+const scriptKey = (ref) => `${ref.name}|${ref.dirs.join(',')}|${ref.wide}`;
+/**
+ * A script called from the body of another script runs in that script's package: it inherits the
+ * directories and the workspace-wide lookup the outer script was found through.
+ */
+const nestedRef = ({ inner, outer }) => ({
+    ...inner,
+    dirs: [...new Set([...inner.dirs, ...outer.dirs])],
+    wide: inner.wide || outer.wide
+});
 const scanJob = ({ job, env }) => {
     const runs = [];
     /** A publish that is not only a dry run; text that names a publish with no dry-run flag counts as live. */
@@ -12249,12 +12261,26 @@ const scanJob = ({ job, env }) => {
         }
     };
     // A script is "the publish" only when every body of that name is nothing but a publish (plus inert
-    // commands); a nested script name or any other command in the body is other code and fails closed.
-    const publishingScript = (ref) => {
+    // commands) or a call to scripts that are themselves only the publish; any other command in the body is
+    // other code and fails closed.
+    const publishingScript = (ref) => scriptIsPublish({ ref, depth: 0, stack: [] });
+    const scriptIsPublish = ({ ref, depth, stack }) => {
         const { bodies } = env.reader.lookup(ref);
+        const key = scriptKey(ref);
+        // A cycle, or a chain deeper than the check reads, is not known to be only the publish.
+        if (depth > MAX_SCRIPT_DEPTH || stack.includes(key))
+            return false;
+        const nestedStack = [...stack, key];
+        // Only a job holding `id-token: write` reads past the first script; a token job keeps its one-level reading.
+        const nested = (inner) => idToken &&
+            scriptIsPublish({
+                ref: nestedRef({ inner, outer: ref }),
+                depth: depth + 1,
+                stack: nestedStack
+            });
         const isPublish = bodies.length > 0 &&
             bodies.every((body) => {
-                const inner = shell_commands_analyzeShell({ text: body });
+                const inner = shell_commands_analyzeShell({ text: body, publishingScript: nested });
                 // The exact self-upgrade in a script body is code once the job holds registry text, as in a `run:` line.
                 for (const upgrade of inner.npmUpgrades)
                     if (!upgrade.allowed || touchesRegistry)
@@ -12265,7 +12291,8 @@ const scanJob = ({ job, env }) => {
                 }
                 // In an OIDC job a confined install beside the publish is code, as on a `run:` line (the token rule
                 // allows it on purpose), so the body is judged by the job's own standard.
-                return inner.publishes && !inner.runsOtherCode && !(idToken && inner.runsCode);
+                const publishes = inner.publishes || (inner.scripts.length > 0 && inner.scripts.every(nested));
+                return publishes && !inner.runsOtherCode && !(idToken && inner.runsCode);
             });
         // `id-token: write` is a publish credential like a token, so a script that is more than the publish
         // (or cannot be read) is code in that job, as the same text on a `run:` line would be. The token rules
@@ -12323,24 +12350,53 @@ const scanJob = ({ job, env }) => {
         for (const upgrade of facts.npmUpgrades)
             if (!upgrade.allowed || touchesRegistry)
                 blockedUpgrades.push(upgrade.command);
-        for (const ref of facts.scripts) {
-            const found = env.reader.lookup(ref);
-            if (!found.defined && ref.optional !== true)
-                unresolved.add(ref.name);
-            // One level only: the script body itself must hold an explicit publish command.
-            for (const body of found.bodies) {
-                const inner = shell_commands_analyzeShell({ text: body });
-                if (inner.livePublishes)
-                    livePublish = true;
-                noteText({
-                    text: body,
-                    baseDirs: [],
-                    lookup: false,
-                    dry: inner.publishes && !inner.livePublishes
-                });
-                if (inner.tooDeep)
-                    tooDeep = true;
+        for (const ref of facts.scripts)
+            followScript({ ref, depth: 0, stack: [] });
+    };
+    /**
+     * Reads a script's bodies for a publish and follows the scripts they call through the same reader, so a
+     * wrapper (`"release": "npm run inner"`) is judged by what its inner script does. Only a job holding
+     * `id-token: write` reads past the first script; a token job keeps its one-level reading. A script a body
+     * calls that no package.json defines is a possible publish there (fail closed); a cycle or a chain deeper
+     * than `MAX_SCRIPT_DEPTH` counts as a command nested too deeply.
+     */
+    const followScript = ({ ref, depth, stack, outer }) => {
+        if (depth > 0 && !idToken)
+            return;
+        const found = env.reader.lookup(ref);
+        if (!found.defined && ref.optional !== true) {
+            unresolved.add(ref.name);
+            if (outer !== undefined && idToken)
+                wordPublish = true;
+        }
+        const key = scriptKey(ref);
+        if (depth >= MAX_SCRIPT_DEPTH || stack.includes(key)) {
+            if (found.bodies.length > 0) {
+                tooDeep = true;
+                if (idToken)
+                    wordPublish = true;
             }
+            return;
+        }
+        for (const body of found.bodies) {
+            const inner = shell_commands_analyzeShell({ text: body });
+            if (inner.livePublishes)
+                livePublish = true;
+            noteText({
+                text: body,
+                baseDirs: [],
+                lookup: false,
+                dry: inner.publishes && !inner.livePublishes
+            });
+            if (inner.tooDeep)
+                tooDeep = true;
+            for (const next of inner.scripts)
+                followScript({
+                    ref: nestedRef({ inner: next, outer: ref }),
+                    depth: depth + 1,
+                    stack: [...stack, key],
+                    outer: ref
+                });
         }
     };
     const readInput = (value, baseDirs) => {
