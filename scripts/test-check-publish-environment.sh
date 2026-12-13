@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests scripts/check-publish-environment.sh against fixture JSON. GH_BIN
-# points at a stub that prints a fixture (or fails like a 404), so nothing
+# points at a stub that prints a fixture (or fails like a 404/403/500), so nothing
 # touches the network.
 #
 # Usage: bash scripts/test-check-publish-environment.sh
@@ -22,10 +22,11 @@ case "$path" in
   */environments/*) f="$FIXTURE_DIR/environment.json" ;;
   *) f="$FIXTURE_DIR/repo.json" ;;
 esac
-if [ "$(cat "$f")" = "404" ]; then
-  echo "gh: Not Found (HTTP 404)" >&2
-  exit 1
-fi
+case "$(cat "$f")" in
+  404) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+  403) echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1 ;;
+  500) echo "gh: Internal Server Error (HTTP 500)" >&2; exit 1 ;;
+esac
 cat "$f"
 STUB
 chmod +x "$WORK/gh"
@@ -78,7 +79,10 @@ run_case 'admin bypass on fails' 1 'FAIL.*can_admins_bypass' "$(env_json true tr
 run_case 'no reviewers fails' 1 'FAIL.*at least one reviewer' "$(env_json false true '[]' "$POLICY")"
 run_case 'self-review allowed fails' 1 'FAIL.*prevent_self_review' "$(env_json false false "$ONE" "$POLICY")"
 run_case 'no branch policy fails' 1 'FAIL.*no deployment branch policy' "$(env_json false true "$ONE" null)"
-run_case 'missing environment (404) fails' 1 'does not exist' 404
+run_case 'missing environment (404) fails' 1 'FAIL.*environment does not exist.*grant .actions: read.' 404
+run_case '404 names both causes and both fixes' 1 'create it and protect it.*grant .actions: read. on the job that calls' 404
+run_case 'forbidden (403) fails with the same two causes' 1 'FAIL.*\(1\) the environment does not exist.*\(2\) the token cannot read it' 403
+run_case 'another API error (500) fails and is reported' 1 'FAIL could not read environment.*HTTP 500' 500
 run_case 'extra branch fails' 1 'FAIL.*not exactly the default' "$GOOD" '[{"name":"main","type":"branch"},{"name":"release","type":"branch"}]'
 run_case 'wildcard pattern fails' 1 'FAIL.*not exactly the default' "$GOOD" '[{"name":"ma*","type":"branch"}]'
 run_case 'tag policy fails' 1 'FAIL.*not exactly the default' "$GOOD" '[{"name":"main","type":"tag"}]'

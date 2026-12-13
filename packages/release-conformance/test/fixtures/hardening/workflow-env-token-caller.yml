@@ -13,6 +13,7 @@ jobs:
       pull-requests: write
       id-token: write
       attestations: write
+      actions: read
     uses: 0xPolygon/pipelines/.github/workflows/apps-npm-release.yml@main
     secrets:
       CHANGESET_RELEASE_BOT_APP_ID: ${{ secrets.CHANGESET_RELEASE_BOT_APP_ID }}
