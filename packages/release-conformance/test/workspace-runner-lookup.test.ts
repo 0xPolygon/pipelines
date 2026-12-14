@@ -98,7 +98,6 @@ void describe('N3: workspace runners resolve against the packages they reach', (
 
   for (const command of [
     'yarn workspace web run nope',
-    'yarn workspace web nope',
     'lerna run nope',
     'npm run nope -w web',
     'npm run nope --workspaces'

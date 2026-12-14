@@ -34,6 +34,8 @@ export interface ScriptLookup {
    * Also false for a `--filter` selector the check cannot resolve (an expression, or a dependency graph).
    */
   exact: boolean;
+  /** True when the only limit is where the command ran (`ref.unplaced`): every directory it names was read. */
+  onlyUnplaced: boolean;
   /** The limit that made the lookup inexact, in words; set exactly when `exact` is false. */
   why?: string;
 }
@@ -376,6 +378,8 @@ export const createScriptReader = (root: string): ScriptReader => {
     const dirs = new Set<string>();
     /** Why an absent script is not known to be absent: the first limit the lookup ran into. */
     let why = ref.unplaced;
+    /** Set when the lookup ran into a limit of its own, apart from where the command ran (`ref.unplaced`). */
+    let ownLimit = false;
     let walked = false;
     const walkAll = (): void => {
       walked = true;
@@ -386,6 +390,7 @@ export const createScriptReader = (root: string): ScriptReader => {
       const selected = selectedDirs(ref);
       for (const dir of selected.dirs) dirs.add(dir);
       why ??= selected.why;
+      if (selected.why !== undefined) ownLimit = true;
       // A selection the check cannot list, or one that names no package it can see, reads every package: a
       // script defined anywhere still counts, so a publish behind an unmatched selector is not hidden.
       if (selected.why !== undefined || selected.dirs.length === 0) walkAll();
@@ -418,19 +423,26 @@ export const createScriptReader = (root: string): ScriptReader => {
       }
     }
     for (const dir of ref.dirs) {
-      if (relativeDirectory(dir) === undefined)
+      if (relativeDirectory(dir) === undefined) {
         why ??= 'a directory built at run time, or outside the repository';
-      else if (!PLAIN_PATH.test(dir))
+        ownLimit = true;
+      } else if (!PLAIN_PATH.test(dir)) {
         why ??= 'a directory name the check does not read as a plain path';
+        ownLimit = true;
+      }
     }
     // A walk that stopped at its limit cannot say a script is absent from every package.
-    if (walked && walkCut) why ??= WALK_LIMIT;
+    if (walked && walkCut) {
+      why ??= WALK_LIMIT;
+      ownLimit = true;
+    }
     return {
       defined,
       bodies,
       bodyDirs,
       primary,
       exact: why === undefined,
+      onlyUnplaced: ref.unplaced !== undefined && !ownLimit,
       ...(why === undefined ? {} : { why })
     };
   };

@@ -171,7 +171,6 @@ void describe('B3: where a cd leads', () => {
     ['a home directory', 'cd ~/app && npm run bundle'],
     ['cd -', 'cd apps/web\ncd -\nnpm run bundle'],
     ['a path above the repository', 'cd .. && npm run bundle'],
-    ['a cd in a condition', 'if cd apps/web; then npm run bundle; fi'],
     ['a popd with nothing pushed', 'popd\nnpm run bundle']
   ] as const) {
     void it(`is a notice for ${label}`, () => {
@@ -186,6 +185,18 @@ void describe('B3: where a cd leads', () => {
       );
     });
   }
+
+  void it('is a notice for a cd in a condition, with its own reason', () => {
+    const findings = findingsOf({
+      [WF]: workflow({ steps: run('if cd apps/web; then npm run bundle; fi') }),
+      ...apps({ test: 'echo' })
+    });
+    assert.ok(!fires(findings));
+    assert.equal(
+      couldNotResolve(findings),
+      'could not resolve bundle: a cd in a condition or loop, which may not have run'
+    );
+  });
 });
 
 void describe('B4: a package beyond the walk limits is not resolvable', () => {

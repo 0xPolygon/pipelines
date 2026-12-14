@@ -1265,8 +1265,25 @@ const classifyManagerWords = ({
     // `yarn workspace <package> <script>` and `yarn workspace <package> run <script>` run in that package.
     const script = third === 'run' ? words[3] : third;
     if (script !== undefined) {
-      facts.scripts.push({ name: script, dirs: where, wide: true, filters: [unquote(second)] });
+      // Without `run` the word may be a package binary (`yarn workspace infra cdk deploy`), as with `yarn <word>`.
+      const bare = third !== 'run';
+      facts.scripts.push({
+        name: script,
+        dirs: where,
+        wide: true,
+        filters: [unquote(second)],
+        ...(bare ? { bare } : {})
+      });
       facts.runsCode = CODE_SCRIPTS.test(script);
+      if (bare) {
+        const ran = classify({ words: words.slice(2), dirs: where, depth: depth + 1 });
+        if (ran.publishes) facts.publishes = true;
+        facts.registryRunners.push(...ran.registryRunners);
+        if (ran.tooDeep) {
+          facts.tooDeep = true;
+          facts.runsCode = true;
+        }
+      }
     }
     return facts;
   }
@@ -1812,10 +1829,16 @@ export const analyzeShell = ({
   publishingScript,
   unplacedWhy,
   alsoDirs,
-  workspaceIsRoot = true
+  workspaceIsRoot = true,
+  foreignDirs = []
 }: {
   text: string;
   baseDirs?: string[];
+  /**
+   * Directories, relative to this repository's root, where the job checked out another repository. Its
+   * package.json files are not in this tree, so a command that moves into one cannot be looked up exactly.
+   */
+  foreignDirs?: string[];
   /** Set when the directory the text starts in is already not known exactly: every script it names inherits the reason. */
   unplacedWhy?: string;
   /** Directories an enclosing text may have run this one in, read for a publish while `unplacedWhy` is set. */
@@ -1862,7 +1885,7 @@ export const analyzeShell = ({
     const { words, prefixed } = commandWords(segment);
     if (words.length === 0) return;
     if (words[0] === 'cd' || words[0] === 'pushd' || words[0] === 'popd') {
-      const next = changeDirectory({ words, segment, where, workspaceIsRoot });
+      const next = changeDirectory({ words, segment, where, workspaceIsRoot, foreignDirs });
       for (const dir of next.literals) seen.add(dir);
       const [written] = next.literals;
       if (written !== undefined) lastWritten = written;
@@ -1888,6 +1911,10 @@ export const analyzeShell = ({
     const head = (words[0] ?? '').replace(/\(\)?$/, '');
     if (functions.has(head)) return;
     const found = classify({ words, dirs });
+    // A directory flag (`--prefix`, `-C`, `--dir`, `--cwd`) that points into another repository's checkout.
+    for (const script of found.scripts)
+      if (script.dirs.some((dir) => isForeignDirectory({ dir, foreignDirs })))
+        script.unplaced ??= FOREIGN_CHECKOUT;
     // A directory the check cannot follow must never read less than a plain `cd` would: the literal targets,
     // the step's own directory and the root are all read for a publish, and only the notice stays inexact.
     if (whereWhy !== undefined)
@@ -1930,6 +1957,7 @@ export const analyzeShell = ({
             prose: false,
             depth: depth + 1,
             workspaceIsRoot,
+            foreignDirs,
             ...(whereWhy === undefined ? {} : { unplacedWhy: whereWhy, alsoDirs: [...seen] })
           })
         );
@@ -1953,7 +1981,25 @@ export const analyzeShell = ({
 /** A marker segment that stands for the closing parenthesis of a subshell. */
 const SUBSHELL_END = '\u0000)';
 
-const CD_UNKNOWN = 'a cd the check cannot follow exactly';
+/** A `cd` whose target is not a plain path (`cd -`, `cd "$DIR"`, no argument): every candidate directory is still read. */
+export const CD_UNKNOWN = 'a cd the check cannot follow exactly';
+/** A `cd` in a condition or loop: it may not have run, so an inner script's absence is not judged from the directories read. */
+const CD_CONDITIONAL = 'a cd in a condition or loop, which may not have run';
+const FOREIGN_CHECKOUT = "another repository's checkout";
+
+/** True when `dir` is, or lies under, a directory where the job checked out another repository. */
+const isForeignDirectory = ({
+  dir,
+  foreignDirs
+}: {
+  dir: string;
+  foreignDirs: string[];
+}): boolean => {
+  if (foreignDirs.length === 0) return false;
+  const rooted = WORKSPACE_ROOT.exec(dir);
+  const normal = posix.normalize(rooted === null ? dir : (rooted[1] ?? '.'));
+  return foreignDirs.some((foreign) => normal === foreign || normal.startsWith(`${foreign}/`));
+};
 /** A command that only runs when an earlier one succeeded or a loop body: a `cd` there may or may not have happened. */
 const CONDITIONAL_HEADS = new Set(['if', 'elif', 'then', 'else', 'do', 'while', 'until']);
 
@@ -1966,12 +2012,14 @@ const changeDirectory = ({
   words,
   segment,
   where,
-  workspaceIsRoot
+  workspaceIsRoot,
+  foreignDirs
 }: {
   words: string[];
   segment: string;
   where: string[];
   workspaceIsRoot: boolean;
+  foreignDirs: string[];
 }): {
   where?: string[];
   why?: string;
@@ -2004,8 +2052,11 @@ const changeDirectory = ({
   if (composed.some((dir) => dir === '..' || dir.startsWith('../')))
     return { why: CD_UNKNOWN, literals: [] };
   const literals = [...new Set([posix.normalize(plain), ...composed])];
+  // Another repository's package.json files are not in this tree: the directory is entered but never looked up.
+  if (composed.some((dir) => isForeignDirectory({ dir, foreignDirs })))
+    return { why: FOREIGN_CHECKOUT, literals };
   // A `cd` in a condition or loop may or may not have happened: its target is read, but not followed.
-  if (conditional) return { why: CD_UNKNOWN, literals };
+  if (conditional) return { why: CD_CONDITIONAL, literals };
   return { where: composed, literals, ...(rooted === null ? {} : { reset: true }) };
 };
 

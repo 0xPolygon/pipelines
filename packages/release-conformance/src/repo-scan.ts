@@ -27,6 +27,7 @@ import { createScriptReader } from './package-scripts.ts';
 import { linkedParent, readRegularFile } from './safe-read.ts';
 import { blankSearchPatterns } from './search-patterns.ts';
 import {
+  CD_UNKNOWN,
   analyzeShell,
   isPublishWord,
   publishWordTest,
@@ -1066,6 +1067,20 @@ const checkoutsOf = ({ job, repository }: { job: JobModel; repository: string })
       };
     });
 
+/**
+ * Where the job put checkouts of other repositories, relative to this repository's root, so a `cd` or a
+ * directory flag that lands under one is known to leave this repository's package.json files behind.
+ */
+const foreignDirsOf = (checkouts: Checkout[]): string[] => {
+  const roots = new Set(checkouts.filter((checkout) => checkout.own).map((c) => c.path));
+  const [root = ''] = roots.size === 1 ? roots : [];
+  return checkouts.flatMap(({ own, path }) => {
+    if (own || path === undefined || path === '') return [];
+    if (root === '') return [path];
+    return path.startsWith(`${root}/`) ? [path.slice(root.length + 1)] : [];
+  });
+};
+
 const underPath = ({ dir, path }: { dir: string | undefined; path: string }): boolean =>
   dir !== undefined && path !== '' && (dir === path || dir.startsWith(`${path}/`));
 
@@ -1408,10 +1423,13 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     baseDirs,
     actionPathVars,
     unplacedWhy,
-    workspaceIsRoot
+    workspaceIsRoot,
+    foreignDirs
   }: {
     text: string;
     baseDirs: string[];
+    /** Where the job checked out another repository, relative to this repository's root. */
+    foreignDirs: string[];
     actionPathVars?: string[];
     /** Why the step's directory is not known exactly; unset when it is, so an absent script is really absent. */
     unplacedWhy?: string;
@@ -1423,6 +1441,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       text,
       baseDirs,
       workspaceIsRoot,
+      foreignDirs,
       ...(actionPathVars === undefined ? {} : { actionPathVars }),
       ...(unplacedWhy === undefined ? {} : { unplacedWhy }),
       publishingScript
@@ -1469,11 +1488,32 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     // `--if-present` on a script an outer script calls: an absent script runs nothing, but only when the
     // lookup that found it absent is exact. Where it could not look everywhere, the call may still reach a
     // script that publishes, so it is read as an unknown word, as it was before `--if-present` was honoured.
-    if (!found.defined && ref.ifPresent === true && outer !== undefined && idToken && !found.exact)
+    // The one exception is a `cd` the check cannot follow (`cd -`, `cd "$DIR"`) as the only limit: the
+    // script is then absent from every directory the command could have run in that the check read, so the
+    // call is named in a notice with that reason instead (the same call at a followed directory is one too).
+    const unfollowedCdOnly =
+      outer !== undefined &&
+      idToken &&
+      !found.defined &&
+      found.onlyUnplaced &&
+      ref.unplaced === CD_UNKNOWN;
+    if (unfollowedCdOnly) {
+      unresolved.add(ref.name);
+      if (!unplaced.some((item) => item.name === ref.name && item.reason === CD_UNKNOWN))
+        unplaced.push({ name: ref.name, reason: CD_UNKNOWN });
+    }
+    if (
+      !found.defined &&
+      ref.ifPresent === true &&
+      outer !== undefined &&
+      idToken &&
+      !found.exact &&
+      !unfollowedCdOnly
+    )
       wordPublish = true;
     if (!found.defined && ref.optional !== true) {
       unresolved.add(ref.name);
-      if (outer !== undefined && idToken) wordPublish = true;
+      if (outer !== undefined && idToken && !unfollowedCdOnly) wordPublish = true;
       // A top-level script that an explicit run form names and no package.json defines may be a publish
       // the check cannot read, but only when the lookup is exact: where it runs and which packages it reaches
       // are known, and the package.json files are this repository's own. Any limit of the check's own (an
@@ -1527,6 +1567,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
   };
 
   const checkouts = checkoutsOf({ job, repository: env.repository });
+  const foreignDirs = foreignDirsOf(checkouts);
   for (const step of job.steps) {
     const { baseDirs, why: unplacedWhy, workspaceIsRoot } = placeStep({ job, step, checkouts });
     if (step.run !== undefined) {
@@ -1534,6 +1575,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
         text: step.run,
         baseDirs,
         workspaceIsRoot,
+        foreignDirs,
         ...(unplacedWhy === undefined ? {} : { unplacedWhy })
       });
       // A token written straight into a command (for example an `.npmrc` line) is still a credential.
@@ -1641,6 +1683,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
             text: inner.run,
             baseDirs: placed.baseDirs,
             workspaceIsRoot: placed.workspaceIsRoot,
+            foreignDirs,
             ...(placed.why === undefined && !external
               ? {}
               : { unplacedWhy: placed.why ?? 'the action comes from another repository' }),

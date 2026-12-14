@@ -249,7 +249,7 @@ void describe('a nested --if-present on an absent script', () => {
 
   for (const command of [
     'if [ -d packages/a ]; then cd packages/a; fi\nnpm run release',
-    'cd -\nnpm run release'
+    'while true; do cd packages/a; npm run release; done'
   ]) {
     void it(`still fires when the lookup is inexact: ${command.split('\n')[0]}`, () => {
       const findings = findingsOf({
