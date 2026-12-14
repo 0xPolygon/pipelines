@@ -90,9 +90,8 @@ jobs:
     # `snapshot_tag` is set — that's a snapshot publish handled below.
     if: inputs.snapshot_tag == ''
     runs-on: ubuntu-latest
-    # Bounded: a git network call that cannot authenticate (e.g. changesets'
-    # deepen loop, which ignores fetch failures) fails here, not at the
-    # 6-hour default.
+    # Bounded: a hung git or network call fails here, not at the 6-hour
+    # default.
     timeout-minutes: 20
     # One version job at a time per repository and ref, so two pushes close
     # together cannot both rewrite the release PR at once, with the older
@@ -124,12 +123,15 @@ jobs:
 
       - uses: ./.pipelines-guard/.github/actions/release-guard
 
-      # Checkout with the default read-only job token and do not persist it
-      # to .git/config: nothing after this step pushes over git (changesets
-      # github-api mode writes through the API with the app token below).
+      # Checkout with the default read-only job token, which is not persisted
+      # to .git/config. Full history is fetched so `changeset version` finds
+      # the commit that added each changeset without a git fetch, and no later
+      # step needs a git credential: changesets/action writes through the API
+      # with the app token below. This one checkout serves both
+      # changesets/action arms.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061 # v4.2.0
@@ -846,8 +848,8 @@ jobs:
       # ("Check git can fetch" and "Version snapshot") are each given git auth
       # for their own process only. The token is this job's read-only
       # github.token (contents: read, pull-requests: read), not the release
-      # bot; the release job's changesets/action authenticates its own deepen
-      # through ~/.netrc.
+      # bot. The version job's checkout fetches full history, so its
+      # `changeset version` never deepens.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 1
