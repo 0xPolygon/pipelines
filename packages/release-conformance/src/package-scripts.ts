@@ -23,6 +23,11 @@ export interface ScriptLookup {
   /** The directory each entry of `bodies` was read from. */
   bodyDirs: string[];
   /**
+   * For each entry of `bodies`, whether it was read from a directory the reference names directly (not only
+   * from one of its `alsoDirs`, which are read in case a `cd` the check could not follow led there).
+   */
+  primary: boolean[];
+  /**
    * True when every directory the reference names is a plain repository-relative path, so an absent
    * script really is absent from where the command runs. False for a directory built from an
    * expression or a variable, or one that leaves the repository: the check cannot say where it runs.
@@ -389,8 +394,15 @@ export const createScriptReader = (root: string): ScriptReader => {
       for (const dir of named) if (dir !== undefined) dirs.add(dir);
       if (ref.wide) walkAll();
     }
+    const direct = new Set(dirs);
+    // Directories the command may have run in when a `cd` could not be followed: read, never judged absent from.
+    for (const dir of ref.alsoDirs ?? []) {
+      const named = relativeDirectory(dir);
+      if (named !== undefined) dirs.add(named);
+    }
     const bodies: string[] = [];
     const bodyDirs: string[] = [];
+    const primary: boolean[] = [];
     let defined = false;
     for (const dir of dirs) {
       const scripts = readScripts(dir);
@@ -401,6 +413,7 @@ export const createScriptReader = (root: string): ScriptReader => {
         if (body === undefined) continue;
         bodies.push(body);
         bodyDirs.push(dir);
+        primary.push(direct.has(dir));
         if (key === ref.name) defined = true;
       }
     }
@@ -416,6 +429,7 @@ export const createScriptReader = (root: string): ScriptReader => {
       defined,
       bodies,
       bodyDirs,
+      primary,
       exact: why === undefined,
       ...(why === undefined ? {} : { why })
     };

@@ -78,6 +78,8 @@ export interface ScriptRef {
   name: string;
   /** A hook-style lookup (`npm test` reaches `test` if the package defines it): a missing script is not worth a notice. */
   optional?: boolean;
+  /** The command says `--if-present`: an absent script runs nothing, but only an exact lookup can say it is absent. */
+  ifPresent?: boolean;
   /** Directories named by `cd`, a working directory or a directory flag; empty means the repository root. */
   dirs: string[];
   /** True when the command runs in several workspace packages (`-r`, `--filter`, `--workspaces`). */
@@ -86,7 +88,16 @@ export interface ScriptRef {
   bare?: boolean;
   /** Why the directory the command runs in is not known exactly (a `cd` the check cannot follow). */
   unplaced?: string;
-  /** pnpm `--filter` / `-F` selectors as written: the script runs only in the workspace packages they pick. */
+  /**
+   * Further directories the command may have run in when `unplaced` is set: every literal `cd` target seen
+   * (alone and composed), the step's own directory and the repository root. They are read for a publish
+   * (never hidden by a `cd` the check could not follow) but are not what decides that a script is absent.
+   */
+  alsoDirs?: string[];
+  /**
+   * Workspace selectors as written: pnpm `--filter` / `-F`, npm `--workspace` / `-w`, `yarn workspace <name>`.
+   * The script runs only in the workspace packages they pick.
+   */
   filters?: string[];
   /** pnpm `-r` / `--recursive`: the script runs in every workspace package that defines it. */
   recursive?: boolean;
@@ -608,6 +619,15 @@ export const unquote = (token: string): string => {
   while (start < end && QUOTES.has(token[start] ?? '')) start += 1;
   while (end > start && QUOTES.has(token[end - 1] ?? '')) end -= 1;
   return token.slice(start, end);
+};
+
+/**
+ * The selectors for one npm `--workspace` value, which is a package name or a directory: a scoped name is
+ * a name; a value with a slash is a directory; a bare word may be either, so both are offered.
+ */
+const npmWorkspaceSelectors = (value: string): string[] => {
+  if (value.startsWith('@') || /^[./]/.test(value) || /[$`]/.test(value)) return [value];
+  return value.includes('/') ? [`./${value}`] : [value, `./${value}`];
 };
 
 /** Index of the word after a `NAME=value` word, past the rest of a quoted value that holds spaces. */
@@ -1179,6 +1199,8 @@ const classifyManagerWords = ({
           filters.push(unquote(value));
         if (flag === '-r' || flag === '--recursive') recursive = true;
       }
+      if (manager === 'npm' && (flag === '--workspace' || flag === '-w') && value !== undefined)
+        filters.push(...npmWorkspaceSelectors(unquote(value)));
       if (flag === '--if-present') ifPresent = true;
       continue;
     }
@@ -1211,6 +1233,8 @@ const classifyManagerWords = ({
     return facts;
   }
   if (sub === 'foreach' || sub === 'workspaces') wide = true;
+  // `lerna run <script>` runs the script in every package that defines it; a lerna root usually defines none.
+  if (manager === 'lerna' && sub === 'run') wide = true;
   // `npm config get` and `list` only read settings; any other form (`set`, in any flag order) can write the token to a file.
   if (sub === 'config' && (manager === 'npm' || manager === 'pnpm')) {
     facts.runsOther = !['get', 'list', 'ls'].includes(second ?? '');
@@ -1226,15 +1250,24 @@ const classifyManagerWords = ({
   }
   if (RUN_SUBCOMMANDS.has(sub)) {
     if (second !== undefined) {
-      facts.scripts.push({ name: second, dirs: where, wide, ...selection });
+      facts.scripts.push({
+        name: second,
+        dirs: where,
+        wide,
+        ...selection,
+        ...(ifPresent ? { ifPresent } : {})
+      });
       facts.runsCode = CODE_SCRIPTS.test(second);
     }
     return facts;
   }
-  if (sub === 'workspace' && third !== undefined) {
-    // `yarn workspace <package> <script>`
-    facts.scripts.push({ name: third, dirs: where, wide: true });
-    facts.runsCode = CODE_SCRIPTS.test(third);
+  if (sub === 'workspace' && second !== undefined && third !== undefined) {
+    // `yarn workspace <package> <script>` and `yarn workspace <package> run <script>` run in that package.
+    const script = third === 'run' ? words[3] : third;
+    if (script !== undefined) {
+      facts.scripts.push({ name: script, dirs: where, wide: true, filters: [unquote(second)] });
+      facts.runsCode = CODE_SCRIPTS.test(script);
+    }
     return facts;
   }
   const creator = registryRunner({
@@ -1336,7 +1369,14 @@ const classifyManagerWords = ({
   // `pnpm <script>` and `yarn <script>` run a package script by name, or a package binary of that
   // name; `pnpm wrangler publish` publishes with wrangler, not with the package manager.
   if ((manager === 'pnpm' || manager === 'yarn') && !BUILTIN_COMMANDS.has(sub)) {
-    facts.scripts.push({ name: sub, dirs: where, wide, bare: true, ...selection });
+    facts.scripts.push({
+      name: sub,
+      dirs: where,
+      wide,
+      bare: true,
+      ...selection,
+      ...(ifPresent ? { ifPresent } : {})
+    });
     const ran = classify({ words, dirs: where, depth: depth + 1 });
     if (ran.publishes) facts.publishes = true;
     facts.registryRunners.push(...ran.registryRunners);
@@ -1770,12 +1810,18 @@ export const analyzeShell = ({
   prose = false,
   depth = 0,
   publishingScript,
-  unplacedWhy
+  unplacedWhy,
+  alsoDirs,
+  workspaceIsRoot = true
 }: {
   text: string;
   baseDirs?: string[];
   /** Set when the directory the text starts in is already not known exactly: every script it names inherits the reason. */
   unplacedWhy?: string;
+  /** Directories an enclosing text may have run this one in, read for a publish while `unplacedWhy` is set. */
+  alsoDirs?: string[];
+  /** `$GITHUB_WORKSPACE` is the repository root; false when a checkout `path` puts the repository below it. */
+  workspaceIsRoot?: boolean;
   /**
    * Set only for the steps of a composite action: the names of environment
    * variables the step sets from `github.action_path`. A `node` command whose
@@ -1792,6 +1838,10 @@ export const analyzeShell = ({
   // The directories the text runs in, composed from `baseDirs` and every `cd` so far, and why they are not known exactly.
   let where = baseDirs;
   let whereWhy = unplacedWhy;
+  /** Every literal `cd` target seen, as written and composed: where a `cd` the check cannot follow may have led. */
+  const seen = new Set<string>(alsoDirs ?? []);
+  /** The last literal `cd` target as written: where a plain `cd` reading would look, whatever else the check follows. */
+  let lastWritten: string | undefined;
   const dirStack: Array<{ where: string[]; why: string | undefined }> = [];
   const subshells: Array<{ where: string[]; why: string | undefined }> = [];
   let source = text.replace(CONTROL_MARK, '');
@@ -1812,7 +1862,10 @@ export const analyzeShell = ({
     const { words, prefixed } = commandWords(segment);
     if (words.length === 0) return;
     if (words[0] === 'cd' || words[0] === 'pushd' || words[0] === 'popd') {
-      const next = changeDirectory({ words, segment, where });
+      const next = changeDirectory({ words, segment, where, workspaceIsRoot });
+      for (const dir of next.literals) seen.add(dir);
+      const [written] = next.literals;
+      if (written !== undefined) lastWritten = written;
       if (words[0] === 'pushd') dirStack.push({ where, why: whereWhy });
       if (words[0] === 'popd') {
         const back = dirStack.pop();
@@ -1824,14 +1877,31 @@ export const analyzeShell = ({
         return;
       }
       if (next.where === undefined) whereWhy ??= next.why;
-      else where = next.where;
+      else {
+        where = next.where;
+        // A `cd` to the workspace root is absolute: whatever an earlier `cd` left unknown no longer matters.
+        if (next.reset === true) whereWhy = undefined;
+      }
       return;
     }
     const dirs = where;
     const head = (words[0] ?? '').replace(/\(\)?$/, '');
     if (functions.has(head)) return;
     const found = classify({ words, dirs });
-    if (whereWhy !== undefined) for (const script of found.scripts) script.unplaced ??= whereWhy;
+    // A directory the check cannot follow must never read less than a plain `cd` would: the literal targets,
+    // the step's own directory and the root are all read for a publish, and only the notice stays inexact.
+    if (whereWhy !== undefined)
+      for (const script of found.scripts) {
+        script.unplaced ??= whereWhy;
+        script.dirs = [
+          ...new Set([
+            ...script.dirs,
+            ...(lastWritten === undefined ? [] : [lastWritten]),
+            ...baseDirs
+          ])
+        ];
+        script.alsoDirs = [...new Set([...(script.alsoDirs ?? []), ...seen, ...baseDirs, '.'])];
+      }
     // A variable set in front of the command (a registry, a config path) is not read, so nothing is allowed.
     if (prefixed && words[0] !== 'corepack') Object.assign(found, withoutAllowedGlobal(found));
     if (found.npmUpgradeAttempt === true)
@@ -1859,7 +1929,8 @@ export const analyzeShell = ({
             baseDirs: dirs,
             prose: false,
             depth: depth + 1,
-            ...(whereWhy === undefined ? {} : { unplacedWhy: whereWhy })
+            workspaceIsRoot,
+            ...(whereWhy === undefined ? {} : { unplacedWhy: whereWhy, alsoDirs: [...seen] })
           })
         );
   };
@@ -1894,32 +1965,63 @@ const CONDITIONAL_HEADS = new Set(['if', 'elif', 'then', 'else', 'do', 'while', 
 const changeDirectory = ({
   words,
   segment,
-  where
+  where,
+  workspaceIsRoot
 }: {
   words: string[];
   segment: string;
   where: string[];
-}): { where?: string[]; why?: string } => {
-  if (words[0] === 'popd') return { why: CD_UNKNOWN };
+  workspaceIsRoot: boolean;
+}): {
+  where?: string[];
+  why?: string;
+  /** The `cd` names the workspace root, so the directory is known whatever came before. */
+  reset?: boolean;
+  /** Every directory the literal target names (as written and composed), even when the `cd` is not followed. */
+  literals: string[];
+} => {
+  if (words[0] === 'popd') return { why: CD_UNKNOWN, literals: [] };
   const first =
     segment
       .trim()
       .replace(/^[({]+\s*/, '')
       .split(/\s+/)[0] ?? '';
-  if (CONDITIONAL_HEADS.has(first)) return { why: CD_UNKNOWN };
-  const args = words.slice(1).filter((word) => word !== '--' && !/^-[PLe@]+$/.test(word));
-  const [target, ...extra] = args;
-  if (
-    target === undefined ||
-    extra.length > 0 ||
-    target === '-' ||
-    /[$`~*?[\]{}\\]/.test(target) ||
-    posix.isAbsolute(target)
-  )
-    return { why: CD_UNKNOWN };
-  const composed = (where.length === 0 ? ['.'] : where).map((dir) =>
-    posix.normalize(posix.join(dir, target))
+  const conditional = CONDITIONAL_HEADS.has(first);
+  const args = withoutRedirections(words.slice(1)).filter(
+    (word) => word !== '--' && !/^-[PLe@]+$/.test(word)
   );
-  if (composed.some((dir) => dir === '..' || dir.startsWith('../'))) return { why: CD_UNKNOWN };
-  return { where: composed };
+  const [target, ...extra] = args;
+  if (target === undefined || extra.length > 0 || target === '-')
+    return { why: CD_UNKNOWN, literals: [] };
+  const rooted = WORKSPACE_ROOT.exec(target);
+  const plain = rooted === null ? target : (rooted[1] ?? '.');
+  if (/[$`~*?[\]{}\\]/.test(plain) || posix.isAbsolute(plain))
+    return { why: CD_UNKNOWN, literals: [] };
+  // `$GITHUB_WORKSPACE` is the repository root unless a checkout path moved the repository below it.
+  if (rooted !== null && !workspaceIsRoot) return { why: CD_UNKNOWN, literals: [] };
+  const bases = rooted !== null ? ['.'] : where.length === 0 ? ['.'] : where;
+  const composed = bases.map((dir) => posix.normalize(posix.join(dir, plain)));
+  if (composed.some((dir) => dir === '..' || dir.startsWith('../')))
+    return { why: CD_UNKNOWN, literals: [] };
+  const literals = [...new Set([posix.normalize(plain), ...composed])];
+  // A `cd` in a condition or loop may or may not have happened: its target is read, but not followed.
+  if (conditional) return { why: CD_UNKNOWN, literals };
+  return { where: composed, literals, ...(rooted === null ? {} : { reset: true }) };
+};
+
+/** `$GITHUB_WORKSPACE`, `${GITHUB_WORKSPACE}` or `${{ github.workspace }}`, with an optional path below it. */
+const WORKSPACE_ROOT =
+  /^(?:\$\{\{\s*github\.workspace\s*\}\}|\$GITHUB_WORKSPACE(?![A-Za-z0-9_])|\$\{GITHUB_WORKSPACE\})(?:\/+(.*))?$/;
+
+/** Words of a `cd` without its redirections (`> /dev/null`, `2>&1`, `&>file`), whose targets are not directories. */
+const withoutRedirections = (args: string[]): string[] => {
+  const kept: string[] = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const word = args[index] ?? '';
+    const redirect = /^(?:[0-9]*|&)(?:>>?|<|>&|>\|)(.*)$/.exec(word);
+    if (redirect === null) kept.push(word);
+    // An operator given as its own word takes the next word as its target.
+    else if ((redirect[1] ?? '') === '') index += 1;
+  }
+  return kept;
 };

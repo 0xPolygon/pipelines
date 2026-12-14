@@ -9275,8 +9275,16 @@ const createScriptReader = (root) => {
             if (ref.wide)
                 walkAll();
         }
+        const direct = new Set(dirs);
+        // Directories the command may have run in when a `cd` could not be followed: read, never judged absent from.
+        for (const dir of ref.alsoDirs ?? []) {
+            const named = relativeDirectory(dir);
+            if (named !== undefined)
+                dirs.add(named);
+        }
         const bodies = [];
         const bodyDirs = [];
+        const primary = [];
         let defined = false;
         for (const dir of dirs) {
             const scripts = readScripts(dir);
@@ -9290,6 +9298,7 @@ const createScriptReader = (root) => {
                     continue;
                 bodies.push(body);
                 bodyDirs.push(dir);
+                primary.push(direct.has(dir));
                 if (key === ref.name)
                     defined = true;
             }
@@ -9307,6 +9316,7 @@ const createScriptReader = (root) => {
             defined,
             bodies,
             bodyDirs,
+            primary,
             exact: why === undefined,
             ...(why === undefined ? {} : { why })
         };
@@ -10118,6 +10128,15 @@ const unquote = (token) => {
         end -= 1;
     return token.slice(start, end);
 };
+/**
+ * The selectors for one npm `--workspace` value, which is a package name or a directory: a scoped name is
+ * a name; a value with a slash is a directory; a bare word may be either, so both are offered.
+ */
+const npmWorkspaceSelectors = (value) => {
+    if (value.startsWith('@') || /^[./]/.test(value) || /[$`]/.test(value))
+        return [value];
+    return value.includes('/') ? [`./${value}`] : [value, `./${value}`];
+};
 /** Index of the word after a `NAME=value` word, past the rest of a quoted value that holds spaces. */
 const skipAssignment = ({ words, index }) => {
     const token = words[index] ?? '';
@@ -10641,6 +10660,8 @@ const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
                 if (flag === '-r' || flag === '--recursive')
                     recursive = true;
             }
+            if (manager === 'npm' && (flag === '--workspace' || flag === '-w') && value !== undefined)
+                filters.push(...npmWorkspaceSelectors(unquote(value)));
             if (flag === '--if-present')
                 ifPresent = true;
             continue;
@@ -10678,6 +10699,9 @@ const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
     }
     if (sub === 'foreach' || sub === 'workspaces')
         wide = true;
+    // `lerna run <script>` runs the script in every package that defines it; a lerna root usually defines none.
+    if (manager === 'lerna' && sub === 'run')
+        wide = true;
     // `npm config get` and `list` only read settings; any other form (`set`, in any flag order) can write the token to a file.
     if (sub === 'config' && (manager === 'npm' || manager === 'pnpm')) {
         facts.runsOther = !['get', 'list', 'ls'].includes(second ?? '');
@@ -10693,15 +10717,24 @@ const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
     }
     if (RUN_SUBCOMMANDS.has(sub)) {
         if (second !== undefined) {
-            facts.scripts.push({ name: second, dirs: where, wide, ...selection });
+            facts.scripts.push({
+                name: second,
+                dirs: where,
+                wide,
+                ...selection,
+                ...(ifPresent ? { ifPresent } : {})
+            });
             facts.runsCode = CODE_SCRIPTS.test(second);
         }
         return facts;
     }
-    if (sub === 'workspace' && third !== undefined) {
-        // `yarn workspace <package> <script>`
-        facts.scripts.push({ name: third, dirs: where, wide: true });
-        facts.runsCode = CODE_SCRIPTS.test(third);
+    if (sub === 'workspace' && second !== undefined && third !== undefined) {
+        // `yarn workspace <package> <script>` and `yarn workspace <package> run <script>` run in that package.
+        const script = third === 'run' ? words[3] : third;
+        if (script !== undefined) {
+            facts.scripts.push({ name: script, dirs: where, wide: true, filters: [unquote(second)] });
+            facts.runsCode = CODE_SCRIPTS.test(script);
+        }
         return facts;
     }
     const creator = registryRunner({
@@ -10800,7 +10833,14 @@ const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
     // `pnpm <script>` and `yarn <script>` run a package script by name, or a package binary of that
     // name; `pnpm wrangler publish` publishes with wrangler, not with the package manager.
     if ((manager === 'pnpm' || manager === 'yarn') && !BUILTIN_COMMANDS.has(sub)) {
-        facts.scripts.push({ name: sub, dirs: where, wide, bare: true, ...selection });
+        facts.scripts.push({
+            name: sub,
+            dirs: where,
+            wide,
+            bare: true,
+            ...selection,
+            ...(ifPresent ? { ifPresent } : {})
+        });
         const ran = classify({ words, dirs: where, depth: depth + 1 });
         if (ran.publishes)
             facts.publishes = true;
@@ -11216,13 +11256,17 @@ const stripCasePatterns = (text) => {
  * text adds to them. `prose` is for a text that is mostly a sentence (a pull-request body): its
  * backticks mark code rather than run it.
  */
-const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, prose = false, depth = 0, publishingScript, unplacedWhy }) => {
+const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, prose = false, depth = 0, publishingScript, unplacedWhy, alsoDirs, workspaceIsRoot = true }) => {
     if (depth > MAX_DEPTH)
         return tooDeepFacts();
     const facts = noFacts();
     // The directories the text runs in, composed from `baseDirs` and every `cd` so far, and why they are not known exactly.
     let where = baseDirs;
     let whereWhy = unplacedWhy;
+    /** Every literal `cd` target seen, as written and composed: where a `cd` the check cannot follow may have led. */
+    const seen = new Set(alsoDirs ?? []);
+    /** The last literal `cd` target as written: where a plain `cd` reading would look, whatever else the check follows. */
+    let lastWritten;
     const dirStack = [];
     const subshells = [];
     let source = text.replace(CONTROL_MARK, '');
@@ -11239,7 +11283,12 @@ const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, pros
         if (words.length === 0)
             return;
         if (words[0] === 'cd' || words[0] === 'pushd' || words[0] === 'popd') {
-            const next = changeDirectory({ words, segment, where });
+            const next = changeDirectory({ words, segment, where, workspaceIsRoot });
+            for (const dir of next.literals)
+                seen.add(dir);
+            const [written] = next.literals;
+            if (written !== undefined)
+                lastWritten = written;
             if (words[0] === 'pushd')
                 dirStack.push({ where, why: whereWhy });
             if (words[0] === 'popd') {
@@ -11254,8 +11303,12 @@ const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, pros
             }
             if (next.where === undefined)
                 whereWhy ??= next.why;
-            else
+            else {
                 where = next.where;
+                // A `cd` to the workspace root is absolute: whatever an earlier `cd` left unknown no longer matters.
+                if (next.reset === true)
+                    whereWhy = undefined;
+            }
             return;
         }
         const dirs = where;
@@ -11263,9 +11316,20 @@ const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, pros
         if (functions.has(head))
             return;
         const found = classify({ words, dirs });
+        // A directory the check cannot follow must never read less than a plain `cd` would: the literal targets,
+        // the step's own directory and the root are all read for a publish, and only the notice stays inexact.
         if (whereWhy !== undefined)
-            for (const script of found.scripts)
+            for (const script of found.scripts) {
                 script.unplaced ??= whereWhy;
+                script.dirs = [
+                    ...new Set([
+                        ...script.dirs,
+                        ...(lastWritten === undefined ? [] : [lastWritten]),
+                        ...baseDirs
+                    ])
+                ];
+                script.alsoDirs = [...new Set([...(script.alsoDirs ?? []), ...seen, ...baseDirs, '.'])];
+            }
         // A variable set in front of the command (a registry, a config path) is not read, so nothing is allowed.
         if (prefixed && words[0] !== 'corepack')
             Object.assign(found, withoutAllowedGlobal(found));
@@ -11292,7 +11356,8 @@ const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, pros
                     baseDirs: dirs,
                     prose: false,
                     depth: depth + 1,
-                    ...(whereWhy === undefined ? {} : { unplacedWhy: whereWhy })
+                    workspaceIsRoot,
+                    ...(whereWhy === undefined ? {} : { unplacedWhy: whereWhy, alsoDirs: [...seen] })
                 }));
     };
     for (const segment of splitSegments({ text: normalized, prose })) {
@@ -11321,27 +11386,50 @@ const CONDITIONAL_HEADS = new Set(['if', 'elif', 'then', 'else', 'do', 'while', 
  * starts in, or the reason they are not known: no argument, `-`, a variable, `~`, a pattern, an absolute
  * path, a `cd` inside a condition or loop, or one that leaves the repository.
  */
-const changeDirectory = ({ words, segment, where }) => {
+const changeDirectory = ({ words, segment, where, workspaceIsRoot }) => {
     if (words[0] === 'popd')
-        return { why: CD_UNKNOWN };
+        return { why: CD_UNKNOWN, literals: [] };
     const first = segment
         .trim()
         .replace(/^[({]+\s*/, '')
         .split(/\s+/)[0] ?? '';
-    if (CONDITIONAL_HEADS.has(first))
-        return { why: CD_UNKNOWN };
-    const args = words.slice(1).filter((word) => word !== '--' && !/^-[PLe@]+$/.test(word));
+    const conditional = CONDITIONAL_HEADS.has(first);
+    const args = withoutRedirections(words.slice(1)).filter((word) => word !== '--' && !/^-[PLe@]+$/.test(word));
     const [target, ...extra] = args;
-    if (target === undefined ||
-        extra.length > 0 ||
-        target === '-' ||
-        /[$`~*?[\]{}\\]/.test(target) ||
-        external_node_path_namespaceObject.posix.isAbsolute(target))
-        return { why: CD_UNKNOWN };
-    const composed = (where.length === 0 ? ['.'] : where).map((dir) => external_node_path_namespaceObject.posix.normalize(external_node_path_namespaceObject.posix.join(dir, target)));
+    if (target === undefined || extra.length > 0 || target === '-')
+        return { why: CD_UNKNOWN, literals: [] };
+    const rooted = WORKSPACE_ROOT.exec(target);
+    const plain = rooted === null ? target : (rooted[1] ?? '.');
+    if (/[$`~*?[\]{}\\]/.test(plain) || external_node_path_namespaceObject.posix.isAbsolute(plain))
+        return { why: CD_UNKNOWN, literals: [] };
+    // `$GITHUB_WORKSPACE` is the repository root unless a checkout path moved the repository below it.
+    if (rooted !== null && !workspaceIsRoot)
+        return { why: CD_UNKNOWN, literals: [] };
+    const bases = rooted !== null ? ['.'] : where.length === 0 ? ['.'] : where;
+    const composed = bases.map((dir) => external_node_path_namespaceObject.posix.normalize(external_node_path_namespaceObject.posix.join(dir, plain)));
     if (composed.some((dir) => dir === '..' || dir.startsWith('../')))
-        return { why: CD_UNKNOWN };
-    return { where: composed };
+        return { why: CD_UNKNOWN, literals: [] };
+    const literals = [...new Set([external_node_path_namespaceObject.posix.normalize(plain), ...composed])];
+    // A `cd` in a condition or loop may or may not have happened: its target is read, but not followed.
+    if (conditional)
+        return { why: CD_UNKNOWN, literals };
+    return { where: composed, literals, ...(rooted === null ? {} : { reset: true }) };
+};
+/** `$GITHUB_WORKSPACE`, `${GITHUB_WORKSPACE}` or `${{ github.workspace }}`, with an optional path below it. */
+const WORKSPACE_ROOT = /^(?:\$\{\{\s*github\.workspace\s*\}\}|\$GITHUB_WORKSPACE(?![A-Za-z0-9_])|\$\{GITHUB_WORKSPACE\})(?:\/+(.*))?$/;
+/** Words of a `cd` without its redirections (`> /dev/null`, `2>&1`, `&>file`), whose targets are not directories. */
+const withoutRedirections = (args) => {
+    const kept = [];
+    for (let index = 0; index < args.length; index += 1) {
+        const word = args[index] ?? '';
+        const redirect = /^(?:[0-9]*|&)(?:>>?|<|>&|>\|)(.*)$/.exec(word);
+        if (redirect === null)
+            kept.push(word);
+        // An operator given as its own word takes the next word as its target.
+        else if ((redirect[1] ?? '') === '')
+            index += 1;
+    }
+    return kept;
 };
 
 ;// CONCATENATED MODULE: ./packages/release-conformance/src/workflow-model.ts
@@ -12399,6 +12487,13 @@ const readLocalAction = ({ root, path, calleeContext }) => {
                     out.run = step.run;
                 if ('shell' in step && typeof step.shell === 'string')
                     out.shell = step.shell;
+                if ('working-directory' in step && typeof step['working-directory'] === 'string') {
+                    const written = step['working-directory'];
+                    if (written.includes('${{'))
+                        out.dynamicWorkingDirectory = true;
+                    else if (written.trim() !== '')
+                        out.workingDirectory = written.trim();
+                }
                 if ('uses' in step && typeof step.uses === 'string') {
                     out.uses = step.uses;
                     out.local = step.uses.startsWith('./');
@@ -12617,40 +12712,49 @@ const underPath = ({ dir, path }) => dir !== undefined && path !== '' && (dir ==
  * path when the checkout is of this repository, and left unresolved when it is of another repository
  * (whose package.json files are not in this tree) or when the path or the repository cannot be read.
  */
-const placeStep = ({ job, step, checkouts }) => {
-    const written = step.workingDirectory ?? job.workingDirectory;
+const placeStep = ({ job, step, checkouts, composite = false }) => {
+    const written = step.workingDirectory ?? (composite ? undefined : job.workingDirectory);
     const dir = written === undefined ? undefined : external_node_path_namespaceObject.posix.normalize(written);
     const baseDirs = written === undefined ? [] : [written];
     if (step.dynamicWorkingDirectory === true ||
-        (step.workingDirectory === undefined && job.dynamicWorkingDirectory === true))
-        return { baseDirs, why: EXPRESSION_DIRECTORY };
+        (!composite && step.workingDirectory === undefined && job.dynamicWorkingDirectory === true))
+        return { baseDirs, why: EXPRESSION_DIRECTORY, workspaceIsRoot: checkouts.length === 0 };
     if (checkouts.length === 0)
-        return { baseDirs };
+        return { baseDirs, workspaceIsRoot: true };
     if (checkouts.some((checkout) => checkout.path === undefined))
-        return { baseDirs, why: 'a checkout path the check cannot read' };
+        return { baseDirs, why: 'a checkout path the check cannot read', workspaceIsRoot: false };
     const roots = new Set(checkouts.filter((checkout) => checkout.own).map((c) => c.path));
     if (roots.size !== 1)
         return {
             baseDirs,
             why: roots.size === 0
                 ? 'the job checks out another repository, whose package.json files are not in this tree'
-                : 'the job checks this repository out to more than one path'
+                : 'the job checks this repository out to more than one path',
+            workspaceIsRoot: false
         };
     const [root = ''] = roots;
     if (checkouts.some((checkout) => !checkout.own && underPath({ dir, path: checkout.path ?? '' })))
-        return { baseDirs, why: 'the step runs in a checkout of another repository' };
+        return {
+            baseDirs,
+            why: 'the step runs in a checkout of another repository',
+            workspaceIsRoot: root === ''
+        };
     if (root === '')
-        return { baseDirs };
+        return { baseDirs, workspaceIsRoot: true };
     if (underPath({ dir, path: root }))
-        return { baseDirs: [dir === root ? '.' : (dir ?? '').slice(root.length + 1)] };
+        return {
+            baseDirs: [dir === root ? '.' : (dir ?? '').slice(root.length + 1)],
+            workspaceIsRoot: false
+        };
     return {
         baseDirs,
-        why: `this repository is checked out to ${root}, which the step's directory is not under`
+        why: `this repository is checked out to ${root}, which the step's directory is not under`,
+        workspaceIsRoot: false
     };
 };
 /** How many scripts deep a wrapper chain is read; a longer chain is treated as other code. */
 const MAX_SCRIPT_DEPTH = 8;
-const scriptKey = (ref) => `${ref.name}|${ref.dirs.join(',')}|${ref.wide}|${(ref.filters ?? []).join(',')}|${ref.recursive === true}`;
+const scriptKey = (ref) => `${ref.name}|${ref.dirs.join(',')}|${ref.wide}|${(ref.filters ?? []).join(',')}|${ref.recursive === true}|${(ref.alsoDirs ?? []).join(',')}`;
 /**
  * A script called from the body of another script runs in that script's package: it inherits the
  * directories and the workspace-wide lookup the outer script was found through. When the outer script
@@ -12658,11 +12762,28 @@ const scriptKey = (ref) => `${ref.name}|${ref.dirs.join(',')}|${ref.wide}|${(ref
  * read there and the selection is not carried on to every package.
  */
 const nestedRef = ({ inner, outer, bodyDir }) => bodyDir !== undefined && ((outer.filters?.length ?? 0) > 0 || outer.recursive === true)
-    ? { ...inner, dirs: [...new Set([...inner.dirs, bodyDir])] }
+    ? {
+        ...inner,
+        dirs: [...new Set([...inner.dirs, bodyDir])],
+        ...(outer.unplaced === undefined ? {} : { unplaced: outer.unplaced })
+    }
     : {
         ...inner,
-        dirs: [...new Set([...inner.dirs, ...outer.dirs])],
-        wide: inner.wide || outer.wide
+        dirs: [
+            ...new Set([
+                ...inner.dirs,
+                ...outer.dirs,
+                // A script found in one of several candidate directories runs its inner scripts there.
+                ...(outer.alsoDirs === undefined || bodyDir === undefined ? [] : [bodyDir])
+            ])
+        ],
+        wide: inner.wide || outer.wide,
+        // An outer script run where the check could not tell leaves its inner scripts just as unplaced.
+        ...(outer.unplaced === undefined ? {} : { unplaced: outer.unplaced }),
+        // The outer script was read in more than one directory the check could not choose between.
+        ...(outer.alsoDirs === undefined
+            ? {}
+            : { alsoDirs: [...new Set([...(inner.alsoDirs ?? []), ...outer.alsoDirs])] })
     };
 const scanJob = ({ job, env }) => {
     const runs = [];
@@ -12767,7 +12888,7 @@ const scanJob = ({ job, env }) => {
         return verdict;
     };
     const readScriptIsPublish = ({ ref, depth, stack, key }) => {
-        const { bodies, bodyDirs } = env.reader.lookup(ref);
+        const { bodies, bodyDirs, primary } = env.reader.lookup(ref);
         const nestedStack = [...stack, key];
         // Only a job holding `id-token: write` reads past the first script; a token job keeps its one-level reading.
         const nested = ({ inner, bodyDir }) => idToken &&
@@ -12776,33 +12897,49 @@ const scanJob = ({ job, env }) => {
                 depth: depth + 1,
                 stack: nestedStack
             });
-        const isPublish = bodies.length > 0 &&
-            bodies.every((body, index) => {
-                const inner = shell_commands_analyzeShell({
-                    text: body,
-                    publishingScript: (next) => nested({ inner: next, bodyDir: bodyDirs[index] })
-                });
-                // A registry runner in a script reached through another script is code in an OIDC job, whatever it
-                // runs: the publish a wrapper reaches must not be one that fetches its tool at run time.
-                if (depth > 0 && idToken && inner.runnerSites.length > 0) {
-                    runsCode = true;
-                    return false;
-                }
-                // The exact self-upgrade in a script body is code once the job holds registry text, as in a `run:` line.
-                for (const upgrade of inner.npmUpgrades)
-                    if (!upgrade.allowed || touchesRegistry)
-                        blockedUpgrades.push(upgrade.command);
-                if (inner.npmSelfUpgrade === true && touchesRegistry) {
-                    runsCode = true;
-                    return false;
-                }
-                // In an OIDC job a confined install beside the publish is code, as on a `run:` line (the token rule
-                // allows it on purpose), so the body is judged by the job's own standard.
-                const publishes = inner.publishes ||
-                    (inner.scripts.length > 0 &&
-                        inner.scripts.every((next) => nested({ inner: next, bodyDir: bodyDirs[index] })));
-                return publishes && !inner.runsOtherCode && !(idToken && inner.runsCode);
+        const verdicts = new Map();
+        const bodyIsPublish = (index) => {
+            const known = verdicts.get(index);
+            if (known !== undefined)
+                return known;
+            const verdict = readBody(index);
+            verdicts.set(index, verdict);
+            return verdict;
+        };
+        const readBody = (index) => {
+            const inner = shell_commands_analyzeShell({
+                text: bodies[index] ?? '',
+                publishingScript: (next) => nested({ inner: next, bodyDir: bodyDirs[index] })
             });
+            // A registry runner in a script reached through another script is code in an OIDC job, whatever it
+            // runs: the publish a wrapper reaches must not be one that fetches its tool at run time.
+            if (depth > 0 && idToken && inner.runnerSites.length > 0) {
+                runsCode = true;
+                return false;
+            }
+            // The exact self-upgrade in a script body is code once the job holds registry text, as in a `run:` line.
+            for (const upgrade of inner.npmUpgrades)
+                if (!upgrade.allowed || touchesRegistry)
+                    blockedUpgrades.push(upgrade.command);
+            if (inner.npmSelfUpgrade === true && touchesRegistry) {
+                runsCode = true;
+                return false;
+            }
+            // In an OIDC job a confined install beside the publish is code, as on a `run:` line (the token rule
+            // allows it on purpose), so the body is judged by the job's own standard.
+            const publishes = inner.publishes ||
+                (inner.scripts.length > 0 &&
+                    inner.scripts.every((next) => nested({ inner: next, bodyDir: bodyDirs[index] })));
+            return publishes && !inner.runsOtherCode && !(idToken && inner.runsCode);
+        };
+        // When a `cd` could not be followed, the script is also read in the directories a plain `cd` reading
+        // would have used (the primary ones): a publish there is a publish even if another candidate directory
+        // holds a script of the same name that does something else.
+        const indices = bodies.map((_, index) => index);
+        const isPublish = (bodies.length > 0 && indices.every(bodyIsPublish)) ||
+            (ref.alsoDirs !== undefined &&
+                indices.some((index) => primary[index] === true) &&
+                indices.filter((index) => primary[index] === true).every(bodyIsPublish));
         // `id-token: write` is a publish credential like a token, so a script that is more than the publish
         // (or cannot be read) is code in that job, as the same text on a `run:` line would be. The token rules
         // already read `runsOtherCode`, so only the OIDC credential needs the flag.
@@ -12834,11 +12971,12 @@ const scanJob = ({ job, env }) => {
     const touchesRegistry = job.registryEnv || job.steps.some((step) => stepTouchesRegistry({ step, env }));
     /** Self-upgrade commands the check does not clear, named in the finding. */
     const blockedUpgrades = [];
-    const readShell = ({ text, baseDirs, actionPathVars, unplacedWhy }) => {
+    const readShell = ({ text, baseDirs, actionPathVars, unplacedWhy, workspaceIsRoot }) => {
         runs.push(normalizeShell(text));
         const facts = shell_commands_analyzeShell({
             text,
             baseDirs,
+            workspaceIsRoot,
             ...(actionPathVars === undefined ? {} : { actionPathVars }),
             ...(unplacedWhy === undefined ? {} : { unplacedWhy }),
             publishingScript
@@ -12877,6 +13015,11 @@ const scanJob = ({ job, env }) => {
             return;
         const key = scriptKey(ref);
         const found = env.reader.lookup(ref);
+        // `--if-present` on a script an outer script calls: an absent script runs nothing, but only when the
+        // lookup that found it absent is exact. Where it could not look everywhere, the call may still reach a
+        // script that publishes, so it is read as an unknown word, as it was before `--if-present` was honoured.
+        if (!found.defined && ref.ifPresent === true && outer !== undefined && idToken && !found.exact)
+            wordPublish = true;
         if (!found.defined && ref.optional !== true) {
             unresolved.add(ref.name);
             if (outer !== undefined && idToken)
@@ -12940,11 +13083,12 @@ const scanJob = ({ job, env }) => {
     };
     const checkouts = checkoutsOf({ job, repository: env.repository });
     for (const step of job.steps) {
-        const { baseDirs, why: unplacedWhy } = placeStep({ job, step, checkouts });
+        const { baseDirs, why: unplacedWhy, workspaceIsRoot } = placeStep({ job, step, checkouts });
         if (step.run !== undefined) {
             readShell({
                 text: step.run,
                 baseDirs,
+                workspaceIsRoot,
                 ...(unplacedWhy === undefined ? {} : { unplacedWhy })
             });
             // A token written straight into a command (for example an `.npmrc` line) is still a credential.
@@ -13035,12 +13179,20 @@ const scanJob = ({ job, env }) => {
                             what: `a step of the local action \`${step.uses.raw}\` (used at line ${step.line}) ${what}`
                         });
                 }
-                if (inner.run !== undefined)
+                if (inner.run !== undefined) {
+                    // A composite step runs where its own `working-directory` says (an expression is not known), not
+                    // where the calling step or the job's default does.
+                    const placed = placeStep({ job, step: inner, checkouts, composite: true });
                     readShell({
                         text: inner.run,
-                        baseDirs: [],
+                        baseDirs: placed.baseDirs,
+                        workspaceIsRoot: placed.workspaceIsRoot,
+                        ...(placed.why === undefined && !external
+                            ? {}
+                            : { unplacedWhy: placed.why ?? 'the action comes from another repository' }),
                         ...(external ? { actionPathVars: inner.actionPathVars } : {})
                     });
+                }
                 if (isChangesetsAction(inner.uses) && changesetsPublishesPackages(inner.with)) {
                     livePublish = true;
                 }
