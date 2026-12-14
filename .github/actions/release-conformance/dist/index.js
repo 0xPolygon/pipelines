@@ -12173,6 +12173,18 @@ const referencesInput = ({ step, name }) => {
     const pattern = new RegExp(`\\binputs\\s*(?:\\.\\s*${escaped}\\b|\\[\\s*['"]${escaped}['"]\\s*\\])|toJSON\\s*\\(\\s*inputs\\s*\\)`);
     return [step.run ?? '', ...Object.values(step.env), ...Object.values(step.with)].some((text) => pattern.test(text));
 };
+/** How many scripts deep a wrapper chain is read; a longer chain is treated as other code. */
+const MAX_SCRIPT_DEPTH = 8;
+const scriptKey = (ref) => `${ref.name}|${ref.dirs.join(',')}|${ref.wide}`;
+/**
+ * A script called from the body of another script runs in that script's package: it inherits the
+ * directories and the workspace-wide lookup the outer script was found through.
+ */
+const nestedRef = ({ inner, outer }) => ({
+    ...inner,
+    dirs: [...new Set([...inner.dirs, ...outer.dirs])],
+    wide: inner.wide || outer.wide
+});
 const scanJob = ({ job, env }) => {
     const runs = [];
     /** A publish that is not only a dry run; text that names a publish with no dry-run flag counts as live. */
@@ -12249,12 +12261,47 @@ const scanJob = ({ job, env }) => {
         }
     };
     // A script is "the publish" only when every body of that name is nothing but a publish (plus inert
-    // commands); a nested script name or any other command in the body is other code and fails closed.
-    const publishingScript = (ref) => {
+    // commands) or a call to scripts that are themselves only the publish; any other command in the body is
+    // other code and fails closed.
+    const publishingScript = (ref) => scriptIsPublish({ ref, depth: 0, stack: [] });
+    /**
+     * The verdict for a script at a depth, remembered so a workspace-wide run over many packages reads each
+     * script once per depth, not once per path to it. A script in a cycle is not only the publish on any path,
+     * so the remembered verdict does not depend on the stack it was first reached through.
+     */
+    const publishVerdicts = new Map();
+    const scriptIsPublish = ({ ref, depth, stack }) => {
+        const key = scriptKey(ref);
+        // A cycle, or a chain deeper than the check reads, is not known to be only the publish.
+        if (depth > MAX_SCRIPT_DEPTH || stack.includes(key))
+            return false;
+        const memo = `${key}@${depth}`;
+        const known = publishVerdicts.get(memo);
+        if (known !== undefined)
+            return known;
+        const verdict = readScriptIsPublish({ ref, depth, stack, key });
+        publishVerdicts.set(memo, verdict);
+        return verdict;
+    };
+    const readScriptIsPublish = ({ ref, depth, stack, key }) => {
         const { bodies } = env.reader.lookup(ref);
+        const nestedStack = [...stack, key];
+        // Only a job holding `id-token: write` reads past the first script; a token job keeps its one-level reading.
+        const nested = (inner) => idToken &&
+            scriptIsPublish({
+                ref: nestedRef({ inner, outer: ref }),
+                depth: depth + 1,
+                stack: nestedStack
+            });
         const isPublish = bodies.length > 0 &&
             bodies.every((body) => {
-                const inner = shell_commands_analyzeShell({ text: body });
+                const inner = shell_commands_analyzeShell({ text: body, publishingScript: nested });
+                // A registry runner in a script reached through another script is code in an OIDC job, whatever it
+                // runs: the publish a wrapper reaches must not be one that fetches its tool at run time.
+                if (depth > 0 && idToken && inner.runnerSites.length > 0) {
+                    runsCode = true;
+                    return false;
+                }
                 // The exact self-upgrade in a script body is code once the job holds registry text, as in a `run:` line.
                 for (const upgrade of inner.npmUpgrades)
                     if (!upgrade.allowed || touchesRegistry)
@@ -12265,7 +12312,8 @@ const scanJob = ({ job, env }) => {
                 }
                 // In an OIDC job a confined install beside the publish is code, as on a `run:` line (the token rule
                 // allows it on purpose), so the body is judged by the job's own standard.
-                return inner.publishes && !inner.runsOtherCode && !(idToken && inner.runsCode);
+                const publishes = inner.publishes || (inner.scripts.length > 0 && inner.scripts.every(nested));
+                return publishes && !inner.runsOtherCode && !(idToken && inner.runsCode);
             });
         // `id-token: write` is a publish credential like a token, so a script that is more than the publish
         // (or cannot be read) is code in that job, as the same text on a `run:` line would be. The token rules
@@ -12323,24 +12371,61 @@ const scanJob = ({ job, env }) => {
         for (const upgrade of facts.npmUpgrades)
             if (!upgrade.allowed || touchesRegistry)
                 blockedUpgrades.push(upgrade.command);
-        for (const ref of facts.scripts) {
-            const found = env.reader.lookup(ref);
-            if (!found.defined && ref.optional !== true)
-                unresolved.add(ref.name);
-            // One level only: the script body itself must hold an explicit publish command.
-            for (const body of found.bodies) {
-                const inner = shell_commands_analyzeShell({ text: body });
-                if (inner.livePublishes)
-                    livePublish = true;
-                noteText({
-                    text: body,
-                    baseDirs: [],
-                    lookup: false,
-                    dry: inner.publishes && !inner.livePublishes
-                });
-                if (inner.tooDeep)
-                    tooDeep = true;
+        for (const ref of facts.scripts)
+            followScript({ ref, depth: 0, stack: [] });
+    };
+    /** The shallowest depth each script was already read at, by script key. */
+    const followedAt = new Map();
+    /**
+     * Reads a script's bodies for a publish and follows the scripts they call through the same reader, so a
+     * wrapper (`"release": "npm run inner"`) is judged by what its inner script does. Only a job holding
+     * `id-token: write` reads past the first script; a token job keeps its one-level reading. A script a body
+     * calls that no package.json defines is a possible publish there (fail closed); a cycle or a chain deeper
+     * than `MAX_SCRIPT_DEPTH` counts as a command nested too deeply.
+     */
+    const followScript = ({ ref, depth, stack, outer }) => {
+        if (depth > 0 && !idToken)
+            return;
+        const key = scriptKey(ref);
+        const found = env.reader.lookup(ref);
+        if (!found.defined && ref.optional !== true) {
+            unresolved.add(ref.name);
+            if (outer !== undefined && idToken)
+                wordPublish = true;
+        }
+        if (depth >= MAX_SCRIPT_DEPTH || stack.includes(key)) {
+            if (found.bodies.length > 0) {
+                tooDeep = true;
+                if (idToken)
+                    wordPublish = true;
             }
+            return;
+        }
+        // Every effect below is a flag that only ever turns on, so a script already read at this depth or
+        // shallower adds nothing: this bounds a workspace-wide run to one reading per script and depth.
+        const seenAt = followedAt.get(key);
+        if (seenAt !== undefined && seenAt <= depth)
+            return;
+        followedAt.set(key, depth);
+        for (const body of found.bodies) {
+            const inner = shell_commands_analyzeShell({ text: body });
+            if (inner.livePublishes)
+                livePublish = true;
+            noteText({
+                text: body,
+                baseDirs: [],
+                lookup: false,
+                dry: inner.publishes && !inner.livePublishes
+            });
+            if (inner.tooDeep)
+                tooDeep = true;
+            for (const next of inner.scripts)
+                followScript({
+                    ref: nestedRef({ inner: next, outer: ref }),
+                    depth: depth + 1,
+                    stack: [...stack, key],
+                    outer: ref
+                });
         }
     };
     const readInput = (value, baseDirs) => {
@@ -12982,12 +13067,13 @@ const SELF_CHECKOUT_PREFIXES = ['.pipelines/', '.pipelines-guard/'];
 const PROSE_KEY = /body|title|message|description|comment|text|summary|notes?|label|content|header|footer/i;
 /**
  * Runners named by a piece of shell text, plus those in the body of a package script the text runs
- * (one level down, the same lookup the publish detection uses). In a credential context a text-level
+ * (and, in a job holding `id-token: write`, of the scripts those bodies run, the same reading the publish
+ * detection uses, so a wrapper cannot hide a runner). In a credential context a text-level
  * test adds a hit for every runner word the parser did not confirm, wherever it stands (a quoted
  * argument, a heredoc, a prose input), except in the two search-command forms the text test excuses.
  * `prose` text is never parsed as commands, so only the text-level test sees it.
  */
-const runnersIn = ({ text, baseDirs, reader, credential, prose = false, claudeArgs = false }) => {
+const runnersIn = ({ text, baseDirs, reader, credential, followNested = false, prose = false, claudeArgs = false }) => {
     const hits = [];
     const read = ({ body, viaScript, dirs }) => {
         const facts = prose ? undefined : shell_commands_analyzeShell({ text: body, baseDirs: dirs });
@@ -13013,9 +13099,29 @@ const runnersIn = ({ text, baseDirs, reader, credential, prose = false, claudeAr
         return facts;
     };
     const facts = read({ body: text, dirs: baseDirs });
-    for (const ref of facts?.scripts ?? [])
-        for (const body of reader.lookup(ref).bodies)
-            read({ body, viaScript: ref.name, dirs: [] });
+    // A job without `id-token: write` reads only the scripts the text runs. A job with it also reads the
+    // scripts their bodies run, through the same reader and the same references the publish detection
+    // follows, each script once (which also ends a cycle).
+    const seen = new Set();
+    const readScript = ({ ref, deeper }) => {
+        for (const body of reader.lookup(ref).bodies) {
+            const inner = read({ body, viaScript: ref.name, dirs: [] });
+            if (!deeper || inner === undefined)
+                continue;
+            for (const next of inner.scripts) {
+                const nestedScript = nestedRef({ inner: next, outer: ref });
+                const key = scriptKey(nestedScript);
+                if (seen.has(key))
+                    continue;
+                seen.add(key);
+                readScript({ ref: nestedScript, deeper });
+            }
+        }
+    };
+    for (const ref of facts?.scripts ?? []) {
+        seen.add(scriptKey(ref));
+        readScript({ ref, deeper: followNested });
+    }
     return hits;
 };
 /** `anthropics/claude-code-action` pinned to a full commit SHA: the only action whose `claude_args` the check knows. */
@@ -13238,8 +13344,9 @@ const actionAsFile = ({ file, text }) => ({
 /**
  * `runner/registry-fetch`: no registry-fetching runner (`npx`, `pnpx`, `bunx`, `bun x`, `npm exec`,
  * `npm x`, `pnpm dlx`, `yarn dlx`) in any workflow step or `with:` string, in a composite action the
- * repository has or uses, or in a package script a command runs (one level; a root install reads every
- * workspace package's install-time scripts). It reads every workflow, not only the release ones: a fetch
+ * repository has or uses, or in a package script a command runs (one level, or the whole chain of
+ * scripts in a job holding `id-token: write`; a root install reads every workspace package's
+ * install-time scripts). It reads every workflow, not only the release ones: a fetch
  * at run time bypasses the lockfile wherever it happens. `pnpm exec` resolves from the lockfile and is
  * allowed. In a job that holds a credential the finding carries the never-waivable id, and so does
  * any runner word the text-level test finds that the parser did not confirm. A composite action counts
@@ -13276,10 +13383,10 @@ const checkRegistryRunners = ({ scan, repository }) => {
         }
     };
     /** Steps' text, shared by workflow jobs and composite actions. */
-    const readStep = ({ step, baseDirs, credential }) => {
+    const readStep = ({ step, baseDirs, credential, followNested = false }) => {
         const hits = [];
         if (step.run !== undefined)
-            hits.push(...runnersIn({ text: step.run, baseDirs, reader, credential }));
+            hits.push(...runnersIn({ text: step.run, baseDirs, reader, credential, followNested }));
         if (step.uses !== undefined) {
             for (const [key, value] of Object.entries(step.with))
                 hits.push(...runnersIn({
@@ -13287,11 +13394,12 @@ const checkRegistryRunners = ({ scan, repository }) => {
                     baseDirs,
                     reader,
                     credential,
+                    followNested,
                     prose: PROSE_KEY.test(key),
                     claudeArgs: key === 'claude_args' && isPinnedClaudeAction(step.uses)
                 }));
             if (installsThroughAction({ uses: step.uses?.raw, with: step.with }))
-                hits.push(...runnersIn({ text: 'pnpm install', baseDirs, reader, credential }));
+                hits.push(...runnersIn({ text: 'pnpm install', baseDirs, reader, credential, followNested }));
         }
         return hits;
     };
@@ -13306,11 +13414,9 @@ const checkRegistryRunners = ({ scan, repository }) => {
         const lines = model.text.split('\n');
         for (const job of model.jobs) {
             const info = file.jobs.find((candidate) => candidate.jobId === job.id);
-            const credential = holdsCredential({
-                job,
-                info,
-                inheritsIdToken: job.defaultTokenPermissions && callerGrants(model.file, new Set())
-            });
+            const inheritsIdToken = job.defaultTokenPermissions && callerGrants(model.file, new Set());
+            const credential = holdsCredential({ job, info, inheritsIdToken });
+            const followNested = grantsIdToken(job) || inheritsIdToken;
             const jobDirs = job.workingDirectory === undefined ? [] : [job.workingDirectory];
             for (const [key, value] of Object.entries(job.withValues))
                 emit({
@@ -13322,6 +13428,7 @@ const checkRegistryRunners = ({ scan, repository }) => {
                         baseDirs: jobDirs,
                         reader,
                         credential,
+                        followNested,
                         prose: PROSE_KEY.test(key)
                     }),
                     credential
@@ -13333,7 +13440,7 @@ const checkRegistryRunners = ({ scan, repository }) => {
                     file: model.file,
                     lines,
                     from: step.line,
-                    hits: readStep({ step, baseDirs, credential }),
+                    hits: readStep({ step, baseDirs, credential, followNested }),
                     credential
                 });
                 if (step.uses === undefined)
