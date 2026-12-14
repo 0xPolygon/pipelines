@@ -15,7 +15,15 @@ export interface ScriptLookup {
   defined: boolean;
   /** Bodies of the script and of its `pre`/`post` hooks, from every package.json that defines it. */
   bodies: string[];
+  /**
+   * True when every directory the reference names is a plain repository-relative path, so an absent
+   * script really is absent from where the command runs. False for a directory built from an
+   * expression or a variable, or one that leaves the repository: the check cannot say where it runs.
+   */
+  exact: boolean;
 }
+
+const PLAIN_PATH = /^[A-Za-z0-9_./@+-]+$/;
 
 export interface ScriptReader {
   lookup: (ref: ScriptRef) => ScriptLookup;
@@ -108,7 +116,10 @@ export const createScriptReader = (root: string): ScriptReader => {
         if (key === ref.name) defined = true;
       }
     }
-    return { defined, bodies };
+    const exact = ref.dirs.every(
+      (dir) => relativeDirectory(dir) !== undefined && PLAIN_PATH.test(dir)
+    );
+    return { defined, bodies, exact };
   };
 
   return { lookup };

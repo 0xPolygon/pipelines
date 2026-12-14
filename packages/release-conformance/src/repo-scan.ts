@@ -1007,6 +1007,11 @@ interface ScanEnvironment {
   reader: ScriptReader;
   /** The file is the shared release workflow of the canonical repository, by the run's own identity. */
   calleeContext: boolean;
+  /**
+   * The workflow starts on `workflow_call` and no workflow of this repository calls it: it runs in
+   * some other repository's checkout, which is out of sight. A callee with a caller here runs in this tree.
+   */
+  reusable: boolean;
 }
 
 /** How many scripts deep a wrapper chain is read; a longer chain is treated as other code. */
@@ -1040,6 +1045,10 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
   const unreadable: JobScan['unreadableActions'] = [];
   const reach: JobScan['npmTokenReach'] = [];
   const unresolved = new Set<string>();
+  /** Top-level scripts left unjudged because where they run is not known here. */
+  const unplaced = new Set<string>();
+  /** A top-level script that no package.json defines, run where the check knows it runs. */
+  let topLevelMissing = false;
   const eff = job.effectivePermissions;
   if (eff.all === 'write-all' || eff.scopes['id-token'] === 'write') idToken = true;
   if (job.envSecretRefs.some(isNpmTokenRef)) npmToken = true;
@@ -1227,11 +1236,14 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
   const readShell = ({
     text,
     baseDirs,
-    actionPathVars
+    actionPathVars,
+    placed = false
   }: {
     text: string;
     baseDirs: string[];
     actionPathVars?: string[];
+    /** The step's directory is known (a literal `working-directory`, or none): an absent script is really absent. */
+    placed?: boolean;
   }): void => {
     runs.push(normalizeShell(text));
     const facts = analyzeShell({
@@ -1252,7 +1264,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     }
     for (const upgrade of facts.npmUpgrades)
       if (!upgrade.allowed || touchesRegistry) blockedUpgrades.push(upgrade.command);
-    for (const ref of facts.scripts) followScript({ ref, depth: 0, stack: [] });
+    for (const ref of facts.scripts) followScript({ ref, depth: 0, stack: [], placed });
   };
 
   /** The shallowest depth each script was already read at, by script key. */
@@ -1269,12 +1281,15 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     ref,
     depth,
     stack,
-    outer
+    outer,
+    placed = false
   }: {
     ref: ScriptRef;
     depth: number;
     stack: string[];
     outer?: ScriptRef;
+    /** A top-level reference whose step directory is known; see `readShell`. */
+    placed?: boolean;
   }): void => {
     if (depth > 0 && !idToken) return;
     const key = scriptKey(ref);
@@ -1282,6 +1297,14 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     if (!found.defined && ref.optional !== true) {
       unresolved.add(ref.name);
       if (outer !== undefined && idToken) wordPublish = true;
+      // A top-level script no package.json defines, where the command is known to run and the
+      // package.json files are this repository's own, may be a publish the check cannot read. A
+      // callable workflow with no caller here runs in another repository's checkout, and a directory
+      // built at run time is unknown, so neither is judged here.
+      if (outer === undefined) {
+        if (idToken && placed && found.exact && !env.reusable) topLevelMissing = true;
+        else if (idToken) unplaced.add(ref.name);
+      }
     }
     if (depth >= MAX_SCRIPT_DEPTH || stack.includes(key)) {
       if (found.bodies.length > 0) {
@@ -1325,7 +1348,13 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     const dir = step.workingDirectory ?? job.workingDirectory;
     const baseDirs = dir === undefined ? [] : [dir];
     if (step.run !== undefined) {
-      readShell({ text: step.run, baseDirs });
+      readShell({
+        text: step.run,
+        baseDirs,
+        placed:
+          step.dynamicWorkingDirectory !== true &&
+          (step.workingDirectory !== undefined || job.dynamicWorkingDirectory !== true)
+      });
       // A token written straight into a command (for example an `.npmrc` line) is still a credential.
       if (mentionsNpmSecret(step.run)) npmToken = true;
       if (
@@ -1462,14 +1491,15 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     holdsNpmToken: npmToken,
     runsPublishCommand: confirmed,
     runsLivePublish: livePublish || (wordPublish && npmToken),
-    possiblePublish: (printedPublish || wordPublish) && !confirmed && idToken,
+    possiblePublish: (printedPublish || wordPublish || topLevelMissing) && !confirmed && idToken,
     commandTooDeep: tooDeep,
     runsRepositoryCode: runsCode,
     runsOtherCode,
     npmTokenReach: npmToken ? reach : [],
     unreadableActions: unreadable,
     blockedNpmUpgrades: blockedUpgrades,
-    unresolvedScripts: [...unresolved]
+    unresolvedScripts: [...unresolved],
+    unplacedScripts: [...unplaced]
   };
 };
 
@@ -1604,7 +1634,10 @@ export const scanRepo = ({
       root,
       reader,
       calleeContext:
-        model.file === CALLEE_PATH && sameRepository({ a: repository, b: CALLEE_REPOSITORY })
+        model.file === CALLEE_PATH && sameRepository({ a: repository, b: CALLEE_REPOSITORY }),
+      reusable:
+        model.events.some((event) => event.name === 'workflow_call') &&
+        (callers.get(model.file) ?? []).length === 0
     };
     const jobs = model.jobs.map((job) => scanJob({ job, env }));
     return {

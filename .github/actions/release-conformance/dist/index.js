@@ -8920,6 +8920,7 @@ const MAX_PACKAGE_JSON_BYTES = 1_000_000;
 const MAX_WALK_DEPTH = 5;
 const MAX_WALK_DIRECTORIES = 400;
 const SKIPPED_DIRECTORIES = new Set(['node_modules', '.git']);
+const PLAIN_PATH = /^[A-Za-z0-9_./@+-]+$/;
 /** A repository-relative directory, or undefined for one that escapes the repository or holds an expression. */
 const relativeDirectory = (dir) => {
     if (dir.includes('${{') || external_node_path_namespaceObject.posix.isAbsolute(dir))
@@ -9022,7 +9023,8 @@ const createScriptReader = (root) => {
                     defined = true;
             }
         }
-        return { defined, bodies };
+        const exact = ref.dirs.every((dir) => relativeDirectory(dir) !== undefined && PLAIN_PATH.test(dir));
+        return { defined, bodies, exact };
     };
     return { lookup };
 };
@@ -11151,16 +11153,19 @@ const parseEvents = ({ raw, lines }) => {
 const literalWorkingDirectory = (value) => typeof value === 'string' && value.trim() !== '' && !value.includes('${{')
     ? value.trim()
     : undefined;
-/** `defaults.run.working-directory` of a job or of the workflow. */
-const defaultWorkingDirectory = (container) => {
+/** A `working-directory` that is set but holds an expression: the directory is known only at run time. */
+const expressionWorkingDirectory = (value) => typeof value === 'string' && value.includes('${{');
+const rawDefaultWorkingDirectory = (container) => {
     if (!isRecord(container))
         return undefined;
     const defaults = container['defaults'];
     if (!isRecord(defaults))
         return undefined;
     const run = defaults['run'];
-    return isRecord(run) ? literalWorkingDirectory(run['working-directory']) : undefined;
+    return isRecord(run) ? run['working-directory'] : undefined;
 };
+/** `defaults.run.working-directory` of a job or of the workflow. */
+const defaultWorkingDirectory = (container) => literalWorkingDirectory(rawDefaultWorkingDirectory(container));
 const parseSteps = ({ raw, lines, jobId }) => {
     if (!Array.isArray(raw))
         return [];
@@ -11186,10 +11191,12 @@ const parseSteps = ({ raw, lines, jobId }) => {
         const dir = literalWorkingDirectory(step['working-directory']);
         if (dir !== undefined)
             model.workingDirectory = dir;
+        if (expressionWorkingDirectory(step['working-directory']))
+            model.dynamicWorkingDirectory = true;
         return model;
     });
 };
-const parseJobs = ({ raw, topLevel, topLevelEnv, topLevelRegistryEnv, topLevelDirectory, lines }) => {
+const parseJobs = ({ raw, topLevel, topLevelEnv, topLevelRegistryEnv, topLevelDirectory, topLevelDynamic, lines }) => {
     if (!isRecord(raw))
         return [];
     return Object.entries(raw).map(([id, value]) => {
@@ -11227,6 +11234,10 @@ const parseJobs = ({ raw, topLevel, topLevelEnv, topLevelRegistryEnv, topLevelDi
         const directory = defaultWorkingDirectory(job) ?? topLevelDirectory;
         if (directory !== undefined)
             model.workingDirectory = directory;
+        // The job's own default wins over the workflow's, so an expression there hides any literal one above it.
+        const jobDefault = rawDefaultWorkingDirectory(job);
+        if (expressionWorkingDirectory(jobDefault) || (jobDefault === undefined && topLevelDynamic))
+            model.dynamicWorkingDirectory = true;
         return model;
     });
 };
@@ -11292,6 +11303,7 @@ const parseWorkflow = ({ file, text }) => {
             ...(defaultWorkingDirectory(raw) === undefined
                 ? {}
                 : { topLevelDirectory: defaultWorkingDirectory(raw) }),
+            topLevelDynamic: expressionWorkingDirectory(rawDefaultWorkingDirectory(raw)),
             lines
         })
     };
@@ -12200,6 +12212,10 @@ const scanJob = ({ job, env }) => {
     const unreadable = [];
     const reach = [];
     const unresolved = new Set();
+    /** Top-level scripts left unjudged because where they run is not known here. */
+    const unplaced = new Set();
+    /** A top-level script that no package.json defines, run where the check knows it runs. */
+    let topLevelMissing = false;
     const eff = job.effectivePermissions;
     if (eff.all === 'write-all' || eff.scopes['id-token'] === 'write')
         idToken = true;
@@ -12346,7 +12362,7 @@ const scanJob = ({ job, env }) => {
     const touchesRegistry = job.registryEnv || job.steps.some((step) => stepTouchesRegistry({ step, env }));
     /** Self-upgrade commands the check does not clear, named in the finding. */
     const blockedUpgrades = [];
-    const readShell = ({ text, baseDirs, actionPathVars }) => {
+    const readShell = ({ text, baseDirs, actionPathVars, placed = false }) => {
         runs.push(normalizeShell(text));
         const facts = shell_commands_analyzeShell({
             text,
@@ -12372,7 +12388,7 @@ const scanJob = ({ job, env }) => {
             if (!upgrade.allowed || touchesRegistry)
                 blockedUpgrades.push(upgrade.command);
         for (const ref of facts.scripts)
-            followScript({ ref, depth: 0, stack: [] });
+            followScript({ ref, depth: 0, stack: [], placed });
     };
     /** The shallowest depth each script was already read at, by script key. */
     const followedAt = new Map();
@@ -12383,7 +12399,7 @@ const scanJob = ({ job, env }) => {
      * calls that no package.json defines is a possible publish there (fail closed); a cycle or a chain deeper
      * than `MAX_SCRIPT_DEPTH` counts as a command nested too deeply.
      */
-    const followScript = ({ ref, depth, stack, outer }) => {
+    const followScript = ({ ref, depth, stack, outer, placed = false }) => {
         if (depth > 0 && !idToken)
             return;
         const key = scriptKey(ref);
@@ -12392,6 +12408,16 @@ const scanJob = ({ job, env }) => {
             unresolved.add(ref.name);
             if (outer !== undefined && idToken)
                 wordPublish = true;
+            // A top-level script no package.json defines, where the command is known to run and the
+            // package.json files are this repository's own, may be a publish the check cannot read. A
+            // callable workflow with no caller here runs in another repository's checkout, and a directory
+            // built at run time is unknown, so neither is judged here.
+            if (outer === undefined) {
+                if (idToken && placed && found.exact && !env.reusable)
+                    topLevelMissing = true;
+                else if (idToken)
+                    unplaced.add(ref.name);
+            }
         }
         if (depth >= MAX_SCRIPT_DEPTH || stack.includes(key)) {
             if (found.bodies.length > 0) {
@@ -12438,7 +12464,12 @@ const scanJob = ({ job, env }) => {
         const dir = step.workingDirectory ?? job.workingDirectory;
         const baseDirs = dir === undefined ? [] : [dir];
         if (step.run !== undefined) {
-            readShell({ text: step.run, baseDirs });
+            readShell({
+                text: step.run,
+                baseDirs,
+                placed: step.dynamicWorkingDirectory !== true &&
+                    (step.workingDirectory !== undefined || job.dynamicWorkingDirectory !== true)
+            });
             // A token written straight into a command (for example an `.npmrc` line) is still a credential.
             if (mentionsNpmSecret(step.run))
                 npmToken = true;
@@ -12563,14 +12594,15 @@ const scanJob = ({ job, env }) => {
         holdsNpmToken: npmToken,
         runsPublishCommand: confirmed,
         runsLivePublish: livePublish || (wordPublish && npmToken),
-        possiblePublish: (printedPublish || wordPublish) && !confirmed && idToken,
+        possiblePublish: (printedPublish || wordPublish || topLevelMissing) && !confirmed && idToken,
         commandTooDeep: tooDeep,
         runsRepositoryCode: runsCode,
         runsOtherCode,
         npmTokenReach: npmToken ? reach : [],
         unreadableActions: unreadable,
         blockedNpmUpgrades: blockedUpgrades,
-        unresolvedScripts: [...unresolved]
+        unresolvedScripts: [...unresolved],
+        unplacedScripts: [...unplaced]
     };
 };
 const repo_scan_classify = ({ model, jobs }) => {
@@ -12675,7 +12707,9 @@ const scanRepo = ({ root, repository = '' }) => {
         const env = {
             root,
             reader,
-            calleeContext: model.file === CALLEE_PATH && sameRepository({ a: repository, b: CALLEE_REPOSITORY })
+            calleeContext: model.file === CALLEE_PATH && sameRepository({ a: repository, b: CALLEE_REPOSITORY }),
+            reusable: model.events.some((event) => event.name === 'workflow_call') &&
+                (callers.get(model.file) ?? []).length === 0
         };
         const jobs = model.jobs.map((job) => scanJob({ job, env }));
         return {
@@ -12937,9 +12971,14 @@ const callsKnownPipelinesWorkflow = (job) => job.uses !== undefined &&
     sameRepository({ a: `${job.uses.owner}/${job.uses.repo}`, b: CALLEE_REPOSITORY });
 const unresolvedNote = (info) => {
     const names = info?.unresolvedScripts ?? [];
-    return names.length === 0
-        ? ''
-        : ` It runs ${names.map((n) => `\`${n}\``).join(', ')}, which no package.json the check reads defines.`;
+    if (names.length === 0)
+        return '';
+    const unplaced = new Set(info?.unplacedScripts ?? []);
+    const shown = names.map((n) => `\`${n}\``).join(', ');
+    const hidden = names.filter((n) => unplaced.has(n)).map((n) => `\`${n}\``);
+    return hidden.length === 0
+        ? ` It runs ${shown}, which no package.json the check reads defines.`
+        : ` It runs ${shown}, which no package.json the check reads defines; for ${hidden.join(', ')} the directory it runs in, or the caller's checkout, is not resolvable here.`;
 };
 const unclassifiedNotices = ({ params, jobs }) => jobs
     .filter((job) => !callsKnownPipelinesWorkflow(job))
