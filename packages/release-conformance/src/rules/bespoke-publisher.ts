@@ -341,12 +341,12 @@ const callsKnownPipelinesWorkflow = (job: JobModel): boolean =>
 const unresolvedNote = (info: JobScan | undefined): string => {
   const names = info?.unresolvedScripts ?? [];
   if (names.length === 0) return '';
-  const unplaced = new Set(info?.unplacedScripts ?? []);
+  const unplaced = info?.unplacedScripts ?? [];
   const shown = names.map((n) => `\`${n}\``).join(', ');
-  const hidden = names.filter((n) => unplaced.has(n)).map((n) => `\`${n}\``);
-  return hidden.length === 0
-    ? ` It runs ${shown}, which no package.json the check reads defines.`
-    : ` It runs ${shown}, which no package.json the check reads defines; for ${hidden.join(', ')} the directory it runs in, or the caller's checkout, is not resolvable here.`;
+  const base = ` It runs ${shown}, which no package.json the check reads defines`;
+  return unplaced.length === 0
+    ? `${base}.`
+    : `${base}; ${unplaced.map(({ name, reason }) => `could not resolve ${name}: ${reason}`).join('; ')}.`;
 };
 
 const unclassifiedNotices = ({

@@ -1,13 +1,18 @@
 import { readdirSync } from 'node:fs';
 import { join, posix } from 'node:path';
 
+import { parse } from 'yaml';
+
 import type { ScriptRef } from './shell-commands.ts';
 
 import { readRegularFile } from './safe-read.ts';
 
 const MAX_PACKAGE_JSON_BYTES = 1_000_000;
+const MAX_WORKSPACE_YAML_BYTES = 1_000_000;
 const MAX_WALK_DEPTH = 5;
 const MAX_WALK_DIRECTORIES = 400;
+/** Directories one workspace glob may visit before the check stops resolving it. */
+const MAX_GLOB_VISITS = 2000;
 const SKIPPED_DIRECTORIES = new Set(['node_modules', '.git']);
 
 export interface ScriptLookup {
@@ -15,15 +20,22 @@ export interface ScriptLookup {
   defined: boolean;
   /** Bodies of the script and of its `pre`/`post` hooks, from every package.json that defines it. */
   bodies: string[];
+  /** The directory each entry of `bodies` was read from. */
+  bodyDirs: string[];
   /**
    * True when every directory the reference names is a plain repository-relative path, so an absent
    * script really is absent from where the command runs. False for a directory built from an
    * expression or a variable, or one that leaves the repository: the check cannot say where it runs.
+   * Also false for a `--filter` selector the check cannot resolve (an expression, or a dependency graph).
    */
   exact: boolean;
+  /** The limit that made the lookup inexact, in words; set exactly when `exact` is false. */
+  why?: string;
 }
 
 const PLAIN_PATH = /^[A-Za-z0-9_./@+-]+$/;
+const WALK_LIMIT = `the package walk reached its limit (depth ${MAX_WALK_DEPTH}, ${MAX_WALK_DIRECTORIES} directories)`;
+const GLOB_CHARACTER = /[*?]/;
 
 export interface ScriptReader {
   lookup: (ref: ScriptRef) => ScriptLookup;
@@ -36,74 +48,349 @@ const relativeDirectory = (dir: string): string | undefined => {
   return normal === '..' || normal.startsWith('../') ? undefined : normal;
 };
 
+/** `*` matches any run of characters and `?` one; every other character matches itself. Never backtracks past one `*`. */
+const wildcard = ({ pattern, text }: { pattern: string; text: string }): boolean => {
+  let p = 0;
+  let t = 0;
+  let star = -1;
+  let mark = 0;
+  while (t < text.length) {
+    const next = pattern[p];
+    if (next === '*') {
+      star = p;
+      p += 1;
+      mark = t;
+    } else if (next !== undefined && (next === '?' || next === text[t])) {
+      p += 1;
+      t += 1;
+    } else if (star !== -1) {
+      p = star + 1;
+      mark += 1;
+      t = mark;
+    } else {
+      return false;
+    }
+  }
+  while (pattern[p] === '*') p += 1;
+  return p === pattern.length;
+};
+
+type Selector = { kind: 'name' | 'path'; value: string };
+
+/**
+ * One pnpm `--filter` value as a package-name pattern or a directory pattern. A selector that is
+ * built at run time, or that walks the dependency graph (`...pkg`, `pkg...`, `^pkg`), changed files
+ * (`[ref]`) or an exclusion (`!pkg`), names packages the check cannot list, so it returns undefined.
+ */
+const parseSelector = (raw: string): Selector | undefined => {
+  const value = raw.trim();
+  if (value === '' || /[$`()[\]]/.test(value) || value.includes('...')) return undefined;
+  if (value.startsWith('!') || value.startsWith('^')) return undefined;
+  if (value.startsWith('{')) {
+    if (!value.endsWith('}') || value.slice(1, -1).includes('{')) return undefined;
+    return { kind: 'path', value: value.slice(1, -1) };
+  }
+  if (value.includes('{') || value.includes('}')) return undefined;
+  if (value === '.' || value.startsWith('./') || value.startsWith('../') || value.startsWith('/'))
+    return { kind: 'path', value };
+  return { kind: 'name', value };
+};
+
+interface PackageFile {
+  name?: string;
+  scripts: Record<string, string> | undefined;
+  /** The `workspaces` globs of an npm or yarn workspace root. */
+  workspaces?: string[];
+}
+
+interface Workspace {
+  /**
+   * Every workspace package directory. A declared workspace leaves its root out, as `pnpm -r` does; a
+   * tree that declares none is one project, so the root counts.
+   */
+  packages: string[];
+  /** A workspace glob was too large to list, so the list may be short. */
+  truncated: boolean;
+}
+
+const stringList = (value: unknown): string[] | undefined =>
+  Array.isArray(value) && value.every((item): item is string => typeof item === 'string')
+    ? value
+    : undefined;
+
 /**
  * Reads `scripts` from the package.json files of a repository tree, read-only:
  * a file that is a link, too large or not valid JSON counts as absent. A script
  * that no readable file defines is reported as not defined, never as harmless.
  */
 export const createScriptReader = (root: string): ScriptReader => {
-  const cache = new Map<string, Record<string, string> | undefined>();
+  const cache = new Map<string, PackageFile | undefined>();
 
-  const readScripts = (dir: string): Record<string, string> | undefined => {
+  const readPackage = (dir: string): PackageFile | undefined => {
     if (cache.has(dir)) return cache.get(dir);
-    let scripts: Record<string, string> | undefined;
+    let found: PackageFile | undefined;
     try {
       const path = join(root, dir, 'package.json');
       const read = readRegularFile({ path, maxBytes: MAX_PACKAGE_JSON_BYTES });
       if (read.kind === 'text') {
         const doc: unknown = JSON.parse(read.text);
-        if (typeof doc === 'object' && doc !== null && 'scripts' in doc) {
-          const raw = doc.scripts;
-          if (typeof raw === 'object' && raw !== null) {
-            scripts = {};
-            for (const [name, body] of Object.entries(raw)) {
-              if (typeof body === 'string') scripts[name] = body;
+        if (typeof doc === 'object' && doc !== null) {
+          let scripts: Record<string, string> | undefined = {};
+          if ('scripts' in doc) {
+            const raw = doc.scripts;
+            if (typeof raw === 'object' && raw !== null) {
+              scripts = {};
+              for (const [name, body] of Object.entries(raw)) {
+                if (typeof body === 'string') scripts[name] = body;
+              }
+            } else {
+              scripts = undefined;
             }
           }
-        } else if (typeof doc === 'object' && doc !== null) {
-          scripts = {};
+          found = { scripts };
+          if ('name' in doc && typeof doc.name === 'string') found.name = doc.name;
+          if ('workspaces' in doc) {
+            const direct = stringList(doc.workspaces);
+            const nested =
+              typeof doc.workspaces === 'object' &&
+              doc.workspaces !== null &&
+              'packages' in doc.workspaces
+                ? stringList(doc.workspaces.packages)
+                : undefined;
+            const globs = direct ?? nested;
+            if (globs !== undefined) found.workspaces = globs;
+          }
         }
       }
     } catch {
-      scripts = undefined;
+      found = undefined;
     }
-    cache.set(dir, scripts);
-    return scripts;
+    cache.set(dir, found);
+    return found;
   };
 
+  const readScripts = (dir: string): Record<string, string> | undefined =>
+    readPackage(dir)?.scripts;
+
   let packageDirs: string[] | undefined;
+  /** The walk below stopped at its depth or directory limit, so a package may lie beyond what it listed. */
+  let walkCut = false;
   const allPackageDirs = (): string[] => {
     if (packageDirs) return packageDirs;
     const found: string[] = [];
     let visited = 0;
     const walk = (dir: string, depth: number): void => {
-      if (visited >= MAX_WALK_DIRECTORIES) return;
+      if (visited >= MAX_WALK_DIRECTORIES) {
+        walkCut = true;
+        return;
+      }
       visited += 1;
       if (readScripts(dir) !== undefined) found.push(dir);
-      if (depth >= MAX_WALK_DEPTH) return;
       let entries;
       try {
         entries = readdirSync(join(root, dir), { withFileTypes: true });
       } catch {
         return;
       }
-      for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : 1))) {
-        if (entry.isDirectory() && !SKIPPED_DIRECTORIES.has(entry.name))
-          walk(posix.join(dir, entry.name), depth + 1);
+      const children = entries
+        .filter((entry) => entry.isDirectory() && !SKIPPED_DIRECTORIES.has(entry.name))
+        .sort((a, b) => (a.name < b.name ? -1 : 1));
+      if (depth >= MAX_WALK_DEPTH) {
+        if (children.length > 0) walkCut = true;
+        return;
       }
+      for (const entry of children) walk(posix.join(dir, entry.name), depth + 1);
     };
     walk('.', 0);
     packageDirs = found;
     return found;
   };
 
+  const subdirectories = (dir: string): string[] => {
+    try {
+      return readdirSync(join(root, dir), { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && !SKIPPED_DIRECTORIES.has(entry.name))
+        .map((entry) => entry.name)
+        .sort();
+    } catch {
+      return [];
+    }
+  };
+
+  /** The directories under `base` that a glob (`*`, `?`, `**` segments) names; `truncated` when it grew too large to list. */
+  const expandGlob = ({
+    base,
+    glob
+  }: {
+    base: string;
+    glob: string;
+  }): { dirs: string[]; truncated: boolean } => {
+    const normal = posix.normalize(glob.replace(/\/+$/, '') || '.');
+    if (normal === '..' || normal.startsWith('../') || posix.isAbsolute(normal))
+      return { dirs: [], truncated: true };
+    const segments = normal === '.' ? [] : normal.split('/');
+    const found = new Set<string>();
+    let visits = 0;
+    let truncated = false;
+    const go = (dir: string, index: number): void => {
+      if (visits >= MAX_GLOB_VISITS) {
+        truncated = true;
+        return;
+      }
+      visits += 1;
+      const segment = segments[index];
+      if (segment === undefined) {
+        found.add(dir);
+        return;
+      }
+      if (segment === '**') {
+        go(dir, index + 1);
+        for (const sub of subdirectories(dir)) go(posix.join(dir, sub), index);
+        return;
+      }
+      if (!GLOB_CHARACTER.test(segment)) {
+        if (subdirectories(dir).includes(segment)) go(posix.join(dir, segment), index + 1);
+        return;
+      }
+      for (const sub of subdirectories(dir))
+        if (wildcard({ pattern: segment, text: sub })) go(posix.join(dir, sub), index + 1);
+    };
+    go(base, 0);
+    return { dirs: [...found], truncated };
+  };
+
+  /** The nearest directory at or above `dir` that declares a workspace, else the repository root. */
+  const workspaceRoot = (dirs: string[]): string => {
+    let dir = dirs.map(relativeDirectory).find((d) => d !== undefined) ?? '.';
+    for (;;) {
+      if (declaredPatterns(dir) !== undefined) return dir;
+      if (dir === '.') return '.';
+      dir = posix.dirname(dir);
+    }
+  };
+
+  const patternCache = new Map<string, string[] | undefined>();
+  /** The workspace globs a directory declares, from pnpm-workspace.yaml or a package.json `workspaces` field. */
+  const declaredPatterns = (dir: string): string[] | undefined => {
+    if (patternCache.has(dir)) return patternCache.get(dir);
+    let patterns: string[] | undefined;
+    try {
+      const read = readRegularFile({
+        path: join(root, dir, 'pnpm-workspace.yaml'),
+        maxBytes: MAX_WORKSPACE_YAML_BYTES
+      });
+      if (read.kind === 'text') {
+        const doc: unknown = parse(read.text);
+        // Without `packages`, pnpm takes every package.json below the file, which is the undeclared case.
+        patterns =
+          typeof doc === 'object' && doc !== null && 'packages' in doc
+            ? stringList(doc.packages)
+            : undefined;
+      }
+    } catch {
+      patterns = undefined;
+    }
+    patterns ??= readPackage(dir)?.workspaces;
+    patternCache.set(dir, patterns);
+    return patterns;
+  };
+
+  const workspaces = new Map<string, Workspace>();
+  /** The packages of the workspace rooted at `base`, from its declared globs; every package.json below it when it declares none. */
+  const workspaceOf = (base: string): Workspace => {
+    const known = workspaces.get(base);
+    if (known !== undefined) return known;
+    const patterns = declaredPatterns(base);
+    let found: Workspace;
+    if (patterns === undefined) {
+      found = {
+        packages: allPackageDirs().filter(
+          (dir) => dir === base || base === '.' || dir.startsWith(`${base}/`)
+        ),
+        truncated: walkCut
+      };
+    } else {
+      const included = new Set<string>();
+      const excluded = new Set<string>();
+      let truncated = false;
+      for (const raw of patterns) {
+        const negated = raw.startsWith('!');
+        const { dirs, truncated: cut } = expandGlob({ base, glob: negated ? raw.slice(1) : raw });
+        if (cut) truncated = true;
+        for (const dir of dirs) (negated ? excluded : included).add(dir);
+      }
+      found = {
+        packages: [...included]
+          .filter((dir) => dir !== base && !excluded.has(dir) && readPackage(dir) !== undefined)
+          .sort(),
+        truncated
+      };
+    }
+    workspaces.set(base, found);
+    return found;
+  };
+
+  /**
+   * The workspace packages a `--filter` or `-r` reference runs in: the packages the selectors pick, or
+   * every package for `-r` (a declared workspace's root is not one, as in pnpm). `resolvable` is false when a
+   * selector, or a workspace glob, is beyond what the check can list.
+   */
+  const selectedDirs = (ref: ScriptRef): { dirs: string[]; why?: string } => {
+    const base = workspaceRoot(ref.dirs);
+    const workspace = workspaceOf(base);
+    let why: string | undefined = workspace.truncated ? WALK_LIMIT : undefined;
+    if ((ref.filters?.length ?? 0) === 0)
+      return { dirs: workspace.packages, ...(why === undefined ? {} : { why }) };
+    // A filter may pick the workspace root's own package, which `-r` leaves out.
+    const candidates = [...new Set([base, ...workspace.packages])];
+    const picked = new Set<string>();
+    for (const raw of ref.filters ?? []) {
+      const selector = parseSelector(raw);
+      if (selector === undefined) {
+        why ??=
+          'a --filter selector the check cannot list (an expression, or a graph or changed-file selector)';
+        continue;
+      }
+      if (selector.kind === 'name') {
+        for (const dir of candidates) {
+          const name = readPackage(dir)?.name;
+          if (name !== undefined && wildcard({ pattern: selector.value, text: name }))
+            picked.add(dir);
+        }
+      } else {
+        const { dirs, truncated } = expandGlob({ base, glob: selector.value });
+        if (truncated) why ??= WALK_LIMIT;
+        for (const dir of dirs) if (candidates.includes(dir)) picked.add(dir);
+      }
+    }
+    return { dirs: [...picked], ...(why === undefined ? {} : { why }) };
+  };
+
   const lookup = (ref: ScriptRef): ScriptLookup => {
     const named = ref.dirs.map(relativeDirectory);
     const dirs = new Set<string>();
-    if (ref.dirs.length === 0) dirs.add('.');
-    for (const dir of named) if (dir !== undefined) dirs.add(dir);
-    if (ref.wide) for (const dir of allPackageDirs()) dirs.add(dir);
+    /** Why an absent script is not known to be absent: the first limit the lookup ran into. */
+    let why = ref.unplaced;
+    let walked = false;
+    const walkAll = (): void => {
+      walked = true;
+      for (const dir of allPackageDirs()) dirs.add(dir);
+    };
+    if ((ref.filters?.length ?? 0) > 0 || ref.recursive === true) {
+      // `--filter` and `-r` name workspace packages, not the directory the command runs in.
+      const selected = selectedDirs(ref);
+      for (const dir of selected.dirs) dirs.add(dir);
+      why ??= selected.why;
+      // A selection the check cannot list, or one that names no package it can see, reads every package: a
+      // script defined anywhere still counts, so a publish behind an unmatched selector is not hidden.
+      if (selected.why !== undefined || selected.dirs.length === 0) walkAll();
+    } else {
+      if (ref.dirs.length === 0) dirs.add('.');
+      for (const dir of named) if (dir !== undefined) dirs.add(dir);
+      if (ref.wide) walkAll();
+    }
     const bodies: string[] = [];
+    const bodyDirs: string[] = [];
     let defined = false;
     for (const dir of dirs) {
       const scripts = readScripts(dir);
@@ -113,13 +400,25 @@ export const createScriptReader = (root: string): ScriptReader => {
         const body = scripts[key];
         if (body === undefined) continue;
         bodies.push(body);
+        bodyDirs.push(dir);
         if (key === ref.name) defined = true;
       }
     }
-    const exact = ref.dirs.every(
-      (dir) => relativeDirectory(dir) !== undefined && PLAIN_PATH.test(dir)
-    );
-    return { defined, bodies, exact };
+    for (const dir of ref.dirs) {
+      if (relativeDirectory(dir) === undefined)
+        why ??= 'a directory built at run time, or outside the repository';
+      else if (!PLAIN_PATH.test(dir))
+        why ??= 'a directory name the check does not read as a plain path';
+    }
+    // A walk that stopped at its limit cannot say a script is absent from every package.
+    if (walked && walkCut) why ??= WALK_LIMIT;
+    return {
+      defined,
+      bodies,
+      bodyDirs,
+      exact: why === undefined,
+      ...(why === undefined ? {} : { why })
+    };
   };
 
   return { lookup };

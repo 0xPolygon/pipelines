@@ -148,8 +148,11 @@ export interface JobScan {
   blockedNpmUpgrades: string[];
   /** Package scripts the job runs by name that no package.json the checker reads defines. */
   unresolvedScripts: string[];
-  /** The part of `unresolvedScripts` run at the top level where the check cannot tell which package.json applies. */
-  unplacedScripts: string[];
+  /**
+   * The part of `unresolvedScripts` the check could not judge, each with the limit that stopped it: where the
+   * script runs, or which packages it reaches, is not known exactly, so its absence is not known either.
+   */
+  unplacedScripts: { name: string; reason: string }[];
 }
 
 export interface ScannedFile {

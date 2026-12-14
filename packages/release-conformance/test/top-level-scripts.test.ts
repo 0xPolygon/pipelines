@@ -116,7 +116,11 @@ void describe('an unresolved top-level script in an id-token job', () => {
     });
     assert.ok(!fires(findings));
     const notice = findings.find((f) => f.ruleId === 'publisher/unclassified-id-token');
-    assert.ok(notice?.message.includes('not resolvable here'));
+    assert.ok(
+      notice?.message.includes(
+        'could not resolve build: the working directory is built from an expression'
+      )
+    );
   });
 
   void it('stays a notice when a job default working-directory is an expression', () => {
@@ -146,7 +150,11 @@ void describe('an unresolved top-level script in an id-token job', () => {
     });
     assert.ok(!fires(findings));
     const notice = findings.find((f) => f.ruleId === 'publisher/unclassified-id-token');
-    assert.ok(notice?.message.includes('not resolvable here'));
+    assert.ok(
+      notice?.message.includes(
+        'could not resolve build: a callable workflow with no same-repository caller'
+      )
+    );
   });
 
   void it('fires in a callable workflow that a workflow of the same repository calls', () => {

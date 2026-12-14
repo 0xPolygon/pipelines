@@ -4,6 +4,8 @@
  * command refers to. Nothing here runs a command; it only reads text.
  */
 
+import { posix } from 'node:path';
+
 /** Length of a backslash-newline at `at` (2, or 3 for CRLF), else 0: the only place bash joins two lines. */
 const continuationLength = (text: string, at: number): number => {
   if (text[at + 1] === '\n') return 2;
@@ -80,6 +82,14 @@ export interface ScriptRef {
   dirs: string[];
   /** True when the command runs in several workspace packages (`-r`, `--filter`, `--workspaces`). */
   wide: boolean;
+  /** A bare `pnpm <word>` / `yarn <word>`: the word may be a package binary rather than a script. */
+  bare?: boolean;
+  /** Why the directory the command runs in is not known exactly (a `cd` the check cannot follow). */
+  unplaced?: string;
+  /** pnpm `--filter` / `-F` selectors as written: the script runs only in the workspace packages they pick. */
+  filters?: string[];
+  /** pnpm `-r` / `--recursive`: the script runs in every workspace package that defines it. */
+  recursive?: boolean;
 }
 
 export interface ShellFacts {
@@ -1125,6 +1135,9 @@ const classifyManagerWords = ({
   // Every package-manager command may run code; only a confined install (and `config get`) clears it below.
   const facts: ShellFacts = { ...noFacts(), runsOther: true };
   const flagDirs: string[] = [];
+  const filters: string[] = [];
+  let recursive = false;
+  let ifPresent = false;
   let wide = false;
   const words: string[] = [];
   let global = false;
@@ -1161,6 +1174,12 @@ const classifyManagerWords = ({
         index += 1;
       }
       if (DIR_FLAGS.has(flag) && value !== undefined) flagDirs.push(value);
+      if (manager === 'pnpm') {
+        if ((flag === '--filter' || flag === '-F') && value !== undefined)
+          filters.push(unquote(value));
+        if (flag === '-r' || flag === '--recursive') recursive = true;
+      }
+      if (flag === '--if-present') ifPresent = true;
       continue;
     }
     // A function's forwarded arguments (`pnpm "$@" install`) are the caller's flags, not a subcommand.
@@ -1173,6 +1192,13 @@ const classifyManagerWords = ({
   // An install that says both "ignore scripts" and "do not" is read: it is not known which one wins.
   if (overridden) ignoreScripts = false;
   const where = [...flagDirs, ...dirs];
+  // Which workspace packages a pnpm script reference names, kept apart from `wide` so the lookup can resolve it.
+  // `--if-present` says the script may be absent, so its absence is not worth a notice either.
+  const selection: Pick<ScriptRef, 'filters' | 'recursive' | 'optional'> = {
+    ...(filters.length > 0 ? { filters } : {}),
+    ...(recursive ? { recursive } : {}),
+    ...(ifPresent ? { optional: true } : {})
+  };
   const isPublish = publishWordTest(manager);
   if (sub === undefined) {
     // A bare `yarn` installs dependencies, and with them runs the lifecycle scripts of every workspace package.
@@ -1200,7 +1226,7 @@ const classifyManagerWords = ({
   }
   if (RUN_SUBCOMMANDS.has(sub)) {
     if (second !== undefined) {
-      facts.scripts.push({ name: second, dirs: where, wide });
+      facts.scripts.push({ name: second, dirs: where, wide, ...selection });
       facts.runsCode = CODE_SCRIPTS.test(second);
     }
     return facts;
@@ -1294,7 +1320,9 @@ const classifyManagerWords = ({
         name,
         optional: true,
         dirs: where,
-        wide: wide || INSTALL_SUBCOMMANDS.has(sub) || REBUILD_SUBCOMMANDS.has(sub)
+        wide: wide || INSTALL_SUBCOMMANDS.has(sub) || REBUILD_SUBCOMMANDS.has(sub),
+        // An install reads every package's lifecycle scripts whatever it selects, so only a script run by name is narrowed.
+        ...(INSTALL_SUBCOMMANDS.has(sub) || REBUILD_SUBCOMMANDS.has(sub) ? {} : selection)
       });
     return facts;
   }
@@ -1308,7 +1336,7 @@ const classifyManagerWords = ({
   // `pnpm <script>` and `yarn <script>` run a package script by name, or a package binary of that
   // name; `pnpm wrangler publish` publishes with wrangler, not with the package manager.
   if ((manager === 'pnpm' || manager === 'yarn') && !BUILTIN_COMMANDS.has(sub)) {
-    facts.scripts.push({ name: sub, dirs: where, wide });
+    facts.scripts.push({ name: sub, dirs: where, wide, bare: true, ...selection });
     const ran = classify({ words, dirs: where, depth: depth + 1 });
     if (ran.publishes) facts.publishes = true;
     facts.registryRunners.push(...ran.registryRunners);
@@ -1376,6 +1404,8 @@ const splitOnce = ({
   let quote: '"' | "'" | undefined;
   let quoteAt = -1;
   let lineStart = 0;
+  /** Open parentheses: a subshell that starts a command, or a command substitution. */
+  const parens: Array<'subshell' | 'substitution'> = [];
   const push = (): void => {
     if (current.trim() !== '') segments.push(current);
     current = '';
@@ -1473,10 +1503,25 @@ const splitOnce = ({
     }
     if ((char === '$' || char === '<' || char === '>') && text[at + 1] === '(') {
       push();
+      parens.push('substitution');
       at += 2;
       continue;
     }
-    if (char === ')' || char === ';') {
+    // A `(` that begins a command opens a subshell; its closing parenthesis is kept as a marker segment so a
+    // `cd` inside it can be undone there.
+    if (char === '(' && !prose && current.trim() === '') {
+      parens.push('subshell');
+      current += char;
+      at += 1;
+      continue;
+    }
+    if (char === ')') {
+      push();
+      if (parens.pop() === 'subshell') segments.push(SUBSHELL_END);
+      at += 1;
+      continue;
+    }
+    if (char === ';') {
       push();
       at += 1;
       continue;
@@ -1724,10 +1769,13 @@ export const analyzeShell = ({
   actionPathVars,
   prose = false,
   depth = 0,
-  publishingScript
+  publishingScript,
+  unplacedWhy
 }: {
   text: string;
   baseDirs?: string[];
+  /** Set when the directory the text starts in is already not known exactly: every script it names inherits the reason. */
+  unplacedWhy?: string;
   /**
    * Set only for the steps of a composite action: the names of environment
    * variables the step sets from `github.action_path`. A `node` command whose
@@ -1741,7 +1789,11 @@ export const analyzeShell = ({
 }): ShellFacts => {
   if (depth > MAX_DEPTH) return tooDeepFacts();
   const facts = noFacts();
-  let cwd: string | undefined;
+  // The directories the text runs in, composed from `baseDirs` and every `cd` so far, and why they are not known exactly.
+  let where = baseDirs;
+  let whereWhy = unplacedWhy;
+  const dirStack: Array<{ where: string[]; why: string | undefined }> = [];
+  const subshells: Array<{ where: string[]; why: string | undefined }> = [];
   let source = text.replace(CONTROL_MARK, '');
   if (actionPathVars !== undefined) {
     const names = ['GITHUB_ACTION_PATH', ...actionPathVars].map((n) =>
@@ -1756,17 +1808,30 @@ export const analyzeShell = ({
   }
   const normalized = stripCasePatterns(normalizeShell(source));
   const functions = definedFunctions(normalized);
-  for (const segment of splitSegments({ text: normalized, prose })) {
+  const readSegment = (segment: string): void => {
     const { words, prefixed } = commandWords(segment);
-    if (words.length === 0) continue;
-    if (words[0] === 'cd') {
-      cwd = words[1];
-      continue;
+    if (words.length === 0) return;
+    if (words[0] === 'cd' || words[0] === 'pushd' || words[0] === 'popd') {
+      const next = changeDirectory({ words, segment, where });
+      if (words[0] === 'pushd') dirStack.push({ where, why: whereWhy });
+      if (words[0] === 'popd') {
+        const back = dirStack.pop();
+        if (back === undefined) whereWhy ??= CD_UNKNOWN;
+        else {
+          where = back.where;
+          whereWhy = back.why;
+        }
+        return;
+      }
+      if (next.where === undefined) whereWhy ??= next.why;
+      else where = next.where;
+      return;
     }
-    const dirs = [...(cwd === undefined ? [] : [cwd]), ...baseDirs];
+    const dirs = where;
     const head = (words[0] ?? '').replace(/\(\)?$/, '');
-    if (functions.has(head)) continue;
+    if (functions.has(head)) return;
     const found = classify({ words, dirs });
+    if (whereWhy !== undefined) for (const script of found.scripts) script.unplaced ??= whereWhy;
     // A variable set in front of the command (a registry, a config path) is not read, so nothing is allowed.
     if (prefixed && words[0] !== 'corepack') Object.assign(found, withoutAllowedGlobal(found));
     if (found.npmUpgradeAttempt === true)
@@ -1787,7 +1852,74 @@ export const analyzeShell = ({
     for (const runner of found.registryRunners) facts.runnerSites.push({ runner, segment });
     if (takesCommandStrings(segment))
       for (const inner of quotedStrings(segment))
-        merge(facts, analyzeShell({ text: inner, baseDirs: dirs, prose: false, depth: depth + 1 }));
+        merge(
+          facts,
+          analyzeShell({
+            text: inner,
+            baseDirs: dirs,
+            prose: false,
+            depth: depth + 1,
+            ...(whereWhy === undefined ? {} : { unplacedWhy: whereWhy })
+          })
+        );
+  };
+  for (const segment of splitSegments({ text: normalized, prose })) {
+    // A subshell's `cd` ends with it: the directory is put back at the closing parenthesis.
+    if (segment === SUBSHELL_END) {
+      const outer = subshells.pop();
+      if (outer !== undefined) {
+        where = outer.where;
+        whereWhy = outer.why;
+      }
+      continue;
+    }
+    if (/^\s*\(/.test(segment)) subshells.push({ where, why: whereWhy });
+    readSegment(segment);
   }
   return facts;
+};
+
+/** A marker segment that stands for the closing parenthesis of a subshell. */
+const SUBSHELL_END = '\u0000)';
+
+const CD_UNKNOWN = 'a cd the check cannot follow exactly';
+/** A command that only runs when an earlier one succeeded or a loop body: a `cd` there may or may not have happened. */
+const CONDITIONAL_HEADS = new Set(['if', 'elif', 'then', 'else', 'do', 'while', 'until']);
+
+/**
+ * The directories after `cd <dir>` (or `pushd <dir>`) from `where`, composed with the directory it
+ * starts in, or the reason they are not known: no argument, `-`, a variable, `~`, a pattern, an absolute
+ * path, a `cd` inside a condition or loop, or one that leaves the repository.
+ */
+const changeDirectory = ({
+  words,
+  segment,
+  where
+}: {
+  words: string[];
+  segment: string;
+  where: string[];
+}): { where?: string[]; why?: string } => {
+  if (words[0] === 'popd') return { why: CD_UNKNOWN };
+  const first =
+    segment
+      .trim()
+      .replace(/^[({]+\s*/, '')
+      .split(/\s+/)[0] ?? '';
+  if (CONDITIONAL_HEADS.has(first)) return { why: CD_UNKNOWN };
+  const args = words.slice(1).filter((word) => word !== '--' && !/^-[PLe@]+$/.test(word));
+  const [target, ...extra] = args;
+  if (
+    target === undefined ||
+    extra.length > 0 ||
+    target === '-' ||
+    /[$`~*?[\]{}\\]/.test(target) ||
+    posix.isAbsolute(target)
+  )
+    return { why: CD_UNKNOWN };
+  const composed = (where.length === 0 ? ['.'] : where).map((dir) =>
+    posix.normalize(posix.join(dir, target))
+  );
+  if (composed.some((dir) => dir === '..' || dir.startsWith('../'))) return { why: CD_UNKNOWN };
+  return { where: composed };
 };
