@@ -274,6 +274,27 @@ const keyJobs = Object.entries(jobs)
 check('app private key and token minting only in: finalize version', keyJobs === 'finalize version', keyJobs);
 const secretJobs = ['build', 'collect-tags', 'attest', 'publish', 'snapshot'].filter((n) => /secrets\./.test(json(jobs[n])));
 check('build, collect-tags, attest, publish and snapshot reference no secrets.*', secretJobs.length === 0, secretJobs.join(' '));
+// Snapshot job: the checkout does not persist the job token, and only the two
+// steps that fetch (the fetch check and `changeset version`) are given git
+// auth; the install and the publish never see the token.
+const snap = jobs.snapshot?.steps ?? [];
+const snapCheckout = snap.find((st) => stepUses(st) === 'actions/checkout');
+check('snapshot checkout sets persist-credentials: false, with no zizmor artipacked suppression', snapCheckout?.with?.['persist-credentials'] === false && !/artipacked/.test(fs.readFileSync(relPath, 'utf8')), json(snapCheckout?.with));
+const gitAuth = (st) => /extraheader|GIT_CONFIG_|github\.token|GITHUB_TOKEN/.test(json(st));
+const snapAuthed = snap.filter(gitAuth).map((st) => st.name ?? '');
+check('snapshot: only the fetch check and Version snapshot carry git auth', json(snapAuthed) === json(['Check git can fetch (changesets deepens this shallow clone)', 'Version snapshot']), json(snapAuthed));
+const snapFetchSteps = snap.filter((st) => /extraheader/.test(json(st)));
+check('snapshot: both git steps pass the header through GIT_CONFIG_* in their own shell, from the job token', snapFetchSteps.length === 2 && snapFetchSteps.every((st) => st.env?.GITHUB_TOKEN === '${{ github.token }}' && /export GIT_CONFIG_COUNT=1/.test(st.run) && /export GIT_CONFIG_KEY_0='http\.https:\/\/github\.com\/\.extraheader'/.test(st.run) && /export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic \$auth"/.test(st.run) && /::add-mask::\$auth/.test(st.run)), json(snapFetchSteps.map((st) => st.name)));
+const snapInstall = snap.filter((st) => /pnpm install/.test(String(st.run ?? '')));
+const snapPublish = snap.filter((st) => /changeset publish/.test(String(st.run ?? '')));
+check('snapshot: exactly one install and one publish step, neither carrying git auth or the job token', snapInstall.length === 1 && snapPublish.length === 1 && ![...snapInstall, ...snapPublish].some(gitAuth), json([snapInstall.length, snapPublish.length]));
+check('snapshot: no job-level env and no step writes the token to GITHUB_ENV or a git config file', !('env' in (jobs.snapshot ?? {})) && !snap.some((st) => /GITHUB_ENV|git config|\.netrc|credential\./.test(String(st.run ?? ''))));
+// The token or the header built from it may not leave the step's own process
+// by any other route: the step output and state files, or a redirect or tee of
+// the token variables into a file (a later step could read it back).
+const tokenVar = String.raw`\$\{?(?:auth|GITHUB_TOKEN|GIT_CONFIG_VALUE_0)\b`;
+const writesToken = (run) => /GITHUB_OUTPUT|GITHUB_STATE/.test(run) || new RegExp(`(?:>|\\btee\\b)[^\\n]*${tokenVar}|${tokenVar}[^\\n]*(?:>|\\btee\\b)`).test(run);
+check('snapshot: no step writes the token to GITHUB_OUTPUT or GITHUB_STATE, or redirects or tees it into a file', !snap.some((st) => writesToken(String(st.run ?? ''))));
 check('no job-level or step-level env in build and publish', ['build', 'publish'].every((n) => !('env' in (jobs[n] ?? {})) && (jobs[n]?.steps ?? []).every((st) => !('env' in st))));
 
 // Guard: first release-guard step precedes anything that mints a token or publishes.
