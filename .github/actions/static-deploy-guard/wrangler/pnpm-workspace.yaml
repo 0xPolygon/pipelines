@@ -3,7 +3,7 @@
 # consuming repository's checkout) and reads nothing from it. The supply chain
 # settings are those of this repository's root workspace.
 blockExoticSubdeps: true
-minimumReleaseAge: 10080
+minimumReleaseAge: 20160
 minimumReleaseAgeExclude:
   - '@polygonlabs/*'
   - '@maticnetwork/*'
@@ -18,7 +18,7 @@ pmOnFail: ignore
 #
 # ws: miniflare, a dependency of wrangler, pins ws 8.21.0 exactly. That version
 # is affected by GHSA-37g9-w4hg-h9qr, fixed in 8.23.0, and no wrangler release
-# that is seven days old carries a miniflare with the fix. The range form means
+# that is fourteen days old carries a miniflare with the fix. The range form means
 # the override does nothing once miniflare asks for ws 8.23.0 or newer.
 #
 # sharp: miniflare lists sharp, which ships native @img packages, for local

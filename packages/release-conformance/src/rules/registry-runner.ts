@@ -4,6 +4,7 @@ import { join, posix } from 'node:path';
 import { LineCounter, isNode, parseDocument } from 'yaml';
 
 import type { ScriptReader } from '../package-scripts.ts';
+import type { ScriptRef } from '../shell-commands.ts';
 import type {
   Finding,
   JobModel,
@@ -17,7 +18,13 @@ import type {
 
 import { CALLEE_REPOSITORY, sameRepository } from '../canonical.ts';
 import { createScriptReader } from '../package-scripts.ts';
-import { installsThroughAction, localCallee, textRunnerHits } from '../repo-scan.ts';
+import {
+  installsThroughAction,
+  localCallee,
+  nestedRef,
+  scriptKey,
+  textRunnerHits
+} from '../repo-scan.ts';
 import { linkedParent, readRegularFile } from '../safe-read.ts';
 import { analyzeShell } from '../shell-commands.ts';
 import {
@@ -57,7 +64,8 @@ interface Hit {
 
 /**
  * Runners named by a piece of shell text, plus those in the body of a package script the text runs
- * (one level down, the same lookup the publish detection uses). In a credential context a text-level
+ * (and, in a job holding `id-token: write`, of the scripts those bodies run, the same reading the publish
+ * detection uses, so a wrapper cannot hide a runner). In a credential context a text-level
  * test adds a hit for every runner word the parser did not confirm, wherever it stands (a quoted
  * argument, a heredoc, a prose input), except in the two search-command forms the text test excuses.
  * `prose` text is never parsed as commands, so only the text-level test sees it.
@@ -67,6 +75,7 @@ const runnersIn = ({
   baseDirs,
   reader,
   credential,
+  followNested = false,
   prose = false,
   claudeArgs = false
 }: {
@@ -74,6 +83,8 @@ const runnersIn = ({
   baseDirs: string[];
   reader: ScriptReader;
   credential: boolean;
+  /** The job holds `id-token: write`: read the scripts a script body runs, not only the first. */
+  followNested?: boolean;
   prose?: boolean;
   /** The text is the `claude_args` input of the pinned claude-code-action, which it hands to the Claude CLI. */
   claudeArgs?: boolean;
@@ -110,8 +121,27 @@ const runnersIn = ({
     return facts;
   };
   const facts = read({ body: text, dirs: baseDirs });
-  for (const ref of facts?.scripts ?? [])
-    for (const body of reader.lookup(ref).bodies) read({ body, viaScript: ref.name, dirs: [] });
+  // A job without `id-token: write` reads only the scripts the text runs. A job with it also reads the
+  // scripts their bodies run, through the same reader and the same references the publish detection
+  // follows, each script once (which also ends a cycle).
+  const seen = new Set<string>();
+  const readScript = ({ ref, deeper }: { ref: ScriptRef; deeper: boolean }): void => {
+    for (const body of reader.lookup(ref).bodies) {
+      const inner = read({ body, viaScript: ref.name, dirs: [] });
+      if (!deeper || inner === undefined) continue;
+      for (const next of inner.scripts) {
+        const nestedScript = nestedRef({ inner: next, outer: ref });
+        const key = scriptKey(nestedScript);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        readScript({ ref: nestedScript, deeper });
+      }
+    }
+  };
+  for (const ref of facts?.scripts ?? []) {
+    seen.add(scriptKey(ref));
+    readScript({ ref, deeper: followNested });
+  }
   return hits;
 };
 
@@ -388,8 +418,9 @@ const actionAsFile = ({ file, text }: { file: string; text: string }): ScannedFi
 /**
  * `runner/registry-fetch`: no registry-fetching runner (`npx`, `pnpx`, `bunx`, `bun x`, `npm exec`,
  * `npm x`, `pnpm dlx`, `yarn dlx`) in any workflow step or `with:` string, in a composite action the
- * repository has or uses, or in a package script a command runs (one level; a root install reads every
- * workspace package's install-time scripts). It reads every workflow, not only the release ones: a fetch
+ * repository has or uses, or in a package script a command runs (one level, or the whole chain of
+ * scripts in a job holding `id-token: write`; a root install reads every workspace package's
+ * install-time scripts). It reads every workflow, not only the release ones: a fetch
  * at run time bypasses the lockfile wherever it happens. `pnpm exec` resolves from the lockfile and is
  * allowed. In a job that holds a credential the finding carries the never-waivable id, and so does
  * any runner word the text-level test finds that the parser did not confirm. A composite action counts
@@ -452,15 +483,17 @@ export const checkRegistryRunners = ({
   const readStep = ({
     step,
     baseDirs,
-    credential
+    credential,
+    followNested = false
   }: {
     step: Pick<StepModel, 'uses' | 'with'> & { run?: string };
     baseDirs: string[];
     credential: boolean;
+    followNested?: boolean;
   }): Hit[] => {
     const hits: Hit[] = [];
     if (step.run !== undefined)
-      hits.push(...runnersIn({ text: step.run, baseDirs, reader, credential }));
+      hits.push(...runnersIn({ text: step.run, baseDirs, reader, credential, followNested }));
     if (step.uses !== undefined) {
       for (const [key, value] of Object.entries(step.with))
         hits.push(
@@ -469,12 +502,15 @@ export const checkRegistryRunners = ({
             baseDirs,
             reader,
             credential,
+            followNested,
             prose: PROSE_KEY.test(key),
             claudeArgs: key === 'claude_args' && isPinnedClaudeAction(step.uses)
           })
         );
       if (installsThroughAction({ uses: step.uses?.raw, with: step.with }))
-        hits.push(...runnersIn({ text: 'pnpm install', baseDirs, reader, credential }));
+        hits.push(
+          ...runnersIn({ text: 'pnpm install', baseDirs, reader, credential, followNested })
+        );
     }
     return hits;
   };
@@ -496,11 +532,9 @@ export const checkRegistryRunners = ({
     const lines = model.text.split('\n');
     for (const job of model.jobs) {
       const info = file.jobs.find((candidate) => candidate.jobId === job.id);
-      const credential = holdsCredential({
-        job,
-        info,
-        inheritsIdToken: job.defaultTokenPermissions && callerGrants(model.file, new Set())
-      });
+      const inheritsIdToken = job.defaultTokenPermissions && callerGrants(model.file, new Set());
+      const credential = holdsCredential({ job, info, inheritsIdToken });
+      const followNested = grantsIdToken(job) || inheritsIdToken;
       const jobDirs = job.workingDirectory === undefined ? [] : [job.workingDirectory];
       for (const [key, value] of Object.entries(job.withValues))
         emit({
@@ -512,6 +546,7 @@ export const checkRegistryRunners = ({
             baseDirs: jobDirs,
             reader,
             credential,
+            followNested,
             prose: PROSE_KEY.test(key)
           }),
           credential
@@ -523,7 +558,7 @@ export const checkRegistryRunners = ({
           file: model.file,
           lines,
           from: step.line,
-          hits: readStep({ step, baseDirs, credential }),
+          hits: readStep({ step, baseDirs, credential, followNested }),
           credential
         });
         if (step.uses === undefined) continue;
