@@ -4,6 +4,10 @@ updates:
   # pick the new versions up when they bump their pin of this repo.
   - package-ecosystem: github-actions
     directories: ['/', '/.github/actions/*']
+    # gh-aw compiled workflows take their pins from the gh-aw release they are
+    # compiled with; a bump here would leave them out of sync with their .md.
+    # Upgrade by recompiling (see scripts/test-polygon-autofix-workflow.sh).
+    exclude-paths: ['.github/workflows/*.lock.yml']
     schedule:
       interval: weekly
       day: monday

@@ -1,0 +1,109 @@
+# Thin trigger for Polygon Autofix (ai-platform-polygon-autofix.lock.yml, compiled with
+# gh-aw from ai-platform-polygon-autofix.md). This file owns the event triggers,
+# permissions, concurrency and per-repo settings; all logic lives in the
+# reusable workflow. Consuming repos copy this file, add the
+# OPENROUTER_API_KEY repository secret, and point `uses:` at:
+#   0xPolygon/pipelines/.github/workflows/ai-platform-polygon-autofix.lock.yml@main
+#
+# Add GH_AW_CI_TRIGGER_TOKEN too: a fine-grained PAT, ideally a machine
+# user's, with Contents read and write on the repository. Without it, commits
+# the bot pushes start no CI: GitHub runs no workflows for a push made with
+# GITHUB_TOKEN. When a run pushes exactly one commit, gh-aw pushes an extra
+# empty commit with this token, and CI runs as the PAT's owner, who needs
+# write access. A GitHub App installation token does not work here: it
+# expires after an hour.
+#
+# Per-repo settings:
+#   - `model` and `detection_model` below: any OpenRouter model ID.
+#   - Actions variables GH_AW_DEFAULT_MAX_AI_CREDITS (agent budget per run,
+#     default 1000 = 10 USD), GH_AW_DEFAULT_DETECTION_MAX_AI_CREDITS
+#     (detection budget, default 400) and GH_AW_DEFAULT_MAX_DAILY_AI_CREDITS
+#     (all runs in 24 hours, default 5000 = 50 USD; a run over it is blocked).
+#     Repository or organization level.
+#
+# Do not run this next to the Claude autofix (ai-platform-claude-autofix-
+# trigger.yml) in the same repository: both would answer the same events.
+
+name: Polygon Autofix
+
+on:
+  pull_request_review:
+    types: [submitted]
+  # CI failures. GitHub does not fire check_suite for suites created by
+  # Actions, so the Actions workflows to watch must be named here. List
+  # every workflow whose failure the bot should try to fix (by `name:`).
+  # zizmor flags workflow_run because it runs with the base repository's
+  # token. The reusable workflow's `resolve` job skips fork PRs and actors
+  # without write access, and the agent runs no repository code.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: ['CI Trigger']
+    types: [completed]
+  # Non-Actions check apps (CodeQL default setup, codecov, ...).
+  check_suite:
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  # Keep this job id: the workflow skips its own check runs by their
+  # "polygon-autofix / " prefix, so a crashed run cannot trigger itself.
+  # The review dedupe also finds earlier runs' agent jobs by this prefix.
+  polygon-autofix:
+    # The first line skips the run in the shared-workflow repository, which
+    # has no OPENROUTER_API_KEY and runs the Claude autofix instead. In a
+    # consumer copy it is always true: keep it as it is. The rest drops events
+    # that can never need a fix (approvals, plain comments, passing checks)
+    # before they queue below. The reusable workflow's `resolve` job makes the
+    # full decision; this filter must stay looser than it.
+    if: >-
+      github.repository != '0xPolygon/pipelines' && (
+        (github.event_name == 'pull_request_review' && (
+          github.event.review.state == 'changes_requested' ||
+          (github.event.review.state == 'commented' &&
+            github.event.review.user.login == 'claude[bot]' &&
+            startsWith(github.event.review.body, 'Changes needed:')))) ||
+        (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'failure') ||
+        (github.event_name == 'check_suite' && github.event.check_suite.conclusion == 'failure')
+      )
+    # One run per pull request branch at a time, across the review and CI
+    # paths, so each run reads the head only after the previous run has
+    # pushed. Keyed by branch because a CI event does not name its pull
+    # request. `queue: max` keeps every pending run; the Actions default keeps
+    # only the newest and drops the rest. Keep the `polygon-autofix-branch-`
+    # prefix: the agent job uses `polygon-autofix-pr-`, and a shared name
+    # would deadlock.
+    concurrency:
+      group: polygon-autofix-branch-${{ github.event.pull_request.head.ref || github.event.workflow_run.head_branch || github.event.check_suite.head_branch || github.run_id }}
+      cancel-in-progress: false
+      queue: max
+    # The superset of every job's scopes in the reusable workflow. Only its
+    # safe_outputs, notify, conclusion and resolve jobs get write scopes; the
+    # agent's token is read-only.
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      id-token: write
+      issues: write
+      pull-requests: write
+    uses: ./.github/workflows/ai-platform-polygon-autofix.lock.yml
+    secrets:
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      # Optional, but without it fix commits start no CI (see the header).
+      GH_AW_CI_TRIGGER_TOKEN: ${{ secrets.GH_AW_CI_TRIGGER_TOKEN }}
+    with:
+      # OpenRouter model IDs, copied from openrouter.ai/models. Pick per repo:
+      # an open-weight model (moonshotai/kimi-k3), Anthropic
+      # (anthropic/claude-sonnet-4), OpenAI or any other model with tool
+      # calling. The detection model reviews each patch before it is pushed
+      # and can be smaller and cheaper.
+      model: anthropic/claude-sonnet-4
+      detection_model: anthropic/claude-sonnet-4
+      # Autofix commits per pull request before the kill-switch label.
+      # max_attempts: 3
+      # Model turns per run.
+      # max_turns: 60
+      # Bot actors allowed to trigger a run (reviewers on
+      # pull_request_review, the pusher on workflow_run, the check app on
+      # check_suite). The default is empty: no bot passes unless named.
+      # allowed_bots: 'claude[bot],my-reviewer[bot]'
