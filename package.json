@@ -37,8 +37,9 @@
     "test:claude-autofix-guards": "bash scripts/test-claude-autofix-guards.sh",
     "test:claude-gate": "node --test .github/scripts/apps-claude-gate.test.ts",
     "test:persist-credentials": "bash scripts/test-persist-credentials.sh",
+    "test:release-bot-skip": "bash scripts/test-release-bot-skip.sh",
     "test:release-tagging-fixtures": "bash scripts/test-release-tagging-fixtures.sh",
-    "test": "pnpm run test:slack-pr-merged && pnpm run test:claude-autofix-guards && pnpm run test:claude-gate && pnpm run test:actions && pnpm run test:publish-environment && pnpm run test:npm-release-workflow && pnpm run test:release-conformance && pnpm run test:release-conformance-workflow && pnpm run test:docker-test-action && pnpm run test:static-deploy-workflow && pnpm run test:persist-credentials"
+    "test": "pnpm run test:slack-pr-merged && pnpm run test:claude-autofix-guards && pnpm run test:claude-gate && pnpm run test:actions && pnpm run test:publish-environment && pnpm run test:npm-release-workflow && pnpm run test:release-conformance && pnpm run test:release-conformance-workflow && pnpm run test:docker-test-action && pnpm run test:static-deploy-workflow && pnpm run test:persist-credentials && pnpm run test:release-bot-skip"
   },
   "devDependencies": {
     "@changesets/cli": "^2.30.0",

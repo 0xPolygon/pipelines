@@ -8,9 +8,10 @@ permissions: {}
 jobs:
   drift-check:
     name: Codegen drift check
-    # changeset-release/* branches contain only version bumps and changelog
-    # entries; nothing in them can drift codegen.
-    if: "!startsWith(github.head_ref, 'changeset-release/')"
+    # Skipped for the release bot's own changeset-release/* pull requests in
+    # the same repository, which contain only version bumps and changelog
+    # entries.
+    if: "!(startsWith(github.head_ref, 'changeset-release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == '0xpolygon-changesets-release-bot[bot]')"
     runs-on: ubuntu-latest
     permissions:
       contents: read
