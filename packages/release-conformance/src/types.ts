@@ -65,6 +65,8 @@ export interface StepModel {
   envSecretRefs: EnvSecretRef[];
   /** A key or value of the step's `env` names the registry, an `.npmrc` or an npm config variable. */
   registryEnv: boolean;
+  /** A key or value of the step's `env` names the setting that adds the workspace root to `-r`. */
+  rootEnv: boolean;
   /** Literal `working-directory`, when the step sets one. */
   workingDirectory?: string;
   /** The step's `working-directory` holds an expression, so where it runs is not known. */
@@ -92,6 +94,8 @@ export interface JobModel {
   envSecretRefs: EnvSecretRef[];
   /** A key or value of the job's or the workflow's `env` names the registry, an `.npmrc` or an npm config variable. */
   registryEnv: boolean;
+  /** A key or value of the job's or the workflow's `env` names the setting that adds the workspace root to `-r`. */
+  rootEnv: boolean;
   /** Secret references in `container.env` and `services.*.env`: code in those containers reads them. */
   containerEnvRefs: EnvSecretRef[];
   /** Literal `defaults.run.working-directory` of the job or the workflow, when set. */

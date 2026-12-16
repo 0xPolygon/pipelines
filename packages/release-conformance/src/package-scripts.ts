@@ -6,6 +6,7 @@ import { parse } from 'yaml';
 import type { ScriptRef } from './shell-commands.ts';
 
 import { readRegularFile } from './safe-read.ts';
+import { INCLUDE_ROOT_SETTING } from './shell-commands.ts';
 
 const MAX_PACKAGE_JSON_BYTES = 1_000_000;
 const MAX_WORKSPACE_YAML_BYTES = 1_000_000;
@@ -38,11 +39,19 @@ export interface ScriptLookup {
   onlyUnplaced: boolean;
   /** The limit that made the lookup inexact, in words; set exactly when `exact` is false. */
   why?: string;
+  /**
+   * Set when the selection (`--filter`, `-r`, a workspace flag) was not resolved exactly, and then every
+   * package plus the root was read: the selector as written, with "is not resolved exactly".
+   */
+  selectionWhy?: string;
+  /** The selection is the only limit: every package and the root were read in full, so an absent script is absent everywhere. */
+  onlySelection: boolean;
 }
 
 const PLAIN_PATH = /^[A-Za-z0-9_./@+-]+$/;
 const WALK_LIMIT = `the package walk reached its limit (depth ${MAX_WALK_DEPTH}, ${MAX_WALK_DIRECTORIES} directories)`;
 const GLOB_CHARACTER = /[*?]/;
+const FILTER_FLAG = { pnpm: '--filter', npm: '--workspace', yarn: 'yarn workspace' } as const;
 
 export interface ScriptReader {
   lookup: (ref: ScriptRef) => ScriptLookup;
@@ -82,27 +91,13 @@ const wildcard = ({ pattern, text }: { pattern: string; text: string }): boolean
   return p === pattern.length;
 };
 
-type Selector = { kind: 'name' | 'path'; value: string };
-
 /**
- * One pnpm `--filter` value as a package-name pattern or a directory pattern. A selector that is
- * built at run time, or that walks the dependency graph (`...pkg`, `pkg...`, `^pkg`), changed files
- * (`[ref]`) or an exclusion (`!pkg`), names packages the check cannot list, so it returns undefined.
+ * What a selector may be written as and still be read exactly: a plain package name or a plain relative
+ * path. Anything else (a pattern, a graph or changed-file selector, an expression, braces, an
+ * exclusion) names packages the check cannot list one by one.
  */
-const parseSelector = (raw: string): Selector | undefined => {
-  const value = raw.trim();
-  if (value === '' || /[$`()[\]]/.test(value) || value.includes('...')) return undefined;
-  if (value.startsWith('!') || value.startsWith('^')) return undefined;
-  if (value.startsWith('{')) {
-    if (!value.endsWith('}') || value.slice(1, -1).includes('{')) return undefined;
-    return { kind: 'path', value: value.slice(1, -1) };
-  }
-  if (value.includes('{') || value.includes('}')) return undefined;
-  if (value === '.' || value.startsWith('./') || value.startsWith('../') || value.startsWith('/'))
-    return { kind: 'path', value };
-  return { kind: 'name', value };
-};
-
+const PLAIN_NAME = /^@?[A-Za-z0-9_.+~-]+(?:\/[A-Za-z0-9_.+~-]+)?$/;
+const WORKSPACE_GLOB_CHARACTERS = /^[A-Za-z0-9_.@+/*?-]+$/;
 interface PackageFile {
   name?: string;
   scripts: Record<string, string> | undefined;
@@ -118,6 +113,8 @@ interface Workspace {
   packages: string[];
   /** A workspace glob was too large to list, so the list may be short. */
   truncated: boolean;
+  /** A workspace glob uses a form the check does not expand (braces, character classes, extglobs), so the list may be short. */
+  unexpanded: boolean;
 }
 
 const stringList = (value: unknown): string[] | undefined =>
@@ -314,15 +311,19 @@ export const createScriptReader = (root: string): ScriptReader => {
         packages: allPackageDirs().filter(
           (dir) => dir === base || base === '.' || dir.startsWith(`${base}/`)
         ),
-        truncated: walkCut
+        truncated: walkCut,
+        unexpanded: false
       };
     } else {
       const included = new Set<string>();
       const excluded = new Set<string>();
       let truncated = false;
+      let unexpanded = false;
       for (const raw of patterns) {
         const negated = raw.startsWith('!');
-        const { dirs, truncated: cut } = expandGlob({ base, glob: negated ? raw.slice(1) : raw });
+        const glob = negated ? raw.slice(1) : raw;
+        if (!WORKSPACE_GLOB_CHARACTERS.test(glob)) unexpanded = true;
+        const { dirs, truncated: cut } = expandGlob({ base, glob });
         if (cut) truncated = true;
         for (const dir of dirs) (negated ? excluded : included).add(dir);
       }
@@ -330,47 +331,127 @@ export const createScriptReader = (root: string): ScriptReader => {
         packages: [...included]
           .filter((dir) => dir !== base && !excluded.has(dir) && readPackage(dir) !== undefined)
           .sort(),
-        truncated
+        truncated,
+        unexpanded
       };
     }
     workspaces.set(base, found);
     return found;
   };
 
+  const rootSettingCache = new Map<string, boolean>();
   /**
-   * The workspace packages a `--filter` or `-r` reference runs in: the packages the selectors pick, or
-   * every package for `-r` (a declared workspace's root is not one, as in pnpm). `resolvable` is false when a
-   * selector, or a workspace glob, is beyond what the check can list.
+   * True when the workspace root may be one of the packages `-r` runs in: a setting that adds it is named in
+   * `.npmrc`, `pnpm-workspace.yaml` or the root package.json, or one of those files cannot be read. Settings
+   * the repository does not hold (a user-level config, the job's environment) are not visible here.
    */
-  const selectedDirs = (ref: ScriptRef): { dirs: string[]; why?: string } => {
-    const base = workspaceRoot(ref.dirs);
-    const workspace = workspaceOf(base);
-    let why: string | undefined = workspace.truncated ? WALK_LIMIT : undefined;
-    if ((ref.filters?.length ?? 0) === 0)
-      return { dirs: workspace.packages, ...(why === undefined ? {} : { why }) };
-    // A filter may pick the workspace root's own package, which `-r` leaves out.
-    const candidates = [...new Set([base, ...workspace.packages])];
-    const picked = new Set<string>();
-    for (const raw of ref.filters ?? []) {
-      const selector = parseSelector(raw);
-      if (selector === undefined) {
-        why ??=
-          'a --filter selector the check cannot list (an expression, or a graph or changed-file selector)';
-        continue;
-      }
-      if (selector.kind === 'name') {
-        for (const dir of candidates) {
-          const name = readPackage(dir)?.name;
-          if (name !== undefined && wildcard({ pattern: selector.value, text: name }))
-            picked.add(dir);
-        }
-      } else {
-        const { dirs, truncated } = expandGlob({ base, glob: selector.value });
-        if (truncated) why ??= WALK_LIMIT;
-        for (const dir of dirs) if (candidates.includes(dir)) picked.add(dir);
+  const rootMayBeIncluded = (base: string): boolean => {
+    const known = rootSettingCache.get(base);
+    if (known !== undefined) return known;
+    let may = false;
+    for (const name of ['.npmrc', 'pnpm-workspace.yaml', 'package.json']) {
+      try {
+        const read = readRegularFile({
+          path: join(root, base, name),
+          maxBytes: MAX_WORKSPACE_YAML_BYTES
+        });
+        if (read.kind === 'text' ? INCLUDE_ROOT_SETTING.test(read.text) : read.kind !== 'missing')
+          may = true;
+      } catch {
+        may = true;
       }
     }
-    return { dirs: [...picked], ...(why === undefined ? {} : { why }) };
+    rootSettingCache.set(base, may);
+    return may;
+  };
+
+  interface Selection {
+    /** The packages an exactly resolved selection runs in. */
+    dirs: string[];
+    /** Set when the selection is not resolved exactly: the selector as written, with "is not resolved exactly". */
+    inexact?: string;
+    /** Set when the workspace listing itself may be short (a glob too large to list). */
+    limit?: string;
+    /** Every package of the workspace and its root, read when the selection is not exact. */
+    candidates: string[];
+  }
+
+  /**
+   * The workspace packages a `--filter`, `-r` or workspace-flag reference runs in. A selection is exact only
+   * for an exact package name, or an exact path from the directory the command runs in, against a workspace
+   * whose globs were all expanded; `-r` is exact only when the workspace root cannot be one of its packages.
+   * Anything else (a pattern, a name that matches no package exactly, a selector the check does not model, a
+   * selection that only partly matches) is reported in `inexact`, and the caller reads every package.
+   */
+  const selectedDirs = (ref: ScriptRef): Selection => {
+    const base = workspaceRoot(ref.dirs);
+    const workspace = workspaceOf(base);
+    const candidates = [...new Set([base, ...workspace.packages])];
+    const limit = workspace.truncated ? WALK_LIMIT : undefined;
+    const result = (partial: { dirs: string[]; inexact?: string }): Selection => ({
+      ...partial,
+      candidates,
+      ...(limit === undefined ? {} : { limit })
+    });
+    const filters = ref.filters ?? [];
+    const unmodelled = ref.unmodelled ?? [];
+    const first = unmodelled[0];
+    if (first !== undefined)
+      return result({ dirs: [], inexact: `${first} is not resolved exactly` });
+    if (workspace.unexpanded)
+      return result({
+        dirs: [],
+        inexact: `${filters[0] === undefined ? '-r' : `${FILTER_FLAG[ref.filterKind ?? 'pnpm']} ${filters[0]}`} is not resolved exactly`
+      });
+    if (filters.length === 0) {
+      if (workspace.packages.length === 0 || ref.rootAdded === true || rootMayBeIncluded(base))
+        return result({ dirs: [], inexact: '-r is not resolved exactly' });
+      return result({ dirs: workspace.packages });
+    }
+    const kind = ref.filterKind ?? 'pnpm';
+    const effective = ref.dirs.length === 0 ? ['.'] : ref.dirs.map(relativeDirectory);
+    const picked = new Set<string>();
+    for (const raw of filters) {
+      const dirs = exactSelector({ raw, kind, effective, candidates, base });
+      if (dirs === undefined)
+        return result({ dirs: [], inexact: `${FILTER_FLAG[kind]} ${raw} is not resolved exactly` });
+      for (const dir of dirs) picked.add(dir);
+    }
+    return result({ dirs: [...picked] });
+  };
+
+  /** The directories one selector names exactly, or undefined when it is not a plain exact name or path. */
+  const exactSelector = ({
+    raw,
+    kind,
+    effective,
+    candidates,
+    base
+  }: {
+    raw: string;
+    kind: 'pnpm' | 'npm' | 'yarn';
+    effective: Array<string | undefined>;
+    candidates: string[];
+    base: string;
+  }): string[] | undefined => {
+    const value = raw.trim();
+    const isPath = kind === 'pnpm' && (value === '.' || /^\.\.?\//.test(value) || value === '..');
+    if (isPath) {
+      if (!PLAIN_PATH.test(value)) return undefined;
+      const found: string[] = [];
+      for (const dir of effective) {
+        if (dir === undefined) return undefined;
+        const target = posix.normalize(posix.join(dir, value.replace(/\/+$/, '') || '.'));
+        if (!candidates.includes(target)) return undefined;
+        found.push(target);
+      }
+      return found;
+    }
+    if (!PLAIN_NAME.test(value)) return undefined;
+    // An npm `-w <word>` may name a directory of workspaces as well as a package, so a word that is both is not exact.
+    if (kind === 'npm' && subdirectories(base).includes(value)) return undefined;
+    const named = candidates.filter((dir) => readPackage(dir)?.name === value);
+    return named.length === 0 ? undefined : named;
   };
 
   const lookup = (ref: ScriptRef): ScriptLookup => {
@@ -381,19 +462,37 @@ export const createScriptReader = (root: string): ScriptReader => {
     /** Set when the lookup ran into a limit of its own, apart from where the command ran (`ref.unplaced`). */
     let ownLimit = false;
     let walked = false;
+    /** The selector that was not resolved exactly; every package and the root were then read. */
+    let selectionWhy: string | undefined;
+    /** A limit other than the selection: where the command ran, a directory, the package walk, a workspace listing. */
+    let otherLimit = ref.unplaced !== undefined;
     const walkAll = (): void => {
       walked = true;
       for (const dir of allPackageDirs()) dirs.add(dir);
     };
-    if ((ref.filters?.length ?? 0) > 0 || ref.recursive === true) {
+    if (
+      (ref.filters?.length ?? 0) > 0 ||
+      (ref.unmodelled?.length ?? 0) > 0 ||
+      ref.recursive === true
+    ) {
       // `--filter` and `-r` name workspace packages, not the directory the command runs in.
       const selected = selectedDirs(ref);
       for (const dir of selected.dirs) dirs.add(dir);
-      why ??= selected.why;
-      if (selected.why !== undefined) ownLimit = true;
-      // A selection the check cannot list, or one that names no package it can see, reads every package: a
-      // script defined anywhere still counts, so a publish behind an unmatched selector is not hidden.
-      if (selected.why !== undefined || selected.dirs.length === 0) walkAll();
+      if (selected.limit !== undefined) {
+        why ??= selected.limit;
+        ownLimit = true;
+        otherLimit = true;
+      }
+      if (selected.inexact !== undefined) {
+        // A selection that is not resolved exactly reads every package and the root, so a publish behind
+        // any part of it that did not resolve is not hidden, and the script is absent only if it is absent from all.
+        selectionWhy = selected.inexact;
+        why ??= selected.inexact;
+        ownLimit = true;
+        walkAll();
+        for (const dir of selected.candidates) dirs.add(dir);
+        dirs.add('.');
+      }
     } else {
       if (ref.dirs.length === 0) dirs.add('.');
       for (const dir of named) if (dir !== undefined) dirs.add(dir);
@@ -426,15 +525,18 @@ export const createScriptReader = (root: string): ScriptReader => {
       if (relativeDirectory(dir) === undefined) {
         why ??= 'a directory built at run time, or outside the repository';
         ownLimit = true;
+        otherLimit = true;
       } else if (!PLAIN_PATH.test(dir)) {
         why ??= 'a directory name the check does not read as a plain path';
         ownLimit = true;
+        otherLimit = true;
       }
     }
     // A walk that stopped at its limit cannot say a script is absent from every package.
     if (walked && walkCut) {
       why ??= WALK_LIMIT;
       ownLimit = true;
+      otherLimit = true;
     }
     return {
       defined,
@@ -443,7 +545,9 @@ export const createScriptReader = (root: string): ScriptReader => {
       primary,
       exact: why === undefined,
       onlyUnplaced: ref.unplaced !== undefined && !ownLimit,
-      ...(why === undefined ? {} : { why })
+      onlySelection: selectionWhy !== undefined && !otherLimit,
+      ...(why === undefined ? {} : { why }),
+      ...(selectionWhy === undefined ? {} : { selectionWhy })
     };
   };
 

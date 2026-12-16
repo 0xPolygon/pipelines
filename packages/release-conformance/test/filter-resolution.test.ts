@@ -131,15 +131,19 @@ void describe('pnpm filters resolve against the workspace before a script is cal
     assert.ok(!fires(findingsOf(files)));
   });
 
-  void it('stays a notice for a filter built from an expression at the top level', () => {
+  void it('stays a notice for a bare word behind a filter built from an expression at the top level', () => {
     const findings = findingsOf({
       ...layout('echo'),
-      // No package defines `nowhere`, and the selector cannot be listed, so the script is neither found nor judged absent.
+      // A bare word may be a package binary, so it is never judged absent; the selector is named.
       [WF]: workflow('pnpm --filter "${{ inputs.package }}" nowhere')
     });
     assert.ok(!fires(findings));
     const notice = findings.find((f) => f.ruleId === 'publisher/unclassified-id-token');
-    assert.ok(notice?.message.includes('could not resolve nowhere: a --filter selector'));
+    assert.ok(
+      notice?.message.includes(
+        'could not resolve nowhere: --filter ${{ inputs.package }} is not resolved exactly'
+      )
+    );
   });
 
   void it('stays a notice for a filter that walks the dependency graph', () => {

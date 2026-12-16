@@ -101,7 +101,16 @@ export interface ScriptRef {
   filters?: string[];
   /** pnpm `-r` / `--recursive`: the script runs in every workspace package that defines it. */
   recursive?: boolean;
+  /** Which tool the `filters` were written for: pnpm selectors are names or paths, npm and yarn ones are names. Defaults to pnpm. */
+  filterKind?: 'pnpm' | 'npm' | 'yarn';
+  /** Selector flags the check does not model (`--filter-prod`, `--workspace-root`), as written: they read every package. */
+  unmodelled?: string[];
+  /** Something in reach of the command (a flag, or the job's env or run lines) may add the workspace root to `-r`. */
+  rootAdded?: boolean;
 }
+
+/** Text that names the setting which adds the workspace root to `-r`: a flag, an `.npmrc` key, an environment variable. */
+export const INCLUDE_ROOT_SETTING = /include[-_]?workspace[-_]?root/i;
 
 export interface ShellFacts {
   /** An explicit publish command: `<manager> publish`, `changeset publish` and the like. */
@@ -603,7 +612,8 @@ const PUBLISH_VALUE_FLAGS = new Set([
 
 /** Flags that take a separate value, so the value is not the subcommand. */
 const flagTakesValue = ({ manager, flag }: { manager: string; flag: string }): boolean => {
-  if (DIR_FLAGS.has(flag) || flag === '--filter' || flag === '-F') return true;
+  if (DIR_FLAGS.has(flag) || flag === '--filter' || flag === '-F' || flag === '--filter-prod')
+    return true;
   if (flag === '--workspace') return true;
   if (PUBLISH_VALUE_FLAGS.has(flag)) return true;
   if (flag === '-w' || flag === '-m') return manager === (flag === '-w' ? 'npm' : 'lerna');
@@ -619,15 +629,6 @@ export const unquote = (token: string): string => {
   while (start < end && QUOTES.has(token[start] ?? '')) start += 1;
   while (end > start && QUOTES.has(token[end - 1] ?? '')) end -= 1;
   return token.slice(start, end);
-};
-
-/**
- * The selectors for one npm `--workspace` value, which is a package name or a directory: a scoped name is
- * a name; a value with a slash is a directory; a bare word may be either, so both are offered.
- */
-const npmWorkspaceSelectors = (value: string): string[] => {
-  if (value.startsWith('@') || /^[./]/.test(value) || /[$`]/.test(value)) return [value];
-  return value.includes('/') ? [`./${value}`] : [value, `./${value}`];
 };
 
 /** Index of the word after a `NAME=value` word, past the rest of a quoted value that holds spaces. */
@@ -1156,9 +1157,13 @@ const classifyManagerWords = ({
   const facts: ShellFacts = { ...noFacts(), runsOther: true };
   const flagDirs: string[] = [];
   const filters: string[] = [];
+  const unmodelled: string[] = [];
+  let rootAdded = false;
   let recursive = false;
   let ifPresent = false;
   let wide = false;
+  /** Past `--` every word belongs to the command the manager runs, so none of it selects packages or sets a flag of the manager's. */
+  let pastDashes = false;
   const words: string[] = [];
   let global = false;
   let ignoreScripts = false;
@@ -1168,6 +1173,16 @@ const classifyManagerWords = ({
   let subIndex = -1;
   for (let index = 0; index < rest.length; index += 1) {
     const token = rest[index] ?? '';
+    if (token === '--' && words.length > 0) {
+      pastDashes = true;
+      continue;
+    }
+    if (token.startsWith('-') && pastDashes) {
+      // An argument for the script: not a selection, a directory or `--if-present`. A word that follows is still a word.
+      if (IGNORE_SCRIPTS_FLAG.test(token)) ignoreScripts = true;
+      if (IGNORE_SCRIPTS_OVERRIDE_FLAG.test(token)) overridden = true;
+      continue;
+    }
     if (token.startsWith('-')) {
       const [flag = '', inline] = token.split('=', 2);
       if (WIDE_FLAGS.has(flag) || (flag === '-w' && manager === 'npm') || flag === '--workspace')
@@ -1198,9 +1213,14 @@ const classifyManagerWords = ({
         if ((flag === '--filter' || flag === '-F') && value !== undefined)
           filters.push(unquote(value));
         if (flag === '-r' || flag === '--recursive') recursive = true;
+        // Forms that pick packages in ways the check does not model: every package is read.
+        if (flag === '--filter-prod' || flag === '-w' || flag === '--workspace-root')
+          unmodelled.push(token);
       }
       if (manager === 'npm' && (flag === '--workspace' || flag === '-w') && value !== undefined)
-        filters.push(...npmWorkspaceSelectors(unquote(value)));
+        filters.push(unquote(value));
+      if ((manager === 'npm' || manager === 'pnpm') && INCLUDE_ROOT_SETTING.test(token))
+        rootAdded = true;
       if (flag === '--if-present') ifPresent = true;
       continue;
     }
@@ -1214,12 +1234,17 @@ const classifyManagerWords = ({
   // An install that says both "ignore scripts" and "do not" is read: it is not known which one wins.
   if (overridden) ignoreScripts = false;
   const where = [...flagDirs, ...dirs];
-  // Which workspace packages a pnpm script reference names, kept apart from `wide` so the lookup can resolve it.
-  // `--if-present` says the script may be absent, so its absence is not worth a notice either.
-  const selection: Pick<ScriptRef, 'filters' | 'recursive' | 'optional'> = {
+  // Which workspace packages a script reference names, kept apart from `wide` so the lookup can resolve it.
+  // `--if-present` is carried as `ifPresent`: it makes a script optional only where the lookup is exact.
+  const selection: Pick<
+    ScriptRef,
+    'filters' | 'recursive' | 'filterKind' | 'unmodelled' | 'rootAdded'
+  > = {
     ...(filters.length > 0 ? { filters } : {}),
+    ...(filters.length > 0 && manager === 'npm' ? { filterKind: 'npm' as const } : {}),
     ...(recursive ? { recursive } : {}),
-    ...(ifPresent ? { optional: true } : {})
+    ...(unmodelled.length > 0 ? { unmodelled } : {}),
+    ...(rootAdded ? { rootAdded } : {})
   };
   const isPublish = publishWordTest(manager);
   if (sub === undefined) {
@@ -1272,6 +1297,7 @@ const classifyManagerWords = ({
         dirs: where,
         wide: true,
         filters: [unquote(second)],
+        filterKind: 'yarn',
         ...(bare ? { bare } : {})
       });
       facts.runsCode = CODE_SCRIPTS.test(script);

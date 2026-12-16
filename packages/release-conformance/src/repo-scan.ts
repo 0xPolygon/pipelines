@@ -3,7 +3,7 @@ import { join, posix } from 'node:path';
 
 import { parse } from 'yaml';
 
-import type { ScriptReader } from './package-scripts.ts';
+import type { ScriptLookup, ScriptReader } from './package-scripts.ts';
 import type { ScriptRef } from './shell-commands.ts';
 import type {
   EventModel,
@@ -28,6 +28,7 @@ import { linkedParent, readRegularFile } from './safe-read.ts';
 import { blankSearchPatterns } from './search-patterns.ts';
 import {
   CD_UNKNOWN,
+  INCLUDE_ROOT_SETTING,
   analyzeShell,
   isPublishWord,
   publishWordTest,
@@ -854,6 +855,36 @@ const stepTouchesRegistry = ({ step, env }: { step: StepModel; env: ScanEnvironm
     setupNodeMovesRegistry({ uses: step.uses.raw, inputs: step.with })) ||
   (step.uses?.local === true && compositeTouchesRegistry({ path: step.uses.path, env, depth: 1 }));
 
+/** Whether a local composite action, or one it uses in turn, names the setting that adds the workspace root to `-r`. */
+const compositeNamesRootSetting = ({
+  path,
+  env,
+  depth
+}: {
+  path: string;
+  env: ScanEnvironment;
+  depth: number;
+}): boolean => {
+  if (depth > MAX_COMPOSITE_DEPTH) return true;
+  const read = readLocalAction({ root: env.root, path, calleeContext: env.calleeContext });
+  return (read.steps ?? []).some(
+    (step) =>
+      (step.run !== undefined && INCLUDE_ROOT_SETTING.test(step.run)) ||
+      Object.entries(step.env).some(
+        ([key, value]) => INCLUDE_ROOT_SETTING.test(key) || INCLUDE_ROOT_SETTING.test(value)
+      ) ||
+      (step.uses !== undefined &&
+        step.local &&
+        compositeNamesRootSetting({ path: step.uses, env, depth: depth + 1 }))
+  );
+};
+
+/** Whether one step of the job, or the local composite action it uses, names the setting that adds the workspace root to `-r`. */
+const stepNamesRootSetting = ({ step, env }: { step: StepModel; env: ScanEnvironment }): boolean =>
+  step.rootEnv ||
+  (step.run !== undefined && INCLUDE_ROOT_SETTING.test(step.run)) ||
+  (step.uses?.local === true && compositeNamesRootSetting({ path: step.uses.path, env, depth: 1 }));
+
 /** True for a `with:` value that switches an install on (`run_install: true`, or a list of install settings); an expression counts as on. */
 const truthyInput = (value: string | undefined): boolean =>
   value !== undefined && !['', 'false', 'null', '0', 'no'].includes(value.trim().toLowerCase());
@@ -1147,7 +1178,7 @@ const placeStep = ({
 export const MAX_SCRIPT_DEPTH = 8;
 
 export const scriptKey = (ref: ScriptRef): string =>
-  `${ref.name}|${ref.dirs.join(',')}|${ref.wide}|${(ref.filters ?? []).join(',')}|${ref.recursive === true}|${(ref.alsoDirs ?? []).join(',')}`;
+  `${ref.name}|${ref.dirs.join(',')}|${ref.wide}|${(ref.filters ?? []).join(',')}|${ref.filterKind ?? ''}|${(ref.unmodelled ?? []).join(',')}|${ref.recursive === true}|${ref.ifPresent === true}|${(ref.alsoDirs ?? []).join(',')}`;
 
 /**
  * A script called from the body of another script runs in that script's package: it inherits the
@@ -1164,7 +1195,10 @@ export const nestedRef = ({
   outer: ScriptRef;
   bodyDir?: string | undefined;
 }): ScriptRef =>
-  bodyDir !== undefined && ((outer.filters?.length ?? 0) > 0 || outer.recursive === true)
+  bodyDir !== undefined &&
+  ((outer.filters?.length ?? 0) > 0 ||
+    (outer.unmodelled?.length ?? 0) > 0 ||
+    outer.recursive === true)
     ? {
         ...inner,
         dirs: [...new Set([...inner.dirs, bodyDir])],
@@ -1190,6 +1224,14 @@ export const nestedRef = ({
       };
 
 const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan => {
+  /**
+   * Something in the job (any `env` in scope, any run line, a local composite action) names the setting that
+   * adds the workspace root to `-r`: no `-r` of the job is then known to leave the root out.
+   */
+  const rootMayBeAdded =
+    job.rootEnv || job.steps.some((step) => stepNamesRootSetting({ step, env }));
+  const findScript = (ref: ScriptRef): ScriptLookup =>
+    env.reader.lookup(rootMayBeAdded ? { ...ref, rootAdded: true } : ref);
   const runs: string[] = [];
   /** A publish that is not only a dry run; text that names a publish with no dry-run flag counts as live. */
   let livePublish = false;
@@ -1264,7 +1306,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     for (const { tool, word } of hits.unknownWord) {
       const found =
         lookup && SCRIPT_RUNNERS.has(tool)
-          ? env.reader.lookup({ name: word, dirs: baseDirs, wide: true })
+          ? findScript({ name: word, dirs: baseDirs, wide: true })
           : undefined;
       if (found === undefined || !found.defined) {
         wordPublish = true;
@@ -1327,7 +1369,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     stack: string[];
     key: string;
   }): boolean => {
-    const { bodies, bodyDirs, primary } = env.reader.lookup(ref);
+    const { bodies, bodyDirs, primary } = findScript(ref);
     const nestedStack = [...stack, key];
     // Only a job holding `id-token: write` reads past the first script; a token job keeps its one-level reading.
     const nested = ({
@@ -1354,6 +1396,8 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     const readBody = (index: number): boolean => {
       const inner = analyzeShell({
         text: bodies[index] ?? '',
+        // A script runs in the directory of the package that defines it, so its `cd` starts there.
+        baseDirs: bodyDirs[index] === undefined ? [] : [bodyDirs[index]],
         publishingScript: (next) => nested({ inner: next, bodyDir: bodyDirs[index] })
       });
       // A registry runner in a script reached through another script is code in an OIDC job, whatever it
@@ -1484,7 +1528,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
   }): void => {
     if (depth > 0 && !idToken) return;
     const key = scriptKey(ref);
-    const found = env.reader.lookup(ref);
+    const found = findScript(ref);
     // `--if-present` on a script an outer script calls: an absent script runs nothing, but only when the
     // lookup that found it absent is exact. Where it could not look everywhere, the call may still reach a
     // script that publishes, so it is read as an unknown word, as it was before `--if-present` was honoured.
@@ -1502,27 +1546,36 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       if (!unplaced.some((item) => item.name === ref.name && item.reason === CD_UNKNOWN))
         unplaced.push({ name: ref.name, reason: CD_UNKNOWN });
     }
-    if (
-      !found.defined &&
-      ref.ifPresent === true &&
-      outer !== undefined &&
-      idToken &&
-      !found.exact &&
-      !unfollowedCdOnly
-    )
-      wordPublish = true;
-    if (!found.defined && ref.optional !== true) {
+    // `--if-present` makes an absent script optional only on an exact lookup: where the lookup could not look
+    // everywhere, the call may still reach a script that publishes, so it is judged as if it were not given.
+    const optional = ref.optional === true || (ref.ifPresent === true && found.exact);
+    // A selection that was not resolved exactly read every package and the root; a script it found that
+    // publishes nothing is still named, so the selection is never a silent pass.
+    if (found.defined && found.selectionWhy !== undefined && idToken) {
+      if (!unplaced.some((item) => item.name === ref.name && item.reason === found.selectionWhy))
+        unplaced.push({ name: ref.name, reason: found.selectionWhy });
+    }
+    if (!found.defined && !optional) {
       unresolved.add(ref.name);
       if (outer !== undefined && idToken && !unfollowedCdOnly) wordPublish = true;
       // A top-level script that an explicit run form names and no package.json defines may be a publish
       // the check cannot read, but only when the lookup is exact: where it runs and which packages it reaches
-      // are known, and the package.json files are this repository's own. Any limit of the check's own (an
+      // are known, and the package.json files are this repository's own. A selection that was not resolved
+      // exactly read every package and the root, so when that is the only limit and the script is in none
+      // of them, it is absent wherever it could have run. Any other limit of the check's own (an
       // expression, a `cd` it cannot follow, a checkout path, the package walk, a callable workflow with no
       // caller here) is named in a notice instead. A bare `pnpm <word>` may be a package binary, so it is
       // never judged absent.
       if (outer === undefined && idToken) {
-        const why = found.why ?? (env.reusable ? CALLABLE_WITHOUT_CALLER : undefined);
-        if (why !== undefined) {
+        const own = found.onlySelection ? undefined : found.why;
+        const why = own ?? (env.reusable ? CALLABLE_WITHOUT_CALLER : undefined);
+        if (why === undefined && found.onlySelection && ref.bare === true) {
+          // A bare word may be a package binary, so it is never judged absent; the selection is still named.
+          if (
+            !unplaced.some((item) => item.name === ref.name && item.reason === found.selectionWhy)
+          )
+            unplaced.push({ name: ref.name, reason: found.selectionWhy ?? '' });
+        } else if (why !== undefined) {
           if (!unplaced.some((item) => item.name === ref.name && item.reason === why))
             unplaced.push({ name: ref.name, reason: why });
         } else if (ref.bare !== true) topLevelMissing = true;
@@ -1541,7 +1594,9 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     if (seenAt !== undefined && seenAt <= depth) return;
     followedAt.set(key, depth);
     for (const [index, body] of found.bodies.entries()) {
-      const inner = analyzeShell({ text: body });
+      // A script runs in the directory of the package that defines it, so its `cd` starts there.
+      const bodyDir = found.bodyDirs[index];
+      const inner = analyzeShell({ text: body, baseDirs: bodyDir === undefined ? [] : [bodyDir] });
       if (inner.livePublishes) livePublish = true;
       noteText({
         text: body,
@@ -1552,7 +1607,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       if (inner.tooDeep) tooDeep = true;
       for (const next of inner.scripts)
         followScript({
-          ref: nestedRef({ inner: next, outer: ref, bodyDir: found.bodyDirs[index] }),
+          ref: nestedRef({ inner: next, outer: ref, bodyDir }),
           depth: depth + 1,
           stack: [...stack, key],
           outer: ref

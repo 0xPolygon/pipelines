@@ -117,12 +117,20 @@ void describe('N3: workspace runners resolve against the packages they reach', (
     assert.ok(fires(findings));
   });
 
-  void it('is a notice for a package named by a variable', () => {
+  void it('is a notice for a package named by a variable when a package defines the script', () => {
+    const findings = findingsOf({
+      [WF]: workflow({ kind: 'id', command: 'yarn workspace "$PKG" run build' }),
+      ...monorepo
+    });
+    assert.ok(!fires(findings));
+  });
+
+  void it('is a possible publish for a package named by a variable when no package defines the script', () => {
     const findings = findingsOf({
       [WF]: workflow({ kind: 'id', command: 'yarn workspace "$PKG" run nope' }),
       ...monorepo
     });
-    assert.ok(!fires(findings));
+    assert.ok(fires(findings));
   });
 });
 
