@@ -100,6 +100,12 @@ export interface ScriptRef {
    * where `wide` and `dirs` say, and a script it cannot find is never judged absent.
    */
   selects?: boolean;
+  /**
+   * The directories the command names as the unchanged reading of them: the last `cd` target as written, then
+   * the step's own directory, then any directory flag. A reference that selects packages or runs
+   * workspace-wide is looked up in exactly these, whatever the check follows for other commands.
+   */
+  mainDirs?: string[];
 }
 
 export interface ShellFacts {
@@ -1804,6 +1810,7 @@ const stripCasePatterns = (text: string): string => {
 export const analyzeShell = ({
   text,
   baseDirs = [],
+  mainBaseDirs = baseDirs,
   actionPathVars,
   prose = false,
   depth = 0,
@@ -1815,6 +1822,11 @@ export const analyzeShell = ({
 }: {
   text: string;
   baseDirs?: string[];
+  /**
+   * The step's own directory as written, before the check places it: where a reference that selects
+   * packages or runs workspace-wide starts. Defaults to `baseDirs`.
+   */
+  mainBaseDirs?: string[];
   /**
    * Directories, relative to this repository's root, where the job checked out another repository. Its
    * package.json files are not in this tree, so a command that moves into one cannot be looked up exactly.
@@ -1846,6 +1858,8 @@ export const analyzeShell = ({
   const seen = new Set<string>(alsoDirs ?? []);
   /** The last literal `cd` target as written: where a plain `cd` reading would look, whatever else the check follows. */
   let lastWritten: string | undefined;
+  /** The target of the last `cd`, read as written and never composed or undone. */
+  let writtenCwd: string | undefined;
   const dirStack: Array<{ where: string[]; why: string | undefined }> = [];
   const subshells: Array<{ where: string[]; why: string | undefined }> = [];
   let source = text.replace(CONTROL_MARK, '');
@@ -1865,6 +1879,7 @@ export const analyzeShell = ({
   const readSegment = (segment: string): void => {
     const { words, prefixed } = commandWords(segment);
     if (words.length === 0) return;
+    if (words[0] === 'cd') writtenCwd = words[1];
     if (words[0] === 'cd' || words[0] === 'pushd' || words[0] === 'popd') {
       const next = changeDirectory({ words, segment, where, workspaceIsRoot, foreignDirs });
       for (const dir of next.literals) seen.add(dir);
@@ -1892,6 +1907,15 @@ export const analyzeShell = ({
     const head = (words[0] ?? '').replace(/\(\)?$/, '');
     if (functions.has(head)) return;
     const found = classify({ words, dirs });
+    if (found.scripts.length > 0) {
+      const written = [...(writtenCwd === undefined ? [] : [writtenCwd]), ...mainBaseDirs];
+      const same = written.length === dirs.length && written.every((dir, at) => dir === dirs[at]);
+      const unchanged = same ? found : classify({ words, dirs: written });
+      const aligned = unchanged.scripts.length === found.scripts.length;
+      found.scripts.forEach((script, at) => {
+        script.mainDirs = [...((aligned ? unchanged.scripts[at] : undefined)?.dirs ?? script.dirs)];
+      });
+    }
     // A directory flag (`--prefix`, `-C`, `--dir`, `--cwd`) that points into another repository's checkout.
     for (const script of found.scripts)
       if (script.dirs.some((dir) => isForeignDirectory({ dir, foreignDirs })))
@@ -1935,6 +1959,7 @@ export const analyzeShell = ({
           analyzeShell({
             text: inner,
             baseDirs: dirs,
+            mainBaseDirs: [...(writtenCwd === undefined ? [] : [writtenCwd]), ...mainBaseDirs],
             prose: false,
             depth: depth + 1,
             workspaceIsRoot,

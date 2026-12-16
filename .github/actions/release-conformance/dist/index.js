@@ -8996,13 +8996,16 @@ const createScriptReader = (root) => {
         return found;
     };
     const lookup = (ref) => {
-        const named = ref.dirs.map(relativeDirectory);
+        // A reference that selects packages or runs workspace-wide is read in the directories the command names
+        // and nowhere else, whatever the check follows for a command that selects nothing.
+        const selection = ref.wide === true || ref.selects === true;
+        const named = (selection && ref.mainDirs !== undefined ? ref.mainDirs : ref.dirs).map(relativeDirectory);
         const dirs = new Set();
         /** Why an absent script is not known to be absent: the first limit the lookup ran into. */
         let why = ref.unplaced;
         /** Set when the lookup ran into a limit of its own, apart from where the command ran (`ref.unplaced`). */
         let ownLimit = false;
-        if (ref.dirs.length === 0)
+        if (named.length === 0)
             dirs.add('.');
         for (const dir of named)
             if (dir !== undefined)
@@ -9012,7 +9015,7 @@ const createScriptReader = (root) => {
                 dirs.add(dir);
         const direct = new Set(dirs);
         // Directories the command may have run in when a `cd` could not be followed: read, never judged absent from.
-        for (const dir of ref.alsoDirs ?? []) {
+        for (const dir of selection ? [] : (ref.alsoDirs ?? [])) {
             const also = relativeDirectory(dir);
             if (also !== undefined)
                 dirs.add(also);
@@ -9051,7 +9054,6 @@ const createScriptReader = (root) => {
             }
         }
         // A package selector, or a run across every package, cannot say a script is absent from where it runs.
-        const selection = ref.wide === true || ref.selects === true;
         if (selection)
             ownLimit = true;
         return {
@@ -10996,7 +10998,7 @@ const stripCasePatterns = (text) => {
  * text adds to them. `prose` is for a text that is mostly a sentence (a pull-request body): its
  * backticks mark code rather than run it.
  */
-const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, prose = false, depth = 0, publishingScript, unplacedWhy, alsoDirs, workspaceIsRoot = true, foreignDirs = [] }) => {
+const shell_commands_analyzeShell = ({ text, baseDirs = [], mainBaseDirs = baseDirs, actionPathVars, prose = false, depth = 0, publishingScript, unplacedWhy, alsoDirs, workspaceIsRoot = true, foreignDirs = [] }) => {
     if (depth > MAX_DEPTH)
         return tooDeepFacts();
     const facts = noFacts();
@@ -11007,6 +11009,8 @@ const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, pros
     const seen = new Set(alsoDirs ?? []);
     /** The last literal `cd` target as written: where a plain `cd` reading would look, whatever else the check follows. */
     let lastWritten;
+    /** The target of the last `cd`, read as written and never composed or undone. */
+    let writtenCwd;
     const dirStack = [];
     const subshells = [];
     let source = text.replace(CONTROL_MARK, '');
@@ -11022,6 +11026,8 @@ const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, pros
         const { words, prefixed } = commandWords(segment);
         if (words.length === 0)
             return;
+        if (words[0] === 'cd')
+            writtenCwd = words[1];
         if (words[0] === 'cd' || words[0] === 'pushd' || words[0] === 'popd') {
             const next = changeDirectory({ words, segment, where, workspaceIsRoot, foreignDirs });
             for (const dir of next.literals)
@@ -11056,6 +11062,15 @@ const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, pros
         if (functions.has(head))
             return;
         const found = classify({ words, dirs });
+        if (found.scripts.length > 0) {
+            const written = [...(writtenCwd === undefined ? [] : [writtenCwd]), ...mainBaseDirs];
+            const same = written.length === dirs.length && written.every((dir, at) => dir === dirs[at]);
+            const unchanged = same ? found : classify({ words, dirs: written });
+            const aligned = unchanged.scripts.length === found.scripts.length;
+            found.scripts.forEach((script, at) => {
+                script.mainDirs = [...((aligned ? unchanged.scripts[at] : undefined)?.dirs ?? script.dirs)];
+            });
+        }
         // A directory flag (`--prefix`, `-C`, `--dir`, `--cwd`) that points into another repository's checkout.
         for (const script of found.scripts)
             if (script.dirs.some((dir) => isForeignDirectory({ dir, foreignDirs })))
@@ -11098,6 +11113,7 @@ const shell_commands_analyzeShell = ({ text, baseDirs = [], actionPathVars, pros
                 merge(facts, shell_commands_analyzeShell({
                     text: inner,
                     baseDirs: dirs,
+                    mainBaseDirs: [...(writtenCwd === undefined ? [] : [writtenCwd]), ...mainBaseDirs],
                     prose: false,
                     depth: depth + 1,
                     workspaceIsRoot,
@@ -12529,7 +12545,7 @@ const placeStep = ({ job, step, checkouts, composite = false }) => {
 };
 /** How many scripts deep a wrapper chain is read; a longer chain is treated as other code. */
 const MAX_SCRIPT_DEPTH = 8;
-const scriptKey = (ref) => `${ref.name}|${ref.dirs.join(',')}|${ref.wide}|${ref.selects === true}|${ref.ifPresent === true}|${(ref.alsoDirs ?? []).join(',')}`;
+const scriptKey = (ref) => `${ref.name}|${ref.dirs.join(',')}|${ref.wide}|${ref.selects === true}|${ref.ifPresent === true}|${(ref.alsoDirs ?? []).join(',')}|${(ref.mainDirs ?? []).join(',')}`;
 /**
  * A script called from the body of another script runs in that script's package: it inherits the
  * directories, the workspace-wide lookup and the package selection the outer script was found through.
@@ -12545,6 +12561,7 @@ const nestedRef = ({ inner, outer, bodyDir }) => ({
         ])
     ],
     wide: inner.wide || outer.wide,
+    mainDirs: [...new Set([...(inner.mainDirs ?? inner.dirs), ...(outer.mainDirs ?? outer.dirs)])],
     ...(inner.selects === true || outer.selects === true ? { selects: true } : {}),
     // An outer script run where the check could not tell leaves its inner scripts just as unplaced.
     ...(outer.unplaced === undefined ? {} : { unplaced: outer.unplaced }),
@@ -12613,7 +12630,7 @@ const scanJob = ({ job, env }) => {
             printedPublish = true;
         for (const { tool, word } of hits.unknownWord) {
             const found = lookup && SCRIPT_RUNNERS.has(tool)
-                ? env.reader.lookup({ name: word, dirs: baseDirs, wide: true })
+                ? env.reader.lookup({ name: word, dirs: baseDirs, wide: true, mainDirs: baseDirs })
                 : undefined;
             if (found === undefined || !found.defined) {
                 wordPublish = true;
@@ -12679,6 +12696,7 @@ const scanJob = ({ job, env }) => {
                 text: bodies[index] ?? '',
                 // A script runs in the directory of the package that defines it, so its `cd` starts there.
                 baseDirs: bodyDirs[index] === undefined ? [] : [bodyDirs[index]],
+                mainBaseDirs: [],
                 publishingScript: (next) => nested({ inner: next, bodyDir: bodyDirs[index] })
             });
             // A registry runner in a script reached through another script is code in an OIDC job, whatever it
@@ -12741,11 +12759,12 @@ const scanJob = ({ job, env }) => {
     const touchesRegistry = job.registryEnv || job.steps.some((step) => stepTouchesRegistry({ step, env }));
     /** Self-upgrade commands the check does not clear, named in the finding. */
     const blockedUpgrades = [];
-    const readShell = ({ text, baseDirs, actionPathVars, unplacedWhy, workspaceIsRoot, foreignDirs }) => {
+    const readShell = ({ text, baseDirs, mainBaseDirs, actionPathVars, unplacedWhy, workspaceIsRoot, foreignDirs }) => {
         runs.push(normalizeShell(text));
         const facts = shell_commands_analyzeShell({
             text,
             baseDirs,
+            mainBaseDirs,
             workspaceIsRoot,
             foreignDirs,
             ...(actionPathVars === undefined ? {} : { actionPathVars }),
@@ -12754,7 +12773,12 @@ const scanJob = ({ job, env }) => {
         });
         if (facts.livePublishes)
             livePublish = true;
-        noteText({ text, baseDirs, lookup: true, dry: facts.publishes && !facts.livePublishes });
+        noteText({
+            text,
+            baseDirs: mainBaseDirs,
+            lookup: true,
+            dry: facts.publishes && !facts.livePublishes
+        });
         if (facts.tooDeep)
             tooDeep = true;
         if (facts.runsCode)
@@ -12842,7 +12866,11 @@ const scanJob = ({ job, env }) => {
         for (const [index, body] of found.bodies.entries()) {
             // A script runs in the directory of the package that defines it, so its `cd` starts there.
             const bodyDir = found.bodyDirs[index];
-            const inner = shell_commands_analyzeShell({ text: body, baseDirs: bodyDir === undefined ? [] : [bodyDir] });
+            const inner = shell_commands_analyzeShell({
+                text: body,
+                baseDirs: bodyDir === undefined ? [] : [bodyDir],
+                mainBaseDirs: []
+            });
             if (inner.livePublishes)
                 livePublish = true;
             noteText({
@@ -12862,20 +12890,28 @@ const scanJob = ({ job, env }) => {
                 });
         }
     };
-    const readInput = (value, baseDirs) => {
-        const facts = shell_commands_analyzeShell({ text: value, baseDirs });
+    const readInput = ({ value, baseDirs, mainBaseDirs }) => {
+        const facts = shell_commands_analyzeShell({ text: value, baseDirs, mainBaseDirs });
         if (facts.livePublishes)
             livePublish = true;
-        noteText({ text: value, baseDirs, lookup: true, dry: facts.publishes && !facts.livePublishes });
+        noteText({
+            text: value,
+            baseDirs: mainBaseDirs,
+            lookup: true,
+            dry: facts.publishes && !facts.livePublishes
+        });
     };
     const checkouts = checkoutsOf({ job, repository: env.repository });
     const foreignDirs = foreignDirsOf(checkouts);
     for (const step of job.steps) {
         const { baseDirs, why: unplacedWhy, workspaceIsRoot } = placeStep({ job, step, checkouts });
+        const written = step.workingDirectory ?? job.workingDirectory;
+        const mainBaseDirs = written === undefined ? [] : [written];
         if (step.run !== undefined) {
             readShell({
                 text: step.run,
                 baseDirs,
+                mainBaseDirs,
                 workspaceIsRoot,
                 foreignDirs,
                 ...(unplacedWhy === undefined ? {} : { unplacedWhy })
@@ -12925,7 +12961,7 @@ const scanJob = ({ job, env }) => {
         // A string handed to an action as an input can be a command the action runs (a retry wrapper's `command`).
         if (step.uses !== undefined)
             for (const value of Object.values(step.with))
-                readInput(value, baseDirs);
+                readInput({ value, baseDirs, mainBaseDirs });
         if (step.uses?.local) {
             const read = readLocalAction({
                 root: env.root,
@@ -12975,6 +13011,7 @@ const scanJob = ({ job, env }) => {
                     readShell({
                         text: inner.run,
                         baseDirs: placed.baseDirs,
+                        mainBaseDirs: [],
                         workspaceIsRoot: placed.workspaceIsRoot,
                         foreignDirs,
                         ...(placed.why === undefined && !external
@@ -12996,7 +13033,7 @@ const scanJob = ({ job, env }) => {
                     runsCode = true;
                 if (inner.uses !== undefined)
                     for (const value of Object.values(inner.with))
-                        readInput(value, []);
+                        readInput({ value, baseDirs: [], mainBaseDirs: [] });
             }
         }
     }

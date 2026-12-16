@@ -112,18 +112,23 @@ export const createScriptReader = (root: string): ScriptReader => {
   };
 
   const lookup = (ref: ScriptRef): ScriptLookup => {
-    const named = ref.dirs.map(relativeDirectory);
+    // A reference that selects packages or runs workspace-wide is read in the directories the command names
+    // and nowhere else, whatever the check follows for a command that selects nothing.
+    const selection = ref.wide === true || ref.selects === true;
+    const named = (selection && ref.mainDirs !== undefined ? ref.mainDirs : ref.dirs).map(
+      relativeDirectory
+    );
     const dirs = new Set<string>();
     /** Why an absent script is not known to be absent: the first limit the lookup ran into. */
     let why = ref.unplaced;
     /** Set when the lookup ran into a limit of its own, apart from where the command ran (`ref.unplaced`). */
     let ownLimit = false;
-    if (ref.dirs.length === 0) dirs.add('.');
+    if (named.length === 0) dirs.add('.');
     for (const dir of named) if (dir !== undefined) dirs.add(dir);
     if (ref.wide) for (const dir of allPackageDirs()) dirs.add(dir);
     const direct = new Set(dirs);
     // Directories the command may have run in when a `cd` could not be followed: read, never judged absent from.
-    for (const dir of ref.alsoDirs ?? []) {
+    for (const dir of selection ? [] : (ref.alsoDirs ?? [])) {
       const also = relativeDirectory(dir);
       if (also !== undefined) dirs.add(also);
     }
@@ -156,7 +161,6 @@ export const createScriptReader = (root: string): ScriptReader => {
       }
     }
     // A package selector, or a run across every package, cannot say a script is absent from where it runs.
-    const selection = ref.wide === true || ref.selects === true;
     if (selection) ownLimit = true;
     return {
       defined,

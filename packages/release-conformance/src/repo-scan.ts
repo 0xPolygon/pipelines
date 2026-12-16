@@ -1147,7 +1147,7 @@ const placeStep = ({
 export const MAX_SCRIPT_DEPTH = 8;
 
 export const scriptKey = (ref: ScriptRef): string =>
-  `${ref.name}|${ref.dirs.join(',')}|${ref.wide}|${ref.selects === true}|${ref.ifPresent === true}|${(ref.alsoDirs ?? []).join(',')}`;
+  `${ref.name}|${ref.dirs.join(',')}|${ref.wide}|${ref.selects === true}|${ref.ifPresent === true}|${(ref.alsoDirs ?? []).join(',')}|${(ref.mainDirs ?? []).join(',')}`;
 
 /**
  * A script called from the body of another script runs in that script's package: it inherits the
@@ -1172,6 +1172,7 @@ export const nestedRef = ({
     ])
   ],
   wide: inner.wide || outer.wide,
+  mainDirs: [...new Set([...(inner.mainDirs ?? inner.dirs), ...(outer.mainDirs ?? outer.dirs)])],
   ...(inner.selects === true || outer.selects === true ? { selects: true } : {}),
   // An outer script run where the check could not tell leaves its inner scripts just as unplaced.
   ...(outer.unplaced === undefined ? {} : { unplaced: outer.unplaced }),
@@ -1256,7 +1257,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     for (const { tool, word } of hits.unknownWord) {
       const found =
         lookup && SCRIPT_RUNNERS.has(tool)
-          ? env.reader.lookup({ name: word, dirs: baseDirs, wide: true })
+          ? env.reader.lookup({ name: word, dirs: baseDirs, wide: true, mainDirs: baseDirs })
           : undefined;
       if (found === undefined || !found.defined) {
         wordPublish = true;
@@ -1348,6 +1349,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
         text: bodies[index] ?? '',
         // A script runs in the directory of the package that defines it, so its `cd` starts there.
         baseDirs: bodyDirs[index] === undefined ? [] : [bodyDirs[index]],
+        mainBaseDirs: [],
         publishingScript: (next) => nested({ inner: next, bodyDir: bodyDirs[index] })
       });
       // A registry runner in a script reached through another script is code in an OIDC job, whatever it
@@ -1415,6 +1417,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
   const readShell = ({
     text,
     baseDirs,
+    mainBaseDirs,
     actionPathVars,
     unplacedWhy,
     workspaceIsRoot,
@@ -1422,6 +1425,8 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
   }: {
     text: string;
     baseDirs: string[];
+    /** The step's directory as written: where a reference that selects packages starts, and what a bare word is looked up in. */
+    mainBaseDirs: string[];
     /** Where the job checked out another repository, relative to this repository's root. */
     foreignDirs: string[];
     actionPathVars?: string[];
@@ -1434,6 +1439,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     const facts = analyzeShell({
       text,
       baseDirs,
+      mainBaseDirs,
       workspaceIsRoot,
       foreignDirs,
       ...(actionPathVars === undefined ? {} : { actionPathVars }),
@@ -1441,7 +1447,12 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       publishingScript
     });
     if (facts.livePublishes) livePublish = true;
-    noteText({ text, baseDirs, lookup: true, dry: facts.publishes && !facts.livePublishes });
+    noteText({
+      text,
+      baseDirs: mainBaseDirs,
+      lookup: true,
+      dry: facts.publishes && !facts.livePublishes
+    });
     if (facts.tooDeep) tooDeep = true;
     if (facts.runsCode) runsCode = true;
     if (facts.runsOtherCode) runsOtherCode = true;
@@ -1531,7 +1542,11 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     for (const [index, body] of found.bodies.entries()) {
       // A script runs in the directory of the package that defines it, so its `cd` starts there.
       const bodyDir = found.bodyDirs[index];
-      const inner = analyzeShell({ text: body, baseDirs: bodyDir === undefined ? [] : [bodyDir] });
+      const inner = analyzeShell({
+        text: body,
+        baseDirs: bodyDir === undefined ? [] : [bodyDir],
+        mainBaseDirs: []
+      });
       if (inner.livePublishes) livePublish = true;
       noteText({
         text: body,
@@ -1550,20 +1565,36 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     }
   };
 
-  const readInput = (value: string, baseDirs: string[]): void => {
-    const facts = analyzeShell({ text: value, baseDirs });
+  const readInput = ({
+    value,
+    baseDirs,
+    mainBaseDirs
+  }: {
+    value: string;
+    baseDirs: string[];
+    mainBaseDirs: string[];
+  }): void => {
+    const facts = analyzeShell({ text: value, baseDirs, mainBaseDirs });
     if (facts.livePublishes) livePublish = true;
-    noteText({ text: value, baseDirs, lookup: true, dry: facts.publishes && !facts.livePublishes });
+    noteText({
+      text: value,
+      baseDirs: mainBaseDirs,
+      lookup: true,
+      dry: facts.publishes && !facts.livePublishes
+    });
   };
 
   const checkouts = checkoutsOf({ job, repository: env.repository });
   const foreignDirs = foreignDirsOf(checkouts);
   for (const step of job.steps) {
     const { baseDirs, why: unplacedWhy, workspaceIsRoot } = placeStep({ job, step, checkouts });
+    const written = step.workingDirectory ?? job.workingDirectory;
+    const mainBaseDirs = written === undefined ? [] : [written];
     if (step.run !== undefined) {
       readShell({
         text: step.run,
         baseDirs,
+        mainBaseDirs,
         workspaceIsRoot,
         foreignDirs,
         ...(unplacedWhy === undefined ? {} : { unplacedWhy })
@@ -1618,7 +1649,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     }
     // A string handed to an action as an input can be a command the action runs (a retry wrapper's `command`).
     if (step.uses !== undefined)
-      for (const value of Object.values(step.with)) readInput(value, baseDirs);
+      for (const value of Object.values(step.with)) readInput({ value, baseDirs, mainBaseDirs });
     if (step.uses?.local) {
       const read = readLocalAction({
         root: env.root,
@@ -1672,6 +1703,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
           readShell({
             text: inner.run,
             baseDirs: placed.baseDirs,
+            mainBaseDirs: [],
             workspaceIsRoot: placed.workspaceIsRoot,
             foreignDirs,
             ...(placed.why === undefined && !external
@@ -1696,7 +1728,8 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
         )
           runsCode = true;
         if (inner.uses !== undefined)
-          for (const value of Object.values(inner.with)) readInput(value, []);
+          for (const value of Object.values(inner.with))
+            readInput({ value, baseDirs: [], mainBaseDirs: [] });
       }
     }
   }
