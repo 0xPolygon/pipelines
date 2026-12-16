@@ -14,8 +14,6 @@ import type {
   WorkflowModel
 } from './types.ts';
 
-import { INCLUDE_ROOT_SETTING } from './shell-commands.ts';
-
 /** Files larger than this are rejected: workflow files are small, and a huge one is not worth parsing. */
 export const MAX_WORKFLOW_BYTES = 1_000_000;
 /** Caps alias expansion so a file of nested anchors cannot blow up memory. */
@@ -152,13 +150,6 @@ const setsRegistry = (env: unknown): boolean =>
   isRecord(env) &&
   Object.entries(env).some(
     ([key, value]) => NPM_REGISTRY_CLASS.test(key) || NPM_REGISTRY_CLASS.test(String(value))
-  );
-
-/** An `env` whose keys or values name the setting that adds the workspace root to `-r`. */
-const setsRootInclusion = (env: unknown): boolean =>
-  isRecord(env) &&
-  Object.entries(env).some(
-    ([key, value]) => INCLUDE_ROOT_SETTING.test(key) || INCLUDE_ROOT_SETTING.test(String(value))
   );
 
 /** Entries that reference a secret, plus every npm token variable whatever its value. */
@@ -307,8 +298,7 @@ const parseSteps = ({
         lineOfKey(lines, ['jobs', jobId]),
       with: toStringMap(step['with']),
       envSecretRefs: envSecretRefs(step['env']),
-      registryEnv: setsRegistry(step['env']),
-      rootEnv: setsRootInclusion(step['env'])
+      registryEnv: setsRegistry(step['env'])
     };
     if (uses) model.uses = uses;
     if (typeof step['run'] === 'string') model.run = step['run'];
@@ -325,7 +315,6 @@ const parseJobs = ({
   topLevel,
   topLevelEnv,
   topLevelRegistryEnv,
-  topLevelRootEnv,
   topLevelDirectory,
   topLevelDynamic,
   lines
@@ -334,7 +323,6 @@ const parseJobs = ({
   topLevel: Permissions;
   topLevelEnv: EnvSecretRef[];
   topLevelRegistryEnv: boolean;
-  topLevelRootEnv: boolean;
   topLevelDirectory?: string;
   /** The workflow's `defaults.run.working-directory` holds an expression. */
   topLevelDynamic: boolean;
@@ -368,7 +356,6 @@ const parseJobs = ({
       // Workflow-level `env` reaches every job, so its secret references are held by each of them.
       envSecretRefs: [...topLevelEnv, ...envSecretRefs(job['env'])],
       registryEnv: topLevelRegistryEnv || setsRegistry(job['env']),
-      rootEnv: topLevelRootEnv || setsRootInclusion(job['env']),
       containerEnvRefs: containerEnvRefs(job),
       steps: parseSteps({ raw: job['steps'], lines, jobId: id })
     };
@@ -455,7 +442,6 @@ export const parseWorkflow = ({ file, text }: { file: string; text: string }): W
       topLevel: permissions,
       topLevelEnv: envSecretRefs(raw['env']),
       topLevelRegistryEnv: setsRegistry(raw['env']),
-      topLevelRootEnv: setsRootInclusion(raw['env']),
       ...(defaultWorkingDirectory(raw) === undefined
         ? {}
         : { topLevelDirectory: defaultWorkingDirectory(raw) }),

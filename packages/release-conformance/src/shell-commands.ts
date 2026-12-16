@@ -95,22 +95,20 @@ export interface ScriptRef {
    */
   alsoDirs?: string[];
   /**
-   * Workspace selectors as written: pnpm `--filter` / `-F`, npm `--workspace` / `-w`, `yarn workspace <name>`.
-   * The script runs only in the workspace packages they pick.
+   * The only selectors the check resolves: pnpm `--filter` / `-F` (an exact package name or path) and
+   * `yarn workspace <name>`, as written. A selector that is not exact, or that sits beside another
+   * package selector, is read as `wide` is.
    */
   filters?: string[];
-  /** pnpm `-r` / `--recursive`: the script runs in every workspace package that defines it. */
-  recursive?: boolean;
-  /** Which tool the `filters` were written for: pnpm selectors are names or paths, npm and yarn ones are names. Defaults to pnpm. */
-  filterKind?: 'pnpm' | 'npm' | 'yarn';
-  /** Selector flags the check does not model (`--filter-prod`, `--workspace-root`), as written: they read every package. */
-  unmodelled?: string[];
-  /** Something in reach of the command (a flag, or the job's env or run lines) may add the workspace root to `-r`. */
-  rootAdded?: boolean;
+  /** Which tool the `filters` were written for. */
+  filterKind?: 'pnpm' | 'yarn';
+  /**
+   * The command carries a package selector the check does not resolve (`-r`, `--parallel`, `-w`,
+   * `--workspaces`, `--filter-prod`): it is read where `wide` and `dirs` say, and a script it cannot find is
+   * not judged absent.
+   */
+  selects?: boolean;
 }
-
-/** Text that names the setting which adds the workspace root to `-r`: a flag, an `.npmrc` key, an environment variable. */
-export const INCLUDE_ROOT_SETTING = /include[-_]?workspace[-_]?root/i;
 
 export interface ShellFacts {
   /** An explicit publish command: `<manager> publish`, `changeset publish` and the like. */
@@ -612,8 +610,7 @@ const PUBLISH_VALUE_FLAGS = new Set([
 
 /** Flags that take a separate value, so the value is not the subcommand. */
 const flagTakesValue = ({ manager, flag }: { manager: string; flag: string }): boolean => {
-  if (DIR_FLAGS.has(flag) || flag === '--filter' || flag === '-F' || flag === '--filter-prod')
-    return true;
+  if (DIR_FLAGS.has(flag) || flag === '--filter' || flag === '-F') return true;
   if (flag === '--workspace') return true;
   if (PUBLISH_VALUE_FLAGS.has(flag)) return true;
   if (flag === '-w' || flag === '-m') return manager === (flag === '-w' ? 'npm' : 'lerna');
@@ -1157,9 +1154,8 @@ const classifyManagerWords = ({
   const facts: ShellFacts = { ...noFacts(), runsOther: true };
   const flagDirs: string[] = [];
   const filters: string[] = [];
-  const unmodelled: string[] = [];
-  let rootAdded = false;
-  let recursive = false;
+  // `lerna run` runs the script in each package it selects, which the check does not resolve.
+  let selects = manager === 'lerna';
   let ifPresent = false;
   let wide = false;
   /** Past `--` every word belongs to the command the manager runs, so none of it selects packages or sets a flag of the manager's. */
@@ -1187,6 +1183,19 @@ const classifyManagerWords = ({
       const [flag = '', inline] = token.split('=', 2);
       if (WIDE_FLAGS.has(flag) || (flag === '-w' && manager === 'npm') || flag === '--workspace')
         wide = true;
+      // Any package selector besides an exact `--filter` leaves the check reading as it always has; a
+      // cluster of short flags (`-rw`, `-Fcore`) may hold one.
+      if (
+        (WIDE_FLAGS.has(flag) && flag !== '--filter' && flag !== '-F') ||
+        flag === '--workspace' ||
+        (manager === 'npm' && /^-[A-Za-z]*w/.test(flag)) ||
+        (manager === 'pnpm' &&
+          ((/^-[A-Za-z]*[rwF]/.test(flag) && flag !== '-F') ||
+            flag === '--workspace-root' ||
+            flag === '--parallel' ||
+            flag === '--filter-prod'))
+      )
+        selects = true;
       if (IGNORE_SCRIPTS_FLAG.test(token)) ignoreScripts = true;
       if (IGNORE_SCRIPTS_OVERRIDE_FLAG.test(token)) overridden = true;
       if (IGNORE_PNPMFILE_FLAG.test(token)) ignorePnpmfile = true;
@@ -1209,18 +1218,8 @@ const classifyManagerWords = ({
         index += 1;
       }
       if (DIR_FLAGS.has(flag) && value !== undefined) flagDirs.push(value);
-      if (manager === 'pnpm') {
-        if ((flag === '--filter' || flag === '-F') && value !== undefined)
-          filters.push(unquote(value));
-        if (flag === '-r' || flag === '--recursive') recursive = true;
-        // Forms that pick packages in ways the check does not model: every package is read.
-        if (flag === '--filter-prod' || flag === '-w' || flag === '--workspace-root')
-          unmodelled.push(token);
-      }
-      if (manager === 'npm' && (flag === '--workspace' || flag === '-w') && value !== undefined)
+      if (manager === 'pnpm' && (flag === '--filter' || flag === '-F') && value !== undefined)
         filters.push(unquote(value));
-      if ((manager === 'npm' || manager === 'pnpm') && INCLUDE_ROOT_SETTING.test(token))
-        rootAdded = true;
       if (flag === '--if-present') ifPresent = true;
       continue;
     }
@@ -1234,17 +1233,12 @@ const classifyManagerWords = ({
   // An install that says both "ignore scripts" and "do not" is read: it is not known which one wins.
   if (overridden) ignoreScripts = false;
   const where = [...flagDirs, ...dirs];
-  // Which workspace packages a script reference names, kept apart from `wide` so the lookup can resolve it.
-  // `--if-present` is carried as `ifPresent`: it makes a script optional only where the lookup is exact.
-  const selection: Pick<
-    ScriptRef,
-    'filters' | 'recursive' | 'filterKind' | 'unmodelled' | 'rootAdded'
-  > = {
-    ...(filters.length > 0 ? { filters } : {}),
-    ...(filters.length > 0 && manager === 'npm' ? { filterKind: 'npm' as const } : {}),
-    ...(recursive ? { recursive } : {}),
-    ...(unmodelled.length > 0 ? { unmodelled } : {}),
-    ...(rootAdded ? { rootAdded } : {})
+  // `pnpm --filter` alone names packages the lookup can resolve, kept apart from `wide`; beside another
+  // package selector it is read as `wide` is. `--if-present` is carried as `ifPresent`: it makes a script
+  // optional only where the lookup is exact.
+  const selection: Pick<ScriptRef, 'filters' | 'filterKind' | 'selects'> = {
+    ...(filters.length > 0 && !selects ? { filters, filterKind: 'pnpm' as const } : {}),
+    ...(selects ? { selects } : {})
   };
   const isPublish = publishWordTest(manager);
   if (sub === undefined) {
@@ -1258,8 +1252,6 @@ const classifyManagerWords = ({
     return facts;
   }
   if (sub === 'foreach' || sub === 'workspaces') wide = true;
-  // `lerna run <script>` runs the script in every package that defines it; a lerna root usually defines none.
-  if (manager === 'lerna' && sub === 'run') wide = true;
   // `npm config get` and `list` only read settings; any other form (`set`, in any flag order) can write the token to a file.
   if (sub === 'config' && (manager === 'npm' || manager === 'pnpm')) {
     facts.runsOther = !['get', 'list', 'ls'].includes(second ?? '');

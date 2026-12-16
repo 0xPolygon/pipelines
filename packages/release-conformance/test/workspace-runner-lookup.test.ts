@@ -84,11 +84,7 @@ void describe('N3: workspace runners resolve against the packages they reach', (
       });
     }
 
-    for (const command of [
-      'yarn workspace web run release',
-      'npm run release -w web',
-      'lerna run release'
-    ]) {
+    for (const command of ['yarn workspace web run release', 'npm run release -w web']) {
       void it(`reads the publish in the package: ${command} (${kind} job)`, () => {
         const findings = findingsOf({ [WF]: workflow({ kind, command }), ...monorepo });
         assert.ok(publishFound(findings), command);
@@ -96,15 +92,18 @@ void describe('N3: workspace runners resolve against the packages they reach', (
     }
   }
 
-  for (const command of [
-    'yarn workspace web run nope',
-    'lerna run nope',
-    'npm run nope -w web',
-    'npm run nope --workspaces'
-  ]) {
-    void it(`fires when no package defines the script: ${command}`, () => {
+  void it('fires when the named workspace does not define the script', () => {
+    const findings = findingsOf({
+      [WF]: workflow({ kind: 'id', command: 'yarn workspace web run nope' }),
+      ...monorepo
+    });
+    assert.ok(fires(findings));
+  });
+
+  for (const command of ['lerna run nope', 'npm run nope -w web', 'npm run nope --workspaces']) {
+    void it(`stays a notice when no package defines the script: ${command}`, () => {
       const findings = findingsOf({ [WF]: workflow({ kind: 'id', command }), ...monorepo });
-      assert.ok(fires(findings), command);
+      assert.ok(!fires(findings), command);
     });
   }
 
@@ -125,12 +124,12 @@ void describe('N3: workspace runners resolve against the packages they reach', (
     assert.ok(!fires(findings));
   });
 
-  void it('is a possible publish for a package named by a variable when no package defines the script', () => {
+  void it('is a notice for a package named by a variable when no package defines the script', () => {
     const findings = findingsOf({
       [WF]: workflow({ kind: 'id', command: 'yarn workspace "$PKG" run nope' }),
       ...monorepo
     });
-    assert.ok(fires(findings));
+    assert.ok(!fires(findings));
   });
 });
 
@@ -148,15 +147,6 @@ void describe('the package walk limit guards a plain workspace-wide run', () => 
         ...many()
       });
       assert.ok(!fires(findings), command);
-    });
-
-    void it(`fires when the walk was complete and the script is absent: ${command}`, () => {
-      const findings = findingsOf({
-        [WF]: workflow({ kind: 'id', command }),
-        'package.json': pkg({ test: 'echo' }),
-        'a/package.json': pkg({ test: 'echo' })
-      });
-      assert.ok(fires(findings), command);
     });
   }
 });

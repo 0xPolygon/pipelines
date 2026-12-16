@@ -8912,6 +8912,685 @@ const readRegularFile = ({ path, maxBytes }) => {
     }
 };
 
+;// CONCATENATED MODULE: ./packages/release-conformance/src/package-scripts.ts
+
+
+
+
+const MAX_PACKAGE_JSON_BYTES = 1_000_000;
+const MAX_WORKSPACE_YAML_BYTES = 1_000_000;
+const MAX_WALK_DEPTH = 5;
+const MAX_WALK_DIRECTORIES = 400;
+/** Directories one workspace glob may visit before the check stops resolving it. */
+const MAX_GLOB_VISITS = 2000;
+const SKIPPED_DIRECTORIES = new Set(['node_modules', '.git']);
+const PLAIN_PATH = /^[A-Za-z0-9_./@+-]+$/;
+const GLOB_CHARACTER = /[*?]/;
+/** A repository-relative directory, or undefined for one that escapes the repository or holds an expression. */
+const relativeDirectory = (dir) => {
+    if (dir.includes('${{') || external_node_path_namespaceObject.posix.isAbsolute(dir))
+        return undefined;
+    const normal = external_node_path_namespaceObject.posix.normalize(dir === '' ? '.' : dir);
+    return normal === '..' || normal.startsWith('../') ? undefined : normal;
+};
+/** `*` matches any run of characters and `?` one; every other character matches itself. Never backtracks past one `*`. */
+const wildcard = ({ pattern, text }) => {
+    let p = 0;
+    let t = 0;
+    let star = -1;
+    let mark = 0;
+    while (t < text.length) {
+        const next = pattern[p];
+        if (next === '*') {
+            star = p;
+            p += 1;
+            mark = t;
+        }
+        else if (next !== undefined && (next === '?' || next === text[t])) {
+            p += 1;
+            t += 1;
+        }
+        else if (star !== -1) {
+            p = star + 1;
+            mark += 1;
+            t = mark;
+        }
+        else {
+            return false;
+        }
+    }
+    while (pattern[p] === '*')
+        p += 1;
+    return p === pattern.length;
+};
+/**
+ * What a selector may be written as and still be read exactly: a plain package name or a plain relative
+ * path. Anything else (a pattern, a graph or changed-file selector, an expression, braces, an
+ * exclusion) names packages the check cannot list one by one.
+ */
+const PLAIN_NAME = /^@?[A-Za-z0-9_.+~-]+(?:\/[A-Za-z0-9_.+~-]+)?$/;
+const WORKSPACE_GLOB_CHARACTERS = /^[A-Za-z0-9_.@+/*?-]+$/;
+const stringList = (value) => Array.isArray(value) && value.every((item) => typeof item === 'string')
+    ? value
+    : undefined;
+/**
+ * Reads `scripts` from the package.json files of a repository tree, read-only:
+ * a file that is a link, too large or not valid JSON counts as absent. A script
+ * that no readable file defines is reported as not defined, never as harmless.
+ */
+const createScriptReader = (root) => {
+    const cache = new Map();
+    const readPackage = (dir) => {
+        if (cache.has(dir))
+            return cache.get(dir);
+        let found;
+        try {
+            const path = (0,external_node_path_namespaceObject.join)(root, dir, 'package.json');
+            const read = readRegularFile({ path, maxBytes: MAX_PACKAGE_JSON_BYTES });
+            if (read.kind === 'text') {
+                const doc = JSON.parse(read.text);
+                if (typeof doc === 'object' && doc !== null) {
+                    let scripts = {};
+                    if ('scripts' in doc) {
+                        const raw = doc.scripts;
+                        if (typeof raw === 'object' && raw !== null) {
+                            scripts = {};
+                            for (const [name, body] of Object.entries(raw)) {
+                                if (typeof body === 'string')
+                                    scripts[name] = body;
+                            }
+                        }
+                        else {
+                            scripts = undefined;
+                        }
+                    }
+                    found = { scripts };
+                    if ('name' in doc && typeof doc.name === 'string')
+                        found.name = doc.name;
+                    if ('workspaces' in doc) {
+                        const direct = stringList(doc.workspaces);
+                        const nested = typeof doc.workspaces === 'object' &&
+                            doc.workspaces !== null &&
+                            'packages' in doc.workspaces
+                            ? stringList(doc.workspaces.packages)
+                            : undefined;
+                        const globs = direct ?? nested;
+                        if (globs !== undefined)
+                            found.workspaces = globs;
+                    }
+                }
+            }
+        }
+        catch {
+            found = undefined;
+        }
+        cache.set(dir, found);
+        return found;
+    };
+    const readScripts = (dir) => readPackage(dir)?.scripts;
+    let packageDirs;
+    /** The walk below stopped at its depth or directory limit, so a package may lie beyond what it listed. */
+    let walkCut = false;
+    const allPackageDirs = () => {
+        if (packageDirs)
+            return packageDirs;
+        const found = [];
+        let visited = 0;
+        const walk = (dir, depth) => {
+            if (visited >= MAX_WALK_DIRECTORIES) {
+                walkCut = true;
+                return;
+            }
+            visited += 1;
+            if (readScripts(dir) !== undefined)
+                found.push(dir);
+            let entries;
+            try {
+                entries = (0,external_node_fs_namespaceObject.readdirSync)((0,external_node_path_namespaceObject.join)(root, dir), { withFileTypes: true });
+            }
+            catch {
+                return;
+            }
+            const children = entries
+                .filter((entry) => entry.isDirectory() && !SKIPPED_DIRECTORIES.has(entry.name))
+                .sort((a, b) => (a.name < b.name ? -1 : 1));
+            if (depth >= MAX_WALK_DEPTH) {
+                if (children.length > 0)
+                    walkCut = true;
+                return;
+            }
+            for (const entry of children)
+                walk(external_node_path_namespaceObject.posix.join(dir, entry.name), depth + 1);
+        };
+        walk('.', 0);
+        packageDirs = found;
+        return found;
+    };
+    const subdirectories = (dir) => {
+        try {
+            return (0,external_node_fs_namespaceObject.readdirSync)((0,external_node_path_namespaceObject.join)(root, dir), { withFileTypes: true })
+                .filter((entry) => entry.isDirectory() && !SKIPPED_DIRECTORIES.has(entry.name))
+                .map((entry) => entry.name)
+                .sort();
+        }
+        catch {
+            return [];
+        }
+    };
+    /** The directories under `base` that a glob (`*`, `?`, `**` segments) names; `truncated` when it grew too large to list. */
+    const expandGlob = ({ base, glob }) => {
+        const normal = external_node_path_namespaceObject.posix.normalize(glob.replace(/\/+$/, '') || '.');
+        if (normal === '..' || normal.startsWith('../') || external_node_path_namespaceObject.posix.isAbsolute(normal))
+            return { dirs: [], truncated: true };
+        const segments = normal === '.' ? [] : normal.split('/');
+        const found = new Set();
+        let visits = 0;
+        let truncated = false;
+        const go = (dir, index) => {
+            if (visits >= MAX_GLOB_VISITS) {
+                truncated = true;
+                return;
+            }
+            visits += 1;
+            const segment = segments[index];
+            if (segment === undefined) {
+                found.add(dir);
+                return;
+            }
+            if (segment === '**') {
+                go(dir, index + 1);
+                for (const sub of subdirectories(dir))
+                    go(external_node_path_namespaceObject.posix.join(dir, sub), index);
+                return;
+            }
+            if (!GLOB_CHARACTER.test(segment)) {
+                if (subdirectories(dir).includes(segment))
+                    go(external_node_path_namespaceObject.posix.join(dir, segment), index + 1);
+                return;
+            }
+            for (const sub of subdirectories(dir))
+                if (wildcard({ pattern: segment, text: sub }))
+                    go(external_node_path_namespaceObject.posix.join(dir, sub), index + 1);
+        };
+        go(base, 0);
+        return { dirs: [...found], truncated };
+    };
+    /** The nearest directory at or above `dir` that declares a workspace, else the repository root. */
+    const workspaceRoot = (dirs) => {
+        let dir = dirs.map(relativeDirectory).find((d) => d !== undefined) ?? '.';
+        for (;;) {
+            if (declaredPatterns(dir) !== undefined)
+                return dir;
+            if (dir === '.')
+                return '.';
+            dir = external_node_path_namespaceObject.posix.dirname(dir);
+        }
+    };
+    const patternCache = new Map();
+    /** The workspace globs a directory declares, from pnpm-workspace.yaml or a package.json `workspaces` field. */
+    const declaredPatterns = (dir) => {
+        if (patternCache.has(dir))
+            return patternCache.get(dir);
+        let patterns;
+        try {
+            const read = readRegularFile({
+                path: (0,external_node_path_namespaceObject.join)(root, dir, 'pnpm-workspace.yaml'),
+                maxBytes: MAX_WORKSPACE_YAML_BYTES
+            });
+            if (read.kind === 'text') {
+                const doc = (0,dist/* parse */.qg)(read.text);
+                // Without `packages`, pnpm takes every package.json below the file, which is the undeclared case.
+                patterns =
+                    typeof doc === 'object' && doc !== null && 'packages' in doc
+                        ? stringList(doc.packages)
+                        : undefined;
+            }
+        }
+        catch {
+            patterns = undefined;
+        }
+        patterns ??= readPackage(dir)?.workspaces;
+        patternCache.set(dir, patterns);
+        return patterns;
+    };
+    const workspaces = new Map();
+    /** The packages of the workspace rooted at `base`, from its declared globs; every package.json below it when it declares none. */
+    const workspaceOf = (base) => {
+        const known = workspaces.get(base);
+        if (known !== undefined)
+            return known;
+        const patterns = declaredPatterns(base);
+        let found;
+        if (patterns === undefined) {
+            found = {
+                packages: allPackageDirs().filter((dir) => dir === base || base === '.' || dir.startsWith(`${base}/`)),
+                truncated: walkCut,
+                unexpanded: false
+            };
+        }
+        else {
+            const included = new Set();
+            const excluded = new Set();
+            let truncated = false;
+            let unexpanded = false;
+            for (const raw of patterns) {
+                const negated = raw.startsWith('!');
+                const glob = negated ? raw.slice(1) : raw;
+                if (!WORKSPACE_GLOB_CHARACTERS.test(glob))
+                    unexpanded = true;
+                const { dirs, truncated: cut } = expandGlob({ base, glob });
+                if (cut)
+                    truncated = true;
+                for (const dir of dirs)
+                    (negated ? excluded : included).add(dir);
+            }
+            found = {
+                packages: [...included]
+                    .filter((dir) => dir !== base && !excluded.has(dir) && readPackage(dir) !== undefined)
+                    .sort(),
+                truncated,
+                unexpanded
+            };
+        }
+        workspaces.set(base, found);
+        return found;
+    };
+    /**
+     * The directories an exact `--filter` or `yarn workspace` selection runs in: the packages its selectors
+     * name, and for pnpm the workspace root as well, since a setting the check cannot see (a flag, `.npmrc`,
+     * the environment, an earlier config step) may run the root beside them. Undefined when the selection is
+     * not exact: a selector that is not an exact package name or path, or a workspace listing that may be short.
+     */
+    const selectedDirs = (ref) => {
+        const filters = ref.filters ?? [];
+        if (filters.length === 0)
+            return undefined;
+        const kind = ref.filterKind ?? 'pnpm';
+        const base = workspaceRoot(ref.dirs);
+        const workspace = workspaceOf(base);
+        if (workspace.unexpanded || workspace.truncated)
+            return undefined;
+        const candidates = [...new Set([base, ...workspace.packages])];
+        const effective = ref.dirs.length === 0 ? ['.'] : ref.dirs.map(relativeDirectory);
+        const picked = new Set();
+        for (const raw of filters) {
+            const dirs = exactSelector({ raw, kind, effective, candidates });
+            if (dirs === undefined)
+                return undefined;
+            for (const dir of dirs)
+                picked.add(dir);
+        }
+        if (kind === 'pnpm')
+            picked.add(base);
+        return [...picked];
+    };
+    /** The directories one selector names exactly, or undefined when it is not an exact package name or path. */
+    const exactSelector = ({ raw, kind, effective, candidates }) => {
+        const value = raw.trim();
+        const isPath = kind === 'pnpm' && (value === '.' || /^\.\.?\//.test(value) || value === '..');
+        if (isPath) {
+            if (!PLAIN_PATH.test(value))
+                return undefined;
+            const found = [];
+            for (const dir of effective) {
+                if (dir === undefined)
+                    return undefined;
+                const target = external_node_path_namespaceObject.posix.normalize(external_node_path_namespaceObject.posix.join(dir, value.replace(/\/+$/, '') || '.'));
+                if (!candidates.includes(target))
+                    return undefined;
+                found.push(target);
+            }
+            return found;
+        }
+        if (!PLAIN_NAME.test(value))
+            return undefined;
+        const named = candidates.filter((dir) => readPackage(dir)?.name === value);
+        return named.length === 0 ? undefined : named;
+    };
+    const lookup = (ref) => {
+        const named = ref.dirs.map(relativeDirectory);
+        const dirs = new Set();
+        /** Why an absent script is not known to be absent: the first limit the lookup ran into. */
+        let why = ref.unplaced;
+        /** Set when the lookup ran into a limit of its own, apart from where the command ran (`ref.unplaced`). */
+        let ownLimit = false;
+        // An exact `--filter` or `yarn workspace` selection names workspace packages, not the directory the
+        // command runs in. Every other selector reads where it always has: the named directories, and every
+        // package when the command runs workspace-wide.
+        const picked = selectedDirs(ref);
+        if (picked !== undefined) {
+            for (const dir of picked)
+                dirs.add(dir);
+        }
+        else {
+            if (ref.dirs.length === 0)
+                dirs.add('.');
+            for (const dir of named)
+                if (dir !== undefined)
+                    dirs.add(dir);
+            if (ref.wide)
+                for (const dir of allPackageDirs())
+                    dirs.add(dir);
+        }
+        const direct = new Set(dirs);
+        // Directories the command may have run in when a `cd` could not be followed: read, never judged absent from.
+        for (const dir of ref.alsoDirs ?? []) {
+            const named = relativeDirectory(dir);
+            if (named !== undefined)
+                dirs.add(named);
+        }
+        const bodies = [];
+        const bodyDirs = [];
+        const primary = [];
+        // Every package was read, so which one a body belongs to is not what the command runs in.
+        const placed = picked !== undefined || ref.wide !== true;
+        let defined = false;
+        for (const dir of dirs) {
+            const scripts = readScripts(dir);
+            if (scripts === undefined)
+                continue;
+            for (const key of [ref.name, `pre${ref.name}`, `post${ref.name}`]) {
+                if (!Object.hasOwn(scripts, key))
+                    continue;
+                const body = scripts[key];
+                if (body === undefined)
+                    continue;
+                bodies.push(body);
+                bodyDirs.push(placed ? dir : undefined);
+                primary.push(direct.has(dir));
+                if (key === ref.name)
+                    defined = true;
+            }
+        }
+        for (const dir of ref.dirs) {
+            if (relativeDirectory(dir) === undefined) {
+                why ??= 'a directory built at run time, or outside the repository';
+                ownLimit = true;
+            }
+            else if (!PLAIN_PATH.test(dir)) {
+                why ??= 'a directory name the check does not read as a plain path';
+                ownLimit = true;
+            }
+        }
+        // A command that selects packages the check did not resolve cannot say a script is absent from where it runs.
+        const unresolvedSelection = picked === undefined && (ref.wide || ref.selects === true);
+        if (unresolvedSelection)
+            ownLimit = true;
+        return {
+            defined,
+            bodies,
+            bodyDirs,
+            primary,
+            exact: why === undefined && !unresolvedSelection,
+            selected: picked !== undefined,
+            onlyUnplaced: ref.unplaced !== undefined && !ownLimit,
+            ...(why === undefined ? {} : { why })
+        };
+    };
+    return { lookup };
+};
+
+;// CONCATENATED MODULE: ./packages/release-conformance/src/search-patterns.ts
+/**
+ * The pattern argument of a search command is text to match, not a command, so a runner name in it
+ * (`! grep -nE "npx |pnpm dlx" file`, `sed -n '/npx/p'`) is no use of the runner. Only the forms read
+ * here are excused, and only when every flag before the pattern is one this file knows: a command it
+ * cannot read with certainty is left as it is, so the runner name in it still counts.
+ */
+/** Whitespace-separated words of one command, with quoted strings kept whole. */
+const wordsOf = (text) => {
+    const words = [];
+    let at = 0;
+    while (at < text.length) {
+        while (at < text.length && /\s/.test(text[at] ?? ''))
+            at += 1;
+        if (at >= text.length)
+            break;
+        const start = at;
+        let quote = '';
+        while (at < text.length && (quote !== '' || !/\s/.test(text[at] ?? ''))) {
+            const char = text[at] ?? '';
+            if (char === '\\' && quote !== "'")
+                at += 1;
+            else if (quote !== '') {
+                if (char === quote)
+                    quote = '';
+            }
+            else if (char === '"' || char === "'")
+                quote = char;
+            at += 1;
+        }
+        words.push({
+            start,
+            end: Math.min(at, text.length),
+            text: text.slice(start, Math.min(at, text.length))
+        });
+    }
+    return words;
+};
+const blank = ({ text, start, end }) => text.slice(0, start) + ' '.repeat(Math.max(0, end - start)) + text.slice(end);
+const LEADING = new Set([
+    '!',
+    'if',
+    'then',
+    'else',
+    'elif',
+    'while',
+    'until',
+    'do',
+    'time',
+    '{',
+    '('
+]);
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const GREP = {
+    plain: 'EFGPHhIiLlnoqRrsTUVvwxzabcpuZ0123456789',
+    valued: 'fmABCdD',
+    longPlain: new Set([
+        '--ignore-case',
+        '--extended-regexp',
+        '--fixed-strings',
+        '--basic-regexp',
+        '--perl-regexp',
+        '--line-number',
+        '--recursive',
+        '--quiet',
+        '--silent',
+        '--count',
+        '--files-with-matches',
+        '--files-without-match',
+        '--no-messages',
+        '--invert-match',
+        '--word-regexp',
+        '--line-regexp',
+        '--text',
+        '--only-matching',
+        '--no-filename',
+        '--with-filename'
+    ])
+};
+const RG = {
+    plain: 'ncilFwxvaHhIJLloqsSuUVNpPzZb',
+    valued: 'ABCgtTjmEfrdM',
+    longPlain: GREP.longPlain
+};
+/** Blanks the pattern argument of a `grep`, `egrep`, `fgrep` or `rg` command, or returns the text unchanged when in doubt. */
+const blankGrep = ({ text, args, flags }) => {
+    let out = text;
+    let found = false;
+    for (let index = 0; index < args.length; index += 1) {
+        const word = args[index];
+        if (word === undefined)
+            break;
+        if (word.text === '--') {
+            const pattern = args[index + 1];
+            if (!found && pattern !== undefined)
+                out = blank({ text: out, start: pattern.start, end: pattern.end });
+            return out;
+        }
+        if (word.text.startsWith('--')) {
+            if (word.text === '--regexp') {
+                const pattern = args[index + 1];
+                if (pattern === undefined)
+                    return text;
+                out = blank({ text: out, start: pattern.start, end: pattern.end });
+                found = true;
+                index += 1;
+            }
+            else if (word.text.startsWith('--regexp=')) {
+                out = blank({ text: out, start: word.start + '--regexp='.length, end: word.end });
+                found = true;
+            }
+            else if (!word.text.includes('=') && !flags.longPlain.has(word.text))
+                return text;
+            continue;
+        }
+        if (word.text.startsWith('-') && word.text.length > 1) {
+            const cluster = word.text.slice(1);
+            for (let at = 0; at < cluster.length; at += 1) {
+                const char = cluster[at] ?? '';
+                if (char === 'e') {
+                    if (at + 1 < cluster.length)
+                        out = blank({ text: out, start: word.start + 2 + at, end: word.end });
+                    else {
+                        const pattern = args[index + 1];
+                        if (pattern === undefined)
+                            return text;
+                        out = blank({ text: out, start: pattern.start, end: pattern.end });
+                        index += 1;
+                    }
+                    found = true;
+                    break;
+                }
+                if (flags.valued.includes(char)) {
+                    if (at + 1 >= cluster.length)
+                        index += 1;
+                    break;
+                }
+                if (!flags.plain.includes(char))
+                    return text;
+            }
+            continue;
+        }
+        if (!found) {
+            out = blank({ text: out, start: word.start, end: word.end });
+            found = true;
+        }
+        return out;
+    }
+    return found ? out : text;
+};
+/** End of an `/`-style delimited part starting at `from`, skipping escaped characters; undefined when it never closes. */
+const closing = ({ script, from, delimiter }) => {
+    for (let at = from; at < script.length; at += 1) {
+        if (script[at] === '\\')
+            at += 1;
+        else if (script[at] === delimiter)
+            return at;
+    }
+    return undefined;
+};
+/** Blanks the match part of a sed script: `/re/` addresses and the regex of an `s` command. */
+const blankSedScript = ({ text, script }) => {
+    const quoted = script.text.startsWith('"') || script.text.startsWith("'");
+    const base = script.start + (quoted ? 1 : 0);
+    const body = script.text.slice(quoted ? 1 : 0, quoted ? -1 : undefined);
+    let out = text;
+    let at = 0;
+    const skip = (chars) => {
+        while (at < body.length && chars.includes(body[at] ?? ''))
+            at += 1;
+    };
+    skip(' \t');
+    while (body[at] === '/') {
+        const end = closing({ script: body, from: at + 1, delimiter: '/' });
+        if (end === undefined)
+            return out;
+        out = blank({ text: out, start: base + at + 1, end: base + end });
+        at = end + 1;
+        skip('IM');
+        if (body[at] === ',')
+            at += 1;
+    }
+    skip(' \t!');
+    if (body[at] === 's' && at + 1 < body.length) {
+        const delimiter = body[at + 1] ?? '/';
+        const end = closing({ script: body, from: at + 2, delimiter });
+        if (end !== undefined)
+            out = blank({ text: out, start: base + at + 2, end: base + end });
+    }
+    return out;
+};
+const blankSed = ({ text, args }) => {
+    let out = text;
+    let found = false;
+    for (let index = 0; index < args.length; index += 1) {
+        const word = args[index];
+        if (word === undefined)
+            break;
+        if (word.text.startsWith('--')) {
+            if (!/^--(?:quiet|silent|regexp-extended|posix|debug|separate|null-data|unbuffered|in-place(?:=\S*)?|sandbox|follow-symlinks|binary|line-length=\d+)$/.test(word.text))
+                return text;
+            continue;
+        }
+        if (word.text.startsWith('-') && word.text.length > 1) {
+            const cluster = word.text.slice(1);
+            for (let at = 0; at < cluster.length; at += 1) {
+                const char = cluster[at] ?? '';
+                if (char === 'e') {
+                    const script = args[index + 1];
+                    if (at + 1 < cluster.length || script === undefined)
+                        return text;
+                    out = blankSedScript({ text: out, script });
+                    found = true;
+                    index += 1;
+                    break;
+                }
+                if (char === 'f' || char === 'l') {
+                    if (at + 1 >= cluster.length)
+                        index += 1;
+                    break;
+                }
+                // `-i` may carry a backup suffix glued to it; the rest of the word is that suffix.
+                if (char === 'i')
+                    break;
+                if (!'nErszub'.includes(char))
+                    return text;
+            }
+            continue;
+        }
+        if (!found)
+            out = blankSedScript({ text: out, script: word });
+        return out;
+    }
+    return out;
+};
+/**
+ * One command's text with the pattern of a `grep`/`egrep`/`fgrep`/`rg` and the match part of a `sed`
+ * script replaced by spaces; unchanged for any other command. The search tool must be the command
+ * itself (after `!`, `if`, `time` and variable assignments): behind any other wrapper it is not read.
+ */
+const blankSearchPatterns = (command) => {
+    const words = wordsOf(command);
+    let index = 0;
+    while (index < words.length) {
+        const text = words[index]?.text ?? '';
+        if (LEADING.has(text) || ASSIGNMENT.test(text))
+            index += 1;
+        else
+            break;
+    }
+    const name = (words[index]?.text ?? '').replace(/^.*\//, '');
+    const args = words.slice(index + 1);
+    if (name === 'grep' || name === 'egrep' || name === 'fgrep')
+        return blankGrep({ text: command, args, flags: GREP });
+    if (name === 'rg')
+        return blankGrep({ text: command, args, flags: RG });
+    if (name === 'sed')
+        return blankSed({ text: command, args });
+    return command;
+};
+
 ;// CONCATENATED MODULE: ./packages/release-conformance/src/shell-commands.ts
 /**
  * Reads shell text the way the release rules need it: which commands publish a
@@ -8986,8 +9665,6 @@ const stripShellComments = (text) => {
  * and `\\` before a newline is a literal backslash and a line break, so the next line stays its own.
  */
 const normalizeShell = (text) => stripShellComments(text);
-/** Text that names the setting which adds the workspace root to `-r`: a flag, an `.npmrc` key, an environment variable. */
-const INCLUDE_ROOT_SETTING = /include[-_]?workspace[-_]?root/i;
 /**
  * True for the word `publish`, alone or with shell syntax glued to it (`publish>out.log`, `publish<<<y`,
  * `publish\n` inside printed text). A name that merely starts with it (`publishConfig`, `publish-please`,
@@ -9413,7 +10090,7 @@ const SHELL_NAMES = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
 const DURATION = /^\d+(?:\.\d+)?[smhd]?$/;
 /** Nesting deeper than this is not a real command line; the parser stops following it and fails closed. */
 const MAX_DEPTH = 8;
-const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const shell_commands_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const DIR_FLAGS = new Set(['--dir', '-C', '--prefix', '--cwd']);
 const WIDE_FLAGS = new Set(['-r', '--recursive', '--workspaces', '-ws', '--filter', '-F']);
 /** Value flags of the publish commands, so `npm --tag beta publish` still reads `publish` as the subcommand. */
@@ -9436,7 +10113,7 @@ const PUBLISH_VALUE_FLAGS = new Set([
 ]);
 /** Flags that take a separate value, so the value is not the subcommand. */
 const flagTakesValue = ({ manager, flag }) => {
-    if (DIR_FLAGS.has(flag) || flag === '--filter' || flag === '-F' || flag === '--filter-prod')
+    if (DIR_FLAGS.has(flag) || flag === '--filter' || flag === '-F')
         return true;
     if (flag === '--workspace')
         return true;
@@ -9480,7 +10157,7 @@ const unquoteWords = (raw) => {
     let index = 0;
     while (index < raw.length) {
         const token = raw[index] ?? '';
-        if (!ASSIGNMENT.test(token)) {
+        if (!shell_commands_ASSIGNMENT.test(token)) {
             out.push(unquote(token));
             index += 1;
             continue;
@@ -9555,7 +10232,7 @@ const commandWords = (segment) => {
             index += 2;
             continue;
         }
-        if (ASSIGNMENT.test(token)) {
+        if (shell_commands_ASSIGNMENT.test(token)) {
             prefixed = true;
             if (IGNORE_SCRIPTS_ENV.test(token))
                 ignoreScripts = true;
@@ -9601,7 +10278,7 @@ const wrappedCommand = ({ name, rest }) => {
             continue;
         }
         if ((name === 'env' || name === 'cross-env' || name === 'cross-env-shell') &&
-            ASSIGNMENT.test(token)) {
+            shell_commands_ASSIGNMENT.test(token)) {
             if (IGNORE_SCRIPTS_ENV.test(token))
                 ignoreScripts = true;
             else if (IGNORE_SCRIPTS_OVERRIDE_ENV.test(token))
@@ -9826,7 +10503,7 @@ const classify = ({ words, dirs, depth = 0 }) => {
             return { ...noFacts(), runsOther: !WRAPPERS_INERT_ALONE.has(name) };
         const facts = inner(next);
         // `env NAME=value npm install -g npm@x` sets a variable the check cannot read (for example a registry).
-        const assigns = next[0] !== 'corepack' && rest.some((token) => ASSIGNMENT.test(token));
+        const assigns = next[0] !== 'corepack' && rest.some((token) => shell_commands_ASSIGNMENT.test(token));
         // `corepack <manager> ...` runs the manager corepack pins, which is not the manager as written.
         return ARGUMENT_ADDING_WRAPPERS.has(name) || name === 'corepack' || assigns
             ? withoutAllowedGlobal(facts)
@@ -9929,9 +10606,8 @@ const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
     const facts = { ...noFacts(), runsOther: true };
     const flagDirs = [];
     const filters = [];
-    const unmodelled = [];
-    let rootAdded = false;
-    let recursive = false;
+    // `lerna run` runs the script in each package it selects, which the check does not resolve.
+    let selects = manager === 'lerna';
     let ifPresent = false;
     let wide = false;
     /** Past `--` every word belongs to the command the manager runs, so none of it selects packages or sets a flag of the manager's. */
@@ -9961,6 +10637,17 @@ const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
             const [flag = '', inline] = token.split('=', 2);
             if (WIDE_FLAGS.has(flag) || (flag === '-w' && manager === 'npm') || flag === '--workspace')
                 wide = true;
+            // Any package selector besides an exact `--filter` leaves the check reading as it always has; a
+            // cluster of short flags (`-rw`, `-Fcore`) may hold one.
+            if ((WIDE_FLAGS.has(flag) && flag !== '--filter' && flag !== '-F') ||
+                flag === '--workspace' ||
+                (manager === 'npm' && /^-[A-Za-z]*w/.test(flag)) ||
+                (manager === 'pnpm' &&
+                    ((/^-[A-Za-z]*[rwF]/.test(flag) && flag !== '-F') ||
+                        flag === '--workspace-root' ||
+                        flag === '--parallel' ||
+                        flag === '--filter-prod')))
+                selects = true;
             if (IGNORE_SCRIPTS_FLAG.test(token))
                 ignoreScripts = true;
             if (IGNORE_SCRIPTS_OVERRIDE_FLAG.test(token))
@@ -9990,19 +10677,8 @@ const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
             }
             if (DIR_FLAGS.has(flag) && value !== undefined)
                 flagDirs.push(value);
-            if (manager === 'pnpm') {
-                if ((flag === '--filter' || flag === '-F') && value !== undefined)
-                    filters.push(unquote(value));
-                if (flag === '-r' || flag === '--recursive')
-                    recursive = true;
-                // Forms that pick packages in ways the check does not model: every package is read.
-                if (flag === '--filter-prod' || flag === '-w' || flag === '--workspace-root')
-                    unmodelled.push(token);
-            }
-            if (manager === 'npm' && (flag === '--workspace' || flag === '-w') && value !== undefined)
+            if (manager === 'pnpm' && (flag === '--filter' || flag === '-F') && value !== undefined)
                 filters.push(unquote(value));
-            if ((manager === 'npm' || manager === 'pnpm') && INCLUDE_ROOT_SETTING.test(token))
-                rootAdded = true;
             if (flag === '--if-present')
                 ifPresent = true;
             continue;
@@ -10020,14 +10696,12 @@ const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
     if (overridden)
         ignoreScripts = false;
     const where = [...flagDirs, ...dirs];
-    // Which workspace packages a script reference names, kept apart from `wide` so the lookup can resolve it.
-    // `--if-present` is carried as `ifPresent`: it makes a script optional only where the lookup is exact.
+    // `pnpm --filter` alone names packages the lookup can resolve, kept apart from `wide`; beside another
+    // package selector it is read as `wide` is. `--if-present` is carried as `ifPresent`: it makes a script
+    // optional only where the lookup is exact.
     const selection = {
-        ...(filters.length > 0 ? { filters } : {}),
-        ...(filters.length > 0 && manager === 'npm' ? { filterKind: 'npm' } : {}),
-        ...(recursive ? { recursive } : {}),
-        ...(unmodelled.length > 0 ? { unmodelled } : {}),
-        ...(rootAdded ? { rootAdded } : {})
+        ...(filters.length > 0 && !selects ? { filters, filterKind: 'pnpm' } : {}),
+        ...(selects ? { selects } : {})
     };
     const isPublish = publishWordTest(manager);
     if (sub === undefined) {
@@ -10041,9 +10715,6 @@ const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
         return facts;
     }
     if (sub === 'foreach' || sub === 'workspaces')
-        wide = true;
-    // `lerna run <script>` runs the script in every package that defines it; a lerna root usually defines none.
-    if (manager === 'lerna' && sub === 'run')
         wide = true;
     // `npm config get` and `list` only read settings; any other form (`set`, in any flag order) can write the token to a file.
     if (sub === 'config' && (manager === 'npm' || manager === 'pnpm')) {
@@ -10551,7 +11222,7 @@ const trapHandlerIsRisky = ({ segment, functions }) => {
         // then fails the exact-spelling test below.
         if (bare(word).replace(/^[({]+/, '') === 'trap')
             break;
-        if (!(ASSIGNMENT.test(word) || TRAP_PREFIX.has(bare(word)) || /^[({]/.test(word)))
+        if (!(shell_commands_ASSIGNMENT.test(word) || TRAP_PREFIX.has(bare(word)) || /^[({]/.test(word)))
             return false;
         at += 1;
     }
@@ -10814,763 +11485,7 @@ const withoutRedirections = (args) => {
     return kept;
 };
 
-;// CONCATENATED MODULE: ./packages/release-conformance/src/package-scripts.ts
-
-
-
-
-
-const MAX_PACKAGE_JSON_BYTES = 1_000_000;
-const MAX_WORKSPACE_YAML_BYTES = 1_000_000;
-const MAX_WALK_DEPTH = 5;
-const MAX_WALK_DIRECTORIES = 400;
-/** Directories one workspace glob may visit before the check stops resolving it. */
-const MAX_GLOB_VISITS = 2000;
-const SKIPPED_DIRECTORIES = new Set(['node_modules', '.git']);
-const PLAIN_PATH = /^[A-Za-z0-9_./@+-]+$/;
-const WALK_LIMIT = `the package walk reached its limit (depth ${MAX_WALK_DEPTH}, ${MAX_WALK_DIRECTORIES} directories)`;
-const GLOB_CHARACTER = /[*?]/;
-const FILTER_FLAG = { pnpm: '--filter', npm: '--workspace', yarn: 'yarn workspace' };
-/** A repository-relative directory, or undefined for one that escapes the repository or holds an expression. */
-const relativeDirectory = (dir) => {
-    if (dir.includes('${{') || external_node_path_namespaceObject.posix.isAbsolute(dir))
-        return undefined;
-    const normal = external_node_path_namespaceObject.posix.normalize(dir === '' ? '.' : dir);
-    return normal === '..' || normal.startsWith('../') ? undefined : normal;
-};
-/** `*` matches any run of characters and `?` one; every other character matches itself. Never backtracks past one `*`. */
-const wildcard = ({ pattern, text }) => {
-    let p = 0;
-    let t = 0;
-    let star = -1;
-    let mark = 0;
-    while (t < text.length) {
-        const next = pattern[p];
-        if (next === '*') {
-            star = p;
-            p += 1;
-            mark = t;
-        }
-        else if (next !== undefined && (next === '?' || next === text[t])) {
-            p += 1;
-            t += 1;
-        }
-        else if (star !== -1) {
-            p = star + 1;
-            mark += 1;
-            t = mark;
-        }
-        else {
-            return false;
-        }
-    }
-    while (pattern[p] === '*')
-        p += 1;
-    return p === pattern.length;
-};
-/**
- * What a selector may be written as and still be read exactly: a plain package name or a plain relative
- * path. Anything else (a pattern, a graph or changed-file selector, an expression, braces, an
- * exclusion) names packages the check cannot list one by one.
- */
-const PLAIN_NAME = /^@?[A-Za-z0-9_.+~-]+(?:\/[A-Za-z0-9_.+~-]+)?$/;
-const WORKSPACE_GLOB_CHARACTERS = /^[A-Za-z0-9_.@+/*?-]+$/;
-const stringList = (value) => Array.isArray(value) && value.every((item) => typeof item === 'string')
-    ? value
-    : undefined;
-/**
- * Reads `scripts` from the package.json files of a repository tree, read-only:
- * a file that is a link, too large or not valid JSON counts as absent. A script
- * that no readable file defines is reported as not defined, never as harmless.
- */
-const createScriptReader = (root) => {
-    const cache = new Map();
-    const readPackage = (dir) => {
-        if (cache.has(dir))
-            return cache.get(dir);
-        let found;
-        try {
-            const path = (0,external_node_path_namespaceObject.join)(root, dir, 'package.json');
-            const read = readRegularFile({ path, maxBytes: MAX_PACKAGE_JSON_BYTES });
-            if (read.kind === 'text') {
-                const doc = JSON.parse(read.text);
-                if (typeof doc === 'object' && doc !== null) {
-                    let scripts = {};
-                    if ('scripts' in doc) {
-                        const raw = doc.scripts;
-                        if (typeof raw === 'object' && raw !== null) {
-                            scripts = {};
-                            for (const [name, body] of Object.entries(raw)) {
-                                if (typeof body === 'string')
-                                    scripts[name] = body;
-                            }
-                        }
-                        else {
-                            scripts = undefined;
-                        }
-                    }
-                    found = { scripts };
-                    if ('name' in doc && typeof doc.name === 'string')
-                        found.name = doc.name;
-                    if ('workspaces' in doc) {
-                        const direct = stringList(doc.workspaces);
-                        const nested = typeof doc.workspaces === 'object' &&
-                            doc.workspaces !== null &&
-                            'packages' in doc.workspaces
-                            ? stringList(doc.workspaces.packages)
-                            : undefined;
-                        const globs = direct ?? nested;
-                        if (globs !== undefined)
-                            found.workspaces = globs;
-                    }
-                }
-            }
-        }
-        catch {
-            found = undefined;
-        }
-        cache.set(dir, found);
-        return found;
-    };
-    const readScripts = (dir) => readPackage(dir)?.scripts;
-    let packageDirs;
-    /** The walk below stopped at its depth or directory limit, so a package may lie beyond what it listed. */
-    let walkCut = false;
-    const allPackageDirs = () => {
-        if (packageDirs)
-            return packageDirs;
-        const found = [];
-        let visited = 0;
-        const walk = (dir, depth) => {
-            if (visited >= MAX_WALK_DIRECTORIES) {
-                walkCut = true;
-                return;
-            }
-            visited += 1;
-            if (readScripts(dir) !== undefined)
-                found.push(dir);
-            let entries;
-            try {
-                entries = (0,external_node_fs_namespaceObject.readdirSync)((0,external_node_path_namespaceObject.join)(root, dir), { withFileTypes: true });
-            }
-            catch {
-                return;
-            }
-            const children = entries
-                .filter((entry) => entry.isDirectory() && !SKIPPED_DIRECTORIES.has(entry.name))
-                .sort((a, b) => (a.name < b.name ? -1 : 1));
-            if (depth >= MAX_WALK_DEPTH) {
-                if (children.length > 0)
-                    walkCut = true;
-                return;
-            }
-            for (const entry of children)
-                walk(external_node_path_namespaceObject.posix.join(dir, entry.name), depth + 1);
-        };
-        walk('.', 0);
-        packageDirs = found;
-        return found;
-    };
-    const subdirectories = (dir) => {
-        try {
-            return (0,external_node_fs_namespaceObject.readdirSync)((0,external_node_path_namespaceObject.join)(root, dir), { withFileTypes: true })
-                .filter((entry) => entry.isDirectory() && !SKIPPED_DIRECTORIES.has(entry.name))
-                .map((entry) => entry.name)
-                .sort();
-        }
-        catch {
-            return [];
-        }
-    };
-    /** The directories under `base` that a glob (`*`, `?`, `**` segments) names; `truncated` when it grew too large to list. */
-    const expandGlob = ({ base, glob }) => {
-        const normal = external_node_path_namespaceObject.posix.normalize(glob.replace(/\/+$/, '') || '.');
-        if (normal === '..' || normal.startsWith('../') || external_node_path_namespaceObject.posix.isAbsolute(normal))
-            return { dirs: [], truncated: true };
-        const segments = normal === '.' ? [] : normal.split('/');
-        const found = new Set();
-        let visits = 0;
-        let truncated = false;
-        const go = (dir, index) => {
-            if (visits >= MAX_GLOB_VISITS) {
-                truncated = true;
-                return;
-            }
-            visits += 1;
-            const segment = segments[index];
-            if (segment === undefined) {
-                found.add(dir);
-                return;
-            }
-            if (segment === '**') {
-                go(dir, index + 1);
-                for (const sub of subdirectories(dir))
-                    go(external_node_path_namespaceObject.posix.join(dir, sub), index);
-                return;
-            }
-            if (!GLOB_CHARACTER.test(segment)) {
-                if (subdirectories(dir).includes(segment))
-                    go(external_node_path_namespaceObject.posix.join(dir, segment), index + 1);
-                return;
-            }
-            for (const sub of subdirectories(dir))
-                if (wildcard({ pattern: segment, text: sub }))
-                    go(external_node_path_namespaceObject.posix.join(dir, sub), index + 1);
-        };
-        go(base, 0);
-        return { dirs: [...found], truncated };
-    };
-    /** The nearest directory at or above `dir` that declares a workspace, else the repository root. */
-    const workspaceRoot = (dirs) => {
-        let dir = dirs.map(relativeDirectory).find((d) => d !== undefined) ?? '.';
-        for (;;) {
-            if (declaredPatterns(dir) !== undefined)
-                return dir;
-            if (dir === '.')
-                return '.';
-            dir = external_node_path_namespaceObject.posix.dirname(dir);
-        }
-    };
-    const patternCache = new Map();
-    /** The workspace globs a directory declares, from pnpm-workspace.yaml or a package.json `workspaces` field. */
-    const declaredPatterns = (dir) => {
-        if (patternCache.has(dir))
-            return patternCache.get(dir);
-        let patterns;
-        try {
-            const read = readRegularFile({
-                path: (0,external_node_path_namespaceObject.join)(root, dir, 'pnpm-workspace.yaml'),
-                maxBytes: MAX_WORKSPACE_YAML_BYTES
-            });
-            if (read.kind === 'text') {
-                const doc = (0,dist/* parse */.qg)(read.text);
-                // Without `packages`, pnpm takes every package.json below the file, which is the undeclared case.
-                patterns =
-                    typeof doc === 'object' && doc !== null && 'packages' in doc
-                        ? stringList(doc.packages)
-                        : undefined;
-            }
-        }
-        catch {
-            patterns = undefined;
-        }
-        patterns ??= readPackage(dir)?.workspaces;
-        patternCache.set(dir, patterns);
-        return patterns;
-    };
-    const workspaces = new Map();
-    /** The packages of the workspace rooted at `base`, from its declared globs; every package.json below it when it declares none. */
-    const workspaceOf = (base) => {
-        const known = workspaces.get(base);
-        if (known !== undefined)
-            return known;
-        const patterns = declaredPatterns(base);
-        let found;
-        if (patterns === undefined) {
-            found = {
-                packages: allPackageDirs().filter((dir) => dir === base || base === '.' || dir.startsWith(`${base}/`)),
-                truncated: walkCut,
-                unexpanded: false
-            };
-        }
-        else {
-            const included = new Set();
-            const excluded = new Set();
-            let truncated = false;
-            let unexpanded = false;
-            for (const raw of patterns) {
-                const negated = raw.startsWith('!');
-                const glob = negated ? raw.slice(1) : raw;
-                if (!WORKSPACE_GLOB_CHARACTERS.test(glob))
-                    unexpanded = true;
-                const { dirs, truncated: cut } = expandGlob({ base, glob });
-                if (cut)
-                    truncated = true;
-                for (const dir of dirs)
-                    (negated ? excluded : included).add(dir);
-            }
-            found = {
-                packages: [...included]
-                    .filter((dir) => dir !== base && !excluded.has(dir) && readPackage(dir) !== undefined)
-                    .sort(),
-                truncated,
-                unexpanded
-            };
-        }
-        workspaces.set(base, found);
-        return found;
-    };
-    const rootSettingCache = new Map();
-    /**
-     * True when the workspace root may be one of the packages `-r` runs in: a setting that adds it is named in
-     * `.npmrc`, `pnpm-workspace.yaml` or the root package.json, or one of those files cannot be read. Settings
-     * the repository does not hold (a user-level config, the job's environment) are not visible here.
-     */
-    const rootMayBeIncluded = (base) => {
-        const known = rootSettingCache.get(base);
-        if (known !== undefined)
-            return known;
-        let may = false;
-        for (const name of ['.npmrc', 'pnpm-workspace.yaml', 'package.json']) {
-            try {
-                const read = readRegularFile({
-                    path: (0,external_node_path_namespaceObject.join)(root, base, name),
-                    maxBytes: MAX_WORKSPACE_YAML_BYTES
-                });
-                if (read.kind === 'text' ? INCLUDE_ROOT_SETTING.test(read.text) : read.kind !== 'missing')
-                    may = true;
-            }
-            catch {
-                may = true;
-            }
-        }
-        rootSettingCache.set(base, may);
-        return may;
-    };
-    /**
-     * The workspace packages a `--filter`, `-r` or workspace-flag reference runs in. A selection is exact only
-     * for an exact package name, or an exact path from the directory the command runs in, against a workspace
-     * whose globs were all expanded; `-r` is exact only when the workspace root cannot be one of its packages.
-     * Anything else (a pattern, a name that matches no package exactly, a selector the check does not model, a
-     * selection that only partly matches) is reported in `inexact`, and the caller reads every package.
-     */
-    const selectedDirs = (ref) => {
-        const base = workspaceRoot(ref.dirs);
-        const workspace = workspaceOf(base);
-        const candidates = [...new Set([base, ...workspace.packages])];
-        const limit = workspace.truncated ? WALK_LIMIT : undefined;
-        const result = (partial) => ({
-            ...partial,
-            candidates,
-            ...(limit === undefined ? {} : { limit })
-        });
-        const filters = ref.filters ?? [];
-        const unmodelled = ref.unmodelled ?? [];
-        const first = unmodelled[0];
-        if (first !== undefined)
-            return result({ dirs: [], inexact: `${first} is not resolved exactly` });
-        if (workspace.unexpanded)
-            return result({
-                dirs: [],
-                inexact: `${filters[0] === undefined ? '-r' : `${FILTER_FLAG[ref.filterKind ?? 'pnpm']} ${filters[0]}`} is not resolved exactly`
-            });
-        if (filters.length === 0) {
-            if (workspace.packages.length === 0 || ref.rootAdded === true || rootMayBeIncluded(base))
-                return result({ dirs: [], inexact: '-r is not resolved exactly' });
-            return result({ dirs: workspace.packages });
-        }
-        const kind = ref.filterKind ?? 'pnpm';
-        const effective = ref.dirs.length === 0 ? ['.'] : ref.dirs.map(relativeDirectory);
-        const picked = new Set();
-        for (const raw of filters) {
-            const dirs = exactSelector({ raw, kind, effective, candidates, base });
-            if (dirs === undefined)
-                return result({ dirs: [], inexact: `${FILTER_FLAG[kind]} ${raw} is not resolved exactly` });
-            for (const dir of dirs)
-                picked.add(dir);
-        }
-        return result({ dirs: [...picked] });
-    };
-    /** The directories one selector names exactly, or undefined when it is not a plain exact name or path. */
-    const exactSelector = ({ raw, kind, effective, candidates, base }) => {
-        const value = raw.trim();
-        const isPath = kind === 'pnpm' && (value === '.' || /^\.\.?\//.test(value) || value === '..');
-        if (isPath) {
-            if (!PLAIN_PATH.test(value))
-                return undefined;
-            const found = [];
-            for (const dir of effective) {
-                if (dir === undefined)
-                    return undefined;
-                const target = external_node_path_namespaceObject.posix.normalize(external_node_path_namespaceObject.posix.join(dir, value.replace(/\/+$/, '') || '.'));
-                if (!candidates.includes(target))
-                    return undefined;
-                found.push(target);
-            }
-            return found;
-        }
-        if (!PLAIN_NAME.test(value))
-            return undefined;
-        // An npm `-w <word>` may name a directory of workspaces as well as a package, so a word that is both is not exact.
-        if (kind === 'npm' && subdirectories(base).includes(value))
-            return undefined;
-        const named = candidates.filter((dir) => readPackage(dir)?.name === value);
-        return named.length === 0 ? undefined : named;
-    };
-    const lookup = (ref) => {
-        const named = ref.dirs.map(relativeDirectory);
-        const dirs = new Set();
-        /** Why an absent script is not known to be absent: the first limit the lookup ran into. */
-        let why = ref.unplaced;
-        /** Set when the lookup ran into a limit of its own, apart from where the command ran (`ref.unplaced`). */
-        let ownLimit = false;
-        let walked = false;
-        /** The selector that was not resolved exactly; every package and the root were then read. */
-        let selectionWhy;
-        /** A limit other than the selection: where the command ran, a directory, the package walk, a workspace listing. */
-        let otherLimit = ref.unplaced !== undefined;
-        const walkAll = () => {
-            walked = true;
-            for (const dir of allPackageDirs())
-                dirs.add(dir);
-        };
-        if ((ref.filters?.length ?? 0) > 0 ||
-            (ref.unmodelled?.length ?? 0) > 0 ||
-            ref.recursive === true) {
-            // `--filter` and `-r` name workspace packages, not the directory the command runs in.
-            const selected = selectedDirs(ref);
-            for (const dir of selected.dirs)
-                dirs.add(dir);
-            if (selected.limit !== undefined) {
-                why ??= selected.limit;
-                ownLimit = true;
-                otherLimit = true;
-            }
-            if (selected.inexact !== undefined) {
-                // A selection that is not resolved exactly reads every package and the root, so a publish behind
-                // any part of it that did not resolve is not hidden, and the script is absent only if it is absent from all.
-                selectionWhy = selected.inexact;
-                why ??= selected.inexact;
-                ownLimit = true;
-                walkAll();
-                for (const dir of selected.candidates)
-                    dirs.add(dir);
-                dirs.add('.');
-            }
-        }
-        else {
-            if (ref.dirs.length === 0)
-                dirs.add('.');
-            for (const dir of named)
-                if (dir !== undefined)
-                    dirs.add(dir);
-            if (ref.wide)
-                walkAll();
-        }
-        const direct = new Set(dirs);
-        // Directories the command may have run in when a `cd` could not be followed: read, never judged absent from.
-        for (const dir of ref.alsoDirs ?? []) {
-            const named = relativeDirectory(dir);
-            if (named !== undefined)
-                dirs.add(named);
-        }
-        const bodies = [];
-        const bodyDirs = [];
-        const primary = [];
-        let defined = false;
-        for (const dir of dirs) {
-            const scripts = readScripts(dir);
-            if (scripts === undefined)
-                continue;
-            for (const key of [ref.name, `pre${ref.name}`, `post${ref.name}`]) {
-                if (!Object.hasOwn(scripts, key))
-                    continue;
-                const body = scripts[key];
-                if (body === undefined)
-                    continue;
-                bodies.push(body);
-                bodyDirs.push(dir);
-                primary.push(direct.has(dir));
-                if (key === ref.name)
-                    defined = true;
-            }
-        }
-        for (const dir of ref.dirs) {
-            if (relativeDirectory(dir) === undefined) {
-                why ??= 'a directory built at run time, or outside the repository';
-                ownLimit = true;
-                otherLimit = true;
-            }
-            else if (!PLAIN_PATH.test(dir)) {
-                why ??= 'a directory name the check does not read as a plain path';
-                ownLimit = true;
-                otherLimit = true;
-            }
-        }
-        // A walk that stopped at its limit cannot say a script is absent from every package.
-        if (walked && walkCut) {
-            why ??= WALK_LIMIT;
-            ownLimit = true;
-            otherLimit = true;
-        }
-        return {
-            defined,
-            bodies,
-            bodyDirs,
-            primary,
-            exact: why === undefined,
-            onlyUnplaced: ref.unplaced !== undefined && !ownLimit,
-            onlySelection: selectionWhy !== undefined && !otherLimit,
-            ...(why === undefined ? {} : { why }),
-            ...(selectionWhy === undefined ? {} : { selectionWhy })
-        };
-    };
-    return { lookup };
-};
-
-;// CONCATENATED MODULE: ./packages/release-conformance/src/search-patterns.ts
-/**
- * The pattern argument of a search command is text to match, not a command, so a runner name in it
- * (`! grep -nE "npx |pnpm dlx" file`, `sed -n '/npx/p'`) is no use of the runner. Only the forms read
- * here are excused, and only when every flag before the pattern is one this file knows: a command it
- * cannot read with certainty is left as it is, so the runner name in it still counts.
- */
-/** Whitespace-separated words of one command, with quoted strings kept whole. */
-const wordsOf = (text) => {
-    const words = [];
-    let at = 0;
-    while (at < text.length) {
-        while (at < text.length && /\s/.test(text[at] ?? ''))
-            at += 1;
-        if (at >= text.length)
-            break;
-        const start = at;
-        let quote = '';
-        while (at < text.length && (quote !== '' || !/\s/.test(text[at] ?? ''))) {
-            const char = text[at] ?? '';
-            if (char === '\\' && quote !== "'")
-                at += 1;
-            else if (quote !== '') {
-                if (char === quote)
-                    quote = '';
-            }
-            else if (char === '"' || char === "'")
-                quote = char;
-            at += 1;
-        }
-        words.push({
-            start,
-            end: Math.min(at, text.length),
-            text: text.slice(start, Math.min(at, text.length))
-        });
-    }
-    return words;
-};
-const blank = ({ text, start, end }) => text.slice(0, start) + ' '.repeat(Math.max(0, end - start)) + text.slice(end);
-const LEADING = new Set([
-    '!',
-    'if',
-    'then',
-    'else',
-    'elif',
-    'while',
-    'until',
-    'do',
-    'time',
-    '{',
-    '('
-]);
-const search_patterns_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const GREP = {
-    plain: 'EFGPHhIiLlnoqRrsTUVvwxzabcpuZ0123456789',
-    valued: 'fmABCdD',
-    longPlain: new Set([
-        '--ignore-case',
-        '--extended-regexp',
-        '--fixed-strings',
-        '--basic-regexp',
-        '--perl-regexp',
-        '--line-number',
-        '--recursive',
-        '--quiet',
-        '--silent',
-        '--count',
-        '--files-with-matches',
-        '--files-without-match',
-        '--no-messages',
-        '--invert-match',
-        '--word-regexp',
-        '--line-regexp',
-        '--text',
-        '--only-matching',
-        '--no-filename',
-        '--with-filename'
-    ])
-};
-const RG = {
-    plain: 'ncilFwxvaHhIJLloqsSuUVNpPzZb',
-    valued: 'ABCgtTjmEfrdM',
-    longPlain: GREP.longPlain
-};
-/** Blanks the pattern argument of a `grep`, `egrep`, `fgrep` or `rg` command, or returns the text unchanged when in doubt. */
-const blankGrep = ({ text, args, flags }) => {
-    let out = text;
-    let found = false;
-    for (let index = 0; index < args.length; index += 1) {
-        const word = args[index];
-        if (word === undefined)
-            break;
-        if (word.text === '--') {
-            const pattern = args[index + 1];
-            if (!found && pattern !== undefined)
-                out = blank({ text: out, start: pattern.start, end: pattern.end });
-            return out;
-        }
-        if (word.text.startsWith('--')) {
-            if (word.text === '--regexp') {
-                const pattern = args[index + 1];
-                if (pattern === undefined)
-                    return text;
-                out = blank({ text: out, start: pattern.start, end: pattern.end });
-                found = true;
-                index += 1;
-            }
-            else if (word.text.startsWith('--regexp=')) {
-                out = blank({ text: out, start: word.start + '--regexp='.length, end: word.end });
-                found = true;
-            }
-            else if (!word.text.includes('=') && !flags.longPlain.has(word.text))
-                return text;
-            continue;
-        }
-        if (word.text.startsWith('-') && word.text.length > 1) {
-            const cluster = word.text.slice(1);
-            for (let at = 0; at < cluster.length; at += 1) {
-                const char = cluster[at] ?? '';
-                if (char === 'e') {
-                    if (at + 1 < cluster.length)
-                        out = blank({ text: out, start: word.start + 2 + at, end: word.end });
-                    else {
-                        const pattern = args[index + 1];
-                        if (pattern === undefined)
-                            return text;
-                        out = blank({ text: out, start: pattern.start, end: pattern.end });
-                        index += 1;
-                    }
-                    found = true;
-                    break;
-                }
-                if (flags.valued.includes(char)) {
-                    if (at + 1 >= cluster.length)
-                        index += 1;
-                    break;
-                }
-                if (!flags.plain.includes(char))
-                    return text;
-            }
-            continue;
-        }
-        if (!found) {
-            out = blank({ text: out, start: word.start, end: word.end });
-            found = true;
-        }
-        return out;
-    }
-    return found ? out : text;
-};
-/** End of an `/`-style delimited part starting at `from`, skipping escaped characters; undefined when it never closes. */
-const closing = ({ script, from, delimiter }) => {
-    for (let at = from; at < script.length; at += 1) {
-        if (script[at] === '\\')
-            at += 1;
-        else if (script[at] === delimiter)
-            return at;
-    }
-    return undefined;
-};
-/** Blanks the match part of a sed script: `/re/` addresses and the regex of an `s` command. */
-const blankSedScript = ({ text, script }) => {
-    const quoted = script.text.startsWith('"') || script.text.startsWith("'");
-    const base = script.start + (quoted ? 1 : 0);
-    const body = script.text.slice(quoted ? 1 : 0, quoted ? -1 : undefined);
-    let out = text;
-    let at = 0;
-    const skip = (chars) => {
-        while (at < body.length && chars.includes(body[at] ?? ''))
-            at += 1;
-    };
-    skip(' \t');
-    while (body[at] === '/') {
-        const end = closing({ script: body, from: at + 1, delimiter: '/' });
-        if (end === undefined)
-            return out;
-        out = blank({ text: out, start: base + at + 1, end: base + end });
-        at = end + 1;
-        skip('IM');
-        if (body[at] === ',')
-            at += 1;
-    }
-    skip(' \t!');
-    if (body[at] === 's' && at + 1 < body.length) {
-        const delimiter = body[at + 1] ?? '/';
-        const end = closing({ script: body, from: at + 2, delimiter });
-        if (end !== undefined)
-            out = blank({ text: out, start: base + at + 2, end: base + end });
-    }
-    return out;
-};
-const blankSed = ({ text, args }) => {
-    let out = text;
-    let found = false;
-    for (let index = 0; index < args.length; index += 1) {
-        const word = args[index];
-        if (word === undefined)
-            break;
-        if (word.text.startsWith('--')) {
-            if (!/^--(?:quiet|silent|regexp-extended|posix|debug|separate|null-data|unbuffered|in-place(?:=\S*)?|sandbox|follow-symlinks|binary|line-length=\d+)$/.test(word.text))
-                return text;
-            continue;
-        }
-        if (word.text.startsWith('-') && word.text.length > 1) {
-            const cluster = word.text.slice(1);
-            for (let at = 0; at < cluster.length; at += 1) {
-                const char = cluster[at] ?? '';
-                if (char === 'e') {
-                    const script = args[index + 1];
-                    if (at + 1 < cluster.length || script === undefined)
-                        return text;
-                    out = blankSedScript({ text: out, script });
-                    found = true;
-                    index += 1;
-                    break;
-                }
-                if (char === 'f' || char === 'l') {
-                    if (at + 1 >= cluster.length)
-                        index += 1;
-                    break;
-                }
-                // `-i` may carry a backup suffix glued to it; the rest of the word is that suffix.
-                if (char === 'i')
-                    break;
-                if (!'nErszub'.includes(char))
-                    return text;
-            }
-            continue;
-        }
-        if (!found)
-            out = blankSedScript({ text: out, script: word });
-        return out;
-    }
-    return out;
-};
-/**
- * One command's text with the pattern of a `grep`/`egrep`/`fgrep`/`rg` and the match part of a `sed`
- * script replaced by spaces; unchanged for any other command. The search tool must be the command
- * itself (after `!`, `if`, `time` and variable assignments): behind any other wrapper it is not read.
- */
-const blankSearchPatterns = (command) => {
-    const words = wordsOf(command);
-    let index = 0;
-    while (index < words.length) {
-        const text = words[index]?.text ?? '';
-        if (LEADING.has(text) || search_patterns_ASSIGNMENT.test(text))
-            index += 1;
-        else
-            break;
-    }
-    const name = (words[index]?.text ?? '').replace(/^.*\//, '');
-    const args = words.slice(index + 1);
-    if (name === 'grep' || name === 'egrep' || name === 'fgrep')
-        return blankGrep({ text: command, args, flags: GREP });
-    if (name === 'rg')
-        return blankGrep({ text: command, args, flags: RG });
-    if (name === 'sed')
-        return blankSed({ text: command, args });
-    return command;
-};
-
 ;// CONCATENATED MODULE: ./packages/release-conformance/src/workflow-model.ts
-
 
 /** Files larger than this are rejected: workflow files are small, and a huge one is not worth parsing. */
 const MAX_WORKFLOW_BYTES = 1_000_000;
@@ -11683,9 +11598,6 @@ const NPM_REGISTRY_CLASS = /npm_config_|npmrc|registry|userconfig|globalconfig/i
 /** An `env` whose keys or values hold that text. */
 const setsRegistry = (env) => isRecord(env) &&
     Object.entries(env).some(([key, value]) => NPM_REGISTRY_CLASS.test(key) || NPM_REGISTRY_CLASS.test(String(value)));
-/** An `env` whose keys or values name the setting that adds the workspace root to `-r`. */
-const setsRootInclusion = (env) => isRecord(env) &&
-    Object.entries(env).some(([key, value]) => INCLUDE_ROOT_SETTING.test(key) || INCLUDE_ROOT_SETTING.test(String(value)));
 /** Entries that reference a secret, plus every npm token variable whatever its value. */
 const envSecretRefs = (env) => {
     const refs = [];
@@ -11808,8 +11720,7 @@ const parseSteps = ({ raw, lines, jobId }) => {
                 lineOfKey(lines, ['jobs', jobId]),
             with: toStringMap(step['with']),
             envSecretRefs: envSecretRefs(step['env']),
-            registryEnv: setsRegistry(step['env']),
-            rootEnv: setsRootInclusion(step['env'])
+            registryEnv: setsRegistry(step['env'])
         };
         if (uses)
             model.uses = uses;
@@ -11825,7 +11736,7 @@ const parseSteps = ({ raw, lines, jobId }) => {
         return model;
     });
 };
-const parseJobs = ({ raw, topLevel, topLevelEnv, topLevelRegistryEnv, topLevelRootEnv, topLevelDirectory, topLevelDynamic, lines }) => {
+const parseJobs = ({ raw, topLevel, topLevelEnv, topLevelRegistryEnv, topLevelDirectory, topLevelDynamic, lines }) => {
     if (!isRecord(raw))
         return [];
     return Object.entries(raw).map(([id, value]) => {
@@ -11855,7 +11766,6 @@ const parseJobs = ({ raw, topLevel, topLevelEnv, topLevelRegistryEnv, topLevelRo
             // Workflow-level `env` reaches every job, so its secret references are held by each of them.
             envSecretRefs: [...topLevelEnv, ...envSecretRefs(job['env'])],
             registryEnv: topLevelRegistryEnv || setsRegistry(job['env']),
-            rootEnv: topLevelRootEnv || setsRootInclusion(job['env']),
             containerEnvRefs: containerEnvRefs(job),
             steps: parseSteps({ raw: job['steps'], lines, jobId: id })
         };
@@ -11930,7 +11840,6 @@ const parseWorkflow = ({ file, text }) => {
             topLevel: permissions,
             topLevelEnv: envSecretRefs(raw['env']),
             topLevelRegistryEnv: setsRegistry(raw['env']),
-            topLevelRootEnv: setsRootInclusion(raw['env']),
             ...(defaultWorkingDirectory(raw) === undefined
                 ? {}
                 : { topLevelDirectory: defaultWorkingDirectory(raw) }),
@@ -12710,21 +12619,6 @@ const stepTouchesRegistry = ({ step, env }) => step.registryEnv ||
         !step.uses.local &&
         setupNodeMovesRegistry({ uses: step.uses.raw, inputs: step.with })) ||
     (step.uses?.local === true && compositeTouchesRegistry({ path: step.uses.path, env, depth: 1 }));
-/** Whether a local composite action, or one it uses in turn, names the setting that adds the workspace root to `-r`. */
-const compositeNamesRootSetting = ({ path, env, depth }) => {
-    if (depth > MAX_COMPOSITE_DEPTH)
-        return true;
-    const read = readLocalAction({ root: env.root, path, calleeContext: env.calleeContext });
-    return (read.steps ?? []).some((step) => (step.run !== undefined && INCLUDE_ROOT_SETTING.test(step.run)) ||
-        Object.entries(step.env).some(([key, value]) => INCLUDE_ROOT_SETTING.test(key) || INCLUDE_ROOT_SETTING.test(value)) ||
-        (step.uses !== undefined &&
-            step.local &&
-            compositeNamesRootSetting({ path: step.uses, env, depth: depth + 1 })));
-};
-/** Whether one step of the job, or the local composite action it uses, names the setting that adds the workspace root to `-r`. */
-const stepNamesRootSetting = ({ step, env }) => step.rootEnv ||
-    (step.run !== undefined && INCLUDE_ROOT_SETTING.test(step.run)) ||
-    (step.uses?.local === true && compositeNamesRootSetting({ path: step.uses.path, env, depth: 1 }));
 /** True for a `with:` value that switches an install on (`run_install: true`, or a list of install settings); an expression counts as on. */
 const truthyInput = (value) => value !== undefined && !['', 'false', 'null', '0', 'no'].includes(value.trim().toLowerCase());
 /** `pnpm/action-setup` with `run_install` runs `pnpm install` itself, and with it every lifecycle script. */
@@ -12928,17 +12822,14 @@ const placeStep = ({ job, step, checkouts, composite = false }) => {
 };
 /** How many scripts deep a wrapper chain is read; a longer chain is treated as other code. */
 const MAX_SCRIPT_DEPTH = 8;
-const scriptKey = (ref) => `${ref.name}|${ref.dirs.join(',')}|${ref.wide}|${(ref.filters ?? []).join(',')}|${ref.filterKind ?? ''}|${(ref.unmodelled ?? []).join(',')}|${ref.recursive === true}|${ref.ifPresent === true}|${(ref.alsoDirs ?? []).join(',')}`;
+const scriptKey = (ref) => `${ref.name}|${ref.dirs.join(',')}|${ref.wide}|${(ref.filters ?? []).join(',')}|${ref.filterKind ?? ''}|${ref.selects === true}|${ref.ifPresent === true}|${(ref.alsoDirs ?? []).join(',')}`;
 /**
  * A script called from the body of another script runs in that script's package: it inherits the
  * directories and the workspace-wide lookup the outer script was found through. When the outer script
- * was found by `--filter` or `-r`, its body ran in one known package (`bodyDir`), so the inner script is
- * read there and the selection is not carried on to every package.
+ * was found by an exact `--filter` or `yarn workspace` selection (`selected`), its body ran in one known
+ * package (`bodyDir`), so the inner script is read there and the selection is not carried on to every package.
  */
-const nestedRef = ({ inner, outer, bodyDir }) => bodyDir !== undefined &&
-    ((outer.filters?.length ?? 0) > 0 ||
-        (outer.unmodelled?.length ?? 0) > 0 ||
-        outer.recursive === true)
+const nestedRef = ({ inner, outer, bodyDir, selected = false }) => bodyDir !== undefined && selected
     ? {
         ...inner,
         dirs: [...new Set([...inner.dirs, bodyDir])],
@@ -12963,12 +12854,6 @@ const nestedRef = ({ inner, outer, bodyDir }) => bodyDir !== undefined &&
             : { alsoDirs: [...new Set([...(inner.alsoDirs ?? []), ...outer.alsoDirs])] })
     };
 const scanJob = ({ job, env }) => {
-    /**
-     * Something in the job (any `env` in scope, any run line, a local composite action) names the setting that
-     * adds the workspace root to `-r`: no `-r` of the job is then known to leave the root out.
-     */
-    const rootMayBeAdded = job.rootEnv || job.steps.some((step) => stepNamesRootSetting({ step, env }));
-    const findScript = (ref) => env.reader.lookup(rootMayBeAdded ? { ...ref, rootAdded: true } : ref);
     const runs = [];
     /** A publish that is not only a dry run; text that names a publish with no dry-run flag counts as live. */
     let livePublish = false;
@@ -13028,7 +12913,7 @@ const scanJob = ({ job, env }) => {
             printedPublish = true;
         for (const { tool, word } of hits.unknownWord) {
             const found = lookup && SCRIPT_RUNNERS.has(tool)
-                ? findScript({ name: word, dirs: baseDirs, wide: true })
+                ? env.reader.lookup({ name: word, dirs: baseDirs, wide: true })
                 : undefined;
             if (found === undefined || !found.defined) {
                 wordPublish = true;
@@ -13071,12 +12956,12 @@ const scanJob = ({ job, env }) => {
         return verdict;
     };
     const readScriptIsPublish = ({ ref, depth, stack, key }) => {
-        const { bodies, bodyDirs, primary } = findScript(ref);
+        const { bodies, bodyDirs, primary, selected } = env.reader.lookup(ref);
         const nestedStack = [...stack, key];
         // Only a job holding `id-token: write` reads past the first script; a token job keeps its one-level reading.
         const nested = ({ inner, bodyDir }) => idToken &&
             scriptIsPublish({
-                ref: nestedRef({ inner, outer: ref, bodyDir }),
+                ref: nestedRef({ inner, outer: ref, bodyDir, selected }),
                 depth: depth + 1,
                 stack: nestedStack
             });
@@ -13200,7 +13085,7 @@ const scanJob = ({ job, env }) => {
         if (depth > 0 && !idToken)
             return;
         const key = scriptKey(ref);
-        const found = findScript(ref);
+        const found = env.reader.lookup(ref);
         // `--if-present` on a script an outer script calls: an absent script runs nothing, but only when the
         // lookup that found it absent is exact. Where it could not look everywhere, the call may still reach a
         // script that publishes, so it is read as an unknown word, as it was before `--if-present` was honoured.
@@ -13220,33 +13105,19 @@ const scanJob = ({ job, env }) => {
         // `--if-present` makes an absent script optional only on an exact lookup: where the lookup could not look
         // everywhere, the call may still reach a script that publishes, so it is judged as if it were not given.
         const optional = ref.optional === true || (ref.ifPresent === true && found.exact);
-        // A selection that was not resolved exactly read every package and the root; a script it found that
-        // publishes nothing is still named, so the selection is never a silent pass.
-        if (found.defined && found.selectionWhy !== undefined && idToken) {
-            if (!unplaced.some((item) => item.name === ref.name && item.reason === found.selectionWhy))
-                unplaced.push({ name: ref.name, reason: found.selectionWhy });
-        }
         if (!found.defined && !optional) {
             unresolved.add(ref.name);
             if (outer !== undefined && idToken && !unfollowedCdOnly)
                 wordPublish = true;
             // A top-level script that an explicit run form names and no package.json defines may be a publish
             // the check cannot read, but only when the lookup is exact: where it runs and which packages it reaches
-            // are known, and the package.json files are this repository's own. A selection that was not resolved
-            // exactly read every package and the root, so when that is the only limit and the script is in none
-            // of them, it is absent wherever it could have run. Any other limit of the check's own (an
-            // expression, a `cd` it cannot follow, a checkout path, the package walk, a callable workflow with no
-            // caller here) is named in a notice instead. A bare `pnpm <word>` may be a package binary, so it is
-            // never judged absent.
-            if (outer === undefined && idToken) {
-                const own = found.onlySelection ? undefined : found.why;
-                const why = own ?? (env.reusable ? CALLABLE_WITHOUT_CALLER : undefined);
-                if (why === undefined && found.onlySelection && ref.bare === true) {
-                    // A bare word may be a package binary, so it is never judged absent; the selection is still named.
-                    if (!unplaced.some((item) => item.name === ref.name && item.reason === found.selectionWhy))
-                        unplaced.push({ name: ref.name, reason: found.selectionWhy ?? '' });
-                }
-                else if (why !== undefined) {
+            // are known, and the package.json files are this repository's own. Any other limit of the check's own
+            // (an expression, a `cd` it cannot follow, a checkout path, a callable workflow with no caller here)
+            // is named in a notice instead, and so is a selector the check does not resolve. A bare
+            // `pnpm <word>` may be a package binary, so it is never judged absent.
+            if (outer === undefined && idToken && (found.exact || found.why !== undefined)) {
+                const why = found.why ?? (env.reusable ? CALLABLE_WITHOUT_CALLER : undefined);
+                if (why !== undefined) {
                     if (!unplaced.some((item) => item.name === ref.name && item.reason === why))
                         unplaced.push({ name: ref.name, reason: why });
                 }
@@ -13284,7 +13155,7 @@ const scanJob = ({ job, env }) => {
                 tooDeep = true;
             for (const next of inner.scripts)
                 followScript({
-                    ref: nestedRef({ inner: next, outer: ref, bodyDir }),
+                    ref: nestedRef({ inner: next, outer: ref, bodyDir, selected: found.selected }),
                     depth: depth + 1,
                     stack: [...stack, key],
                     outer: ref
@@ -13995,13 +13866,18 @@ const runnersIn = ({ text, baseDirs, reader, credential, followNested = false, p
     // follows, each script once (which also ends a cycle).
     const seen = new Set();
     const readScript = ({ ref, deeper }) => {
-        const { bodies, bodyDirs } = reader.lookup(ref);
+        const { bodies, bodyDirs, selected } = reader.lookup(ref);
         for (const [index, body] of bodies.entries()) {
             const inner = read({ body, viaScript: ref.name, dirs: [] });
             if (!deeper || inner === undefined)
                 continue;
             for (const next of inner.scripts) {
-                const nestedScript = nestedRef({ inner: next, outer: ref, bodyDir: bodyDirs[index] });
+                const nestedScript = nestedRef({
+                    inner: next,
+                    outer: ref,
+                    bodyDir: bodyDirs[index],
+                    selected
+                });
                 const key = scriptKey(nestedScript);
                 if (seen.has(key))
                     continue;

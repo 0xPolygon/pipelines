@@ -116,34 +116,13 @@ void describe('pnpm filters resolve against the workspace before a script is cal
     assert.ok(fires(findingsOf(layout('pnpm -r run release'))));
   });
 
-  void it('does not count the workspace root as a package for -r', () => {
-    const files = layout('pnpm -r run ship');
-    assert.ok(fires(findingsOf(files)));
-  });
-
-  void it('does not read a root script that fans out with -r as calling itself', () => {
-    // The root `bundle` runs `pnpm -r run bundle`, which runs the packages' `bundle`, not the root's again.
-    const files = layout('pnpm bundle');
-    files['package.json'] = pkg({
-      name: 'root',
-      scripts: { ship: 'pnpm bundle', bundle: 'pnpm -r --if-present run bundle' }
-    });
-    assert.ok(!fires(findingsOf(files)));
-  });
-
-  void it('stays a notice for a bare word behind a filter built from an expression at the top level', () => {
+  void it('does not fire for a bare word behind a filter built from an expression at the top level', () => {
+    // A bare word may be a package binary, so it is never judged absent.
     const findings = findingsOf({
       ...layout('echo'),
-      // A bare word may be a package binary, so it is never judged absent; the selector is named.
       [WF]: workflow('pnpm --filter "${{ inputs.package }}" nowhere')
     });
     assert.ok(!fires(findings));
-    const notice = findings.find((f) => f.ruleId === 'publisher/unclassified-id-token');
-    assert.ok(
-      notice?.message.includes(
-        'could not resolve nowhere: --filter ${{ inputs.package }} is not resolved exactly'
-      )
-    );
   });
 
   void it('stays a notice for a filter that walks the dependency graph', () => {
@@ -187,7 +166,7 @@ void describe('pnpm filters resolve against the workspace before a script is cal
     assert.ok(fires(findingsOf(files)));
   });
 
-  void it('does not fire for a monorepo laid out like a real examples workspace', () => {
+  void it('does not fire for a monorepo whose root script names an example package by exact name', () => {
     const pages = `name: GitHub Pages
 
 on:
@@ -231,7 +210,6 @@ jobs:
         'package.json': pkg({
           name: 'sdk-workspace',
           scripts: {
-            build: 'pnpm -r --if-present run build',
             test: 'pnpm run test:release && pnpm -r --if-present run test',
             'dev:example': 'pnpm --filter react-example dev',
             'build:example': 'pnpm --filter react-example build',

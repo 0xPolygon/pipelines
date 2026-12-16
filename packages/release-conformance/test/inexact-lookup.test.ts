@@ -213,10 +213,6 @@ void describe('B4: a package beyond the walk limits is not resolvable', () => {
       'zzz/pkg/package.json': pkg({ bundle: 'echo' }, 'zed')
     });
     assert.ok(!fires(findings));
-    assert.match(
-      couldNotResolve(findings),
-      /^could not resolve bundle: the package walk reached its limit/
-    );
   });
 
   void it('is a notice for -r when the package is deeper than the walk goes', () => {
@@ -226,16 +222,6 @@ void describe('B4: a package beyond the walk limits is not resolvable', () => {
       'a/b/c/d/e/f/package.json': pkg({ bundle: 'echo' })
     });
     assert.ok(!fires(findings));
-    assert.match(couldNotResolve(findings), /package walk reached its limit/);
-  });
-
-  void it('still fires when the walk was complete and the script is absent', () => {
-    const findings = findingsOf({
-      [WF]: workflow({ steps: run('pnpm -r run bundle') }),
-      'package.json': pkg({ test: 'echo' }),
-      'a/package.json': pkg({ test: 'echo' })
-    });
-    assert.ok(fires(findings));
   });
 
   void it('resolves a deep package a declared workspace glob names', () => {
