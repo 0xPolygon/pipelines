@@ -18,7 +18,7 @@ const WF = '.github/workflows/r.yml';
 const RULE = 'publisher/possible-publish';
 
 const tree = (files: Record<string, string>): string => {
-  const root = mkdtempSync(join(tmpdir(), 'filter-resolution-'));
+  const root = mkdtempSync(join(tmpdir(), 'selector-reading-'));
   scratch.push(root);
   for (const [path, text] of Object.entries(files)) {
     mkdirSync(dirname(join(root, path)), { recursive: true });
@@ -70,7 +70,7 @@ const layout = (command: string): Record<string, string> => ({
   'libs/deep/ui/package.json': pkg({ name: '@acme/ui', scripts: { bundle: 'tsc -b' } })
 });
 
-void describe('pnpm filters resolve against the workspace before a script is called missing', () => {
+void describe('a package selector is read as every package and the root, never resolved', () => {
   for (const [label, command] of [
     ['a package name', 'pnpm --filter web-app bundle'],
     ['-F with a name', 'pnpm -F web-app bundle'],
@@ -89,21 +89,32 @@ void describe('pnpm filters resolve against the workspace before a script is cal
     });
   }
 
-  void it('fires when the filter matches no package and no package defines the script', () => {
-    assert.ok(fires(findingsOf(layout('pnpm --filter missing-app nowhere'))));
+  void it('keeps the notice when no package defines the script', () => {
+    for (const command of [
+      'pnpm --filter missing-app run nowhere',
+      'pnpm --filter ./apps/none run nowhere',
+      'pnpm -F web-app run nowhere',
+      'pnpm --filter api-app run nowhere',
+      'pnpm -C apps/web run nowhere',
+      'npm --prefix apps/web run nowhere',
+      'npm run nowhere --ws',
+      'pnpm -w run nowhere'
+    ])
+      assert.ok(!fires(findingsOf({ ...layout('echo'), [WF]: workflow(command) })), command);
+  });
+
+  void it('fires for a script a package script reaches that no package defines', () => {
+    for (const command of ['pnpm --filter web-app run nowhere', 'pnpm -r run nowhere'])
+      assert.ok(fires(findingsOf(layout(command))), command);
   });
 
   void it('reads every package when the filter matches none, so a publish behind it is not hidden', () => {
     assert.ok(!fires(findingsOf(layout('pnpm --filter missing-app bundle'))));
   });
 
-  void it('fires when the picked package lacks the script', () => {
+  void it('reads the packages that define the script, not only the one the filter names', () => {
     // `web-app` and `@acme/ui` define `bundle`, but the filter names `api-app`, which does not.
-    assert.ok(fires(findingsOf(layout('pnpm --filter api-app bundle'))));
-  });
-
-  void it('fires when a path filter picks no package', () => {
-    assert.ok(fires(findingsOf(layout('pnpm --filter ./apps/none nowhere'))));
+    assert.ok(!fires(findingsOf(layout('pnpm --filter api-app bundle'))));
   });
 
   void it('resolves -r to every workspace package that defines the script', () => {
@@ -112,8 +123,8 @@ void describe('pnpm filters resolve against the workspace before a script is cal
     assert.ok(!fires(findingsOf(layout('pnpm --recursive bundle'))));
   });
 
-  void it('fires when no workspace package defines the script that -r runs', () => {
-    assert.ok(fires(findingsOf(layout('pnpm -r run release'))));
+  void it('keeps the notice when no workspace package defines the script that -r runs', () => {
+    assert.ok(!fires(findingsOf({ ...layout('echo'), [WF]: workflow('pnpm -r run release') })));
   });
 
   void it('does not fire for a bare word behind a filter built from an expression at the top level', () => {
@@ -133,37 +144,20 @@ void describe('pnpm filters resolve against the workspace before a script is cal
     assert.ok(!fires(findings));
   });
 
-  void it('reads a nested script in the package the filter picked', () => {
+  void it('reads a nested script in every package, not only the one the filter names', () => {
     const files = layout('pnpm --filter web-app bundle');
     files['apps/web/package.json'] = pkg({
       name: 'web-app',
       scripts: { bundle: 'pnpm assemble && vite build', assemble: 'tsc --noEmit' }
     });
     assert.ok(!fires(findingsOf(files)));
-    // `assemble` exists only in `api-app`, which the filter did not pick.
+    // `assemble` exists only in `api-app`, which the filter did not name.
     files['apps/web/package.json'] = pkg({
       name: 'web-app',
       scripts: { bundle: 'pnpm assemble && vite build' }
     });
     files['apps/api/package.json'] = pkg({ name: 'api-app', scripts: { assemble: 'tsc' } });
-    assert.ok(fires(findingsOf(files)));
-  });
-
-  void it('uses the workspace globs of package.json when there is no pnpm-workspace.yaml', () => {
-    const files = layout('pnpm --filter web-app bundle');
-    delete files['pnpm-workspace.yaml'];
-    files['package.json'] = JSON.stringify({
-      name: 'root',
-      workspaces: ['apps/*'],
-      scripts: { ship: 'pnpm --filter web-app bundle' }
-    });
     assert.ok(!fires(findingsOf(files)));
-    files['package.json'] = JSON.stringify({
-      name: 'root',
-      workspaces: ['apps/*'],
-      scripts: { ship: 'pnpm --filter missing-app nowhere' }
-    });
-    assert.ok(fires(findingsOf(files)));
   });
 
   void it('does not fire for a monorepo whose root script names an example package by exact name', () => {

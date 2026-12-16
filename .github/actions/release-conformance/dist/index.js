@@ -8916,16 +8916,11 @@ const readRegularFile = ({ path, maxBytes }) => {
 
 
 
-
 const MAX_PACKAGE_JSON_BYTES = 1_000_000;
-const MAX_WORKSPACE_YAML_BYTES = 1_000_000;
 const MAX_WALK_DEPTH = 5;
 const MAX_WALK_DIRECTORIES = 400;
-/** Directories one workspace glob may visit before the check stops resolving it. */
-const MAX_GLOB_VISITS = 2000;
 const SKIPPED_DIRECTORIES = new Set(['node_modules', '.git']);
 const PLAIN_PATH = /^[A-Za-z0-9_./@+-]+$/;
-const GLOB_CHARACTER = /[*?]/;
 /** A repository-relative directory, or undefined for one that escapes the repository or holds an expression. */
 const relativeDirectory = (dir) => {
     if (dir.includes('${{') || external_node_path_namespaceObject.posix.isAbsolute(dir))
@@ -8933,46 +8928,6 @@ const relativeDirectory = (dir) => {
     const normal = external_node_path_namespaceObject.posix.normalize(dir === '' ? '.' : dir);
     return normal === '..' || normal.startsWith('../') ? undefined : normal;
 };
-/** `*` matches any run of characters and `?` one; every other character matches itself. Never backtracks past one `*`. */
-const wildcard = ({ pattern, text }) => {
-    let p = 0;
-    let t = 0;
-    let star = -1;
-    let mark = 0;
-    while (t < text.length) {
-        const next = pattern[p];
-        if (next === '*') {
-            star = p;
-            p += 1;
-            mark = t;
-        }
-        else if (next !== undefined && (next === '?' || next === text[t])) {
-            p += 1;
-            t += 1;
-        }
-        else if (star !== -1) {
-            p = star + 1;
-            mark += 1;
-            t = mark;
-        }
-        else {
-            return false;
-        }
-    }
-    while (pattern[p] === '*')
-        p += 1;
-    return p === pattern.length;
-};
-/**
- * What a selector may be written as and still be read exactly: a plain package name or a plain relative
- * path. Anything else (a pattern, a graph or changed-file selector, an expression, braces, an
- * exclusion) names packages the check cannot list one by one.
- */
-const PLAIN_NAME = /^@?[A-Za-z0-9_.+~-]+(?:\/[A-Za-z0-9_.+~-]+)?$/;
-const WORKSPACE_GLOB_CHARACTERS = /^[A-Za-z0-9_.@+/*?-]+$/;
-const stringList = (value) => Array.isArray(value) && value.every((item) => typeof item === 'string')
-    ? value
-    : undefined;
 /**
  * Reads `scripts` from the package.json files of a repository tree, read-only:
  * a file that is a link, too large or not valid JSON counts as absent. A script
@@ -8980,70 +8935,50 @@ const stringList = (value) => Array.isArray(value) && value.every((item) => type
  */
 const createScriptReader = (root) => {
     const cache = new Map();
-    const readPackage = (dir) => {
+    const readScripts = (dir) => {
         if (cache.has(dir))
             return cache.get(dir);
-        let found;
+        let scripts;
         try {
             const path = (0,external_node_path_namespaceObject.join)(root, dir, 'package.json');
             const read = readRegularFile({ path, maxBytes: MAX_PACKAGE_JSON_BYTES });
             if (read.kind === 'text') {
                 const doc = JSON.parse(read.text);
-                if (typeof doc === 'object' && doc !== null) {
-                    let scripts = {};
-                    if ('scripts' in doc) {
-                        const raw = doc.scripts;
-                        if (typeof raw === 'object' && raw !== null) {
-                            scripts = {};
-                            for (const [name, body] of Object.entries(raw)) {
-                                if (typeof body === 'string')
-                                    scripts[name] = body;
-                            }
-                        }
-                        else {
-                            scripts = undefined;
+                if (typeof doc === 'object' && doc !== null && 'scripts' in doc) {
+                    const raw = doc.scripts;
+                    if (typeof raw === 'object' && raw !== null) {
+                        scripts = {};
+                        for (const [name, body] of Object.entries(raw)) {
+                            if (typeof body === 'string')
+                                scripts[name] = body;
                         }
                     }
-                    found = { scripts };
-                    if ('name' in doc && typeof doc.name === 'string')
-                        found.name = doc.name;
-                    if ('workspaces' in doc) {
-                        const direct = stringList(doc.workspaces);
-                        const nested = typeof doc.workspaces === 'object' &&
-                            doc.workspaces !== null &&
-                            'packages' in doc.workspaces
-                            ? stringList(doc.workspaces.packages)
-                            : undefined;
-                        const globs = direct ?? nested;
-                        if (globs !== undefined)
-                            found.workspaces = globs;
-                    }
+                }
+                else if (typeof doc === 'object' && doc !== null) {
+                    scripts = {};
                 }
             }
         }
         catch {
-            found = undefined;
+            scripts = undefined;
         }
-        cache.set(dir, found);
-        return found;
+        cache.set(dir, scripts);
+        return scripts;
     };
-    const readScripts = (dir) => readPackage(dir)?.scripts;
     let packageDirs;
-    /** The walk below stopped at its depth or directory limit, so a package may lie beyond what it listed. */
-    let walkCut = false;
     const allPackageDirs = () => {
         if (packageDirs)
             return packageDirs;
         const found = [];
         let visited = 0;
         const walk = (dir, depth) => {
-            if (visited >= MAX_WALK_DIRECTORIES) {
-                walkCut = true;
+            if (visited >= MAX_WALK_DIRECTORIES)
                 return;
-            }
             visited += 1;
             if (readScripts(dir) !== undefined)
                 found.push(dir);
+            if (depth >= MAX_WALK_DEPTH)
+                return;
             let entries;
             try {
                 entries = (0,external_node_fs_namespaceObject.readdirSync)((0,external_node_path_namespaceObject.join)(root, dir), { withFileTypes: true });
@@ -9051,201 +8986,14 @@ const createScriptReader = (root) => {
             catch {
                 return;
             }
-            const children = entries
-                .filter((entry) => entry.isDirectory() && !SKIPPED_DIRECTORIES.has(entry.name))
-                .sort((a, b) => (a.name < b.name ? -1 : 1));
-            if (depth >= MAX_WALK_DEPTH) {
-                if (children.length > 0)
-                    walkCut = true;
-                return;
+            for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : 1))) {
+                if (entry.isDirectory() && !SKIPPED_DIRECTORIES.has(entry.name))
+                    walk(external_node_path_namespaceObject.posix.join(dir, entry.name), depth + 1);
             }
-            for (const entry of children)
-                walk(external_node_path_namespaceObject.posix.join(dir, entry.name), depth + 1);
         };
         walk('.', 0);
         packageDirs = found;
         return found;
-    };
-    const subdirectories = (dir) => {
-        try {
-            return (0,external_node_fs_namespaceObject.readdirSync)((0,external_node_path_namespaceObject.join)(root, dir), { withFileTypes: true })
-                .filter((entry) => entry.isDirectory() && !SKIPPED_DIRECTORIES.has(entry.name))
-                .map((entry) => entry.name)
-                .sort();
-        }
-        catch {
-            return [];
-        }
-    };
-    /** The directories under `base` that a glob (`*`, `?`, `**` segments) names; `truncated` when it grew too large to list. */
-    const expandGlob = ({ base, glob }) => {
-        const normal = external_node_path_namespaceObject.posix.normalize(glob.replace(/\/+$/, '') || '.');
-        if (normal === '..' || normal.startsWith('../') || external_node_path_namespaceObject.posix.isAbsolute(normal))
-            return { dirs: [], truncated: true };
-        const segments = normal === '.' ? [] : normal.split('/');
-        const found = new Set();
-        let visits = 0;
-        let truncated = false;
-        const go = (dir, index) => {
-            if (visits >= MAX_GLOB_VISITS) {
-                truncated = true;
-                return;
-            }
-            visits += 1;
-            const segment = segments[index];
-            if (segment === undefined) {
-                found.add(dir);
-                return;
-            }
-            if (segment === '**') {
-                go(dir, index + 1);
-                for (const sub of subdirectories(dir))
-                    go(external_node_path_namespaceObject.posix.join(dir, sub), index);
-                return;
-            }
-            if (!GLOB_CHARACTER.test(segment)) {
-                if (subdirectories(dir).includes(segment))
-                    go(external_node_path_namespaceObject.posix.join(dir, segment), index + 1);
-                return;
-            }
-            for (const sub of subdirectories(dir))
-                if (wildcard({ pattern: segment, text: sub }))
-                    go(external_node_path_namespaceObject.posix.join(dir, sub), index + 1);
-        };
-        go(base, 0);
-        return { dirs: [...found], truncated };
-    };
-    /** The nearest directory at or above `dir` that declares a workspace, else the repository root. */
-    const workspaceRoot = (dirs) => {
-        let dir = dirs.map(relativeDirectory).find((d) => d !== undefined) ?? '.';
-        for (;;) {
-            if (declaredPatterns(dir) !== undefined)
-                return dir;
-            if (dir === '.')
-                return '.';
-            dir = external_node_path_namespaceObject.posix.dirname(dir);
-        }
-    };
-    const patternCache = new Map();
-    /** The workspace globs a directory declares, from pnpm-workspace.yaml or a package.json `workspaces` field. */
-    const declaredPatterns = (dir) => {
-        if (patternCache.has(dir))
-            return patternCache.get(dir);
-        let patterns;
-        try {
-            const read = readRegularFile({
-                path: (0,external_node_path_namespaceObject.join)(root, dir, 'pnpm-workspace.yaml'),
-                maxBytes: MAX_WORKSPACE_YAML_BYTES
-            });
-            if (read.kind === 'text') {
-                const doc = (0,dist/* parse */.qg)(read.text);
-                // Without `packages`, pnpm takes every package.json below the file, which is the undeclared case.
-                patterns =
-                    typeof doc === 'object' && doc !== null && 'packages' in doc
-                        ? stringList(doc.packages)
-                        : undefined;
-            }
-        }
-        catch {
-            patterns = undefined;
-        }
-        patterns ??= readPackage(dir)?.workspaces;
-        patternCache.set(dir, patterns);
-        return patterns;
-    };
-    const workspaces = new Map();
-    /** The packages of the workspace rooted at `base`, from its declared globs; every package.json below it when it declares none. */
-    const workspaceOf = (base) => {
-        const known = workspaces.get(base);
-        if (known !== undefined)
-            return known;
-        const patterns = declaredPatterns(base);
-        let found;
-        if (patterns === undefined) {
-            found = {
-                packages: allPackageDirs().filter((dir) => dir === base || base === '.' || dir.startsWith(`${base}/`)),
-                truncated: walkCut,
-                unexpanded: false
-            };
-        }
-        else {
-            const included = new Set();
-            const excluded = new Set();
-            let truncated = false;
-            let unexpanded = false;
-            for (const raw of patterns) {
-                const negated = raw.startsWith('!');
-                const glob = negated ? raw.slice(1) : raw;
-                if (!WORKSPACE_GLOB_CHARACTERS.test(glob))
-                    unexpanded = true;
-                const { dirs, truncated: cut } = expandGlob({ base, glob });
-                if (cut)
-                    truncated = true;
-                for (const dir of dirs)
-                    (negated ? excluded : included).add(dir);
-            }
-            found = {
-                packages: [...included]
-                    .filter((dir) => dir !== base && !excluded.has(dir) && readPackage(dir) !== undefined)
-                    .sort(),
-                truncated,
-                unexpanded
-            };
-        }
-        workspaces.set(base, found);
-        return found;
-    };
-    /**
-     * The directories an exact `--filter` or `yarn workspace` selection runs in: the packages its selectors
-     * name, and for pnpm the workspace root as well, since a setting the check cannot see (a flag, `.npmrc`,
-     * the environment, an earlier config step) may run the root beside them. Undefined when the selection is
-     * not exact: a selector that is not an exact package name or path, or a workspace listing that may be short.
-     */
-    const selectedDirs = (ref) => {
-        const filters = ref.filters ?? [];
-        if (filters.length === 0)
-            return undefined;
-        const kind = ref.filterKind ?? 'pnpm';
-        const base = workspaceRoot(ref.dirs);
-        const workspace = workspaceOf(base);
-        if (workspace.unexpanded || workspace.truncated)
-            return undefined;
-        const candidates = [...new Set([base, ...workspace.packages])];
-        const effective = ref.dirs.length === 0 ? ['.'] : ref.dirs.map(relativeDirectory);
-        const picked = new Set();
-        for (const raw of filters) {
-            const dirs = exactSelector({ raw, kind, effective, candidates });
-            if (dirs === undefined)
-                return undefined;
-            for (const dir of dirs)
-                picked.add(dir);
-        }
-        if (kind === 'pnpm')
-            picked.add(base);
-        return [...picked];
-    };
-    /** The directories one selector names exactly, or undefined when it is not an exact package name or path. */
-    const exactSelector = ({ raw, kind, effective, candidates }) => {
-        const value = raw.trim();
-        const isPath = kind === 'pnpm' && (value === '.' || /^\.\.?\//.test(value) || value === '..');
-        if (isPath) {
-            if (!PLAIN_PATH.test(value))
-                return undefined;
-            const found = [];
-            for (const dir of effective) {
-                if (dir === undefined)
-                    return undefined;
-                const target = external_node_path_namespaceObject.posix.normalize(external_node_path_namespaceObject.posix.join(dir, value.replace(/\/+$/, '') || '.'));
-                if (!candidates.includes(target))
-                    return undefined;
-                found.push(target);
-            }
-            return found;
-        }
-        if (!PLAIN_NAME.test(value))
-            return undefined;
-        const named = candidates.filter((dir) => readPackage(dir)?.name === value);
-        return named.length === 0 ? undefined : named;
     };
     const lookup = (ref) => {
         const named = ref.dirs.map(relativeDirectory);
@@ -9254,36 +9002,26 @@ const createScriptReader = (root) => {
         let why = ref.unplaced;
         /** Set when the lookup ran into a limit of its own, apart from where the command ran (`ref.unplaced`). */
         let ownLimit = false;
-        // An exact `--filter` or `yarn workspace` selection names workspace packages, not the directory the
-        // command runs in. Every other selector reads where it always has: the named directories, and every
-        // package when the command runs workspace-wide.
-        const picked = selectedDirs(ref);
-        if (picked !== undefined) {
-            for (const dir of picked)
+        if (ref.dirs.length === 0)
+            dirs.add('.');
+        for (const dir of named)
+            if (dir !== undefined)
                 dirs.add(dir);
-        }
-        else {
-            if (ref.dirs.length === 0)
-                dirs.add('.');
-            for (const dir of named)
-                if (dir !== undefined)
-                    dirs.add(dir);
-            if (ref.wide)
-                for (const dir of allPackageDirs())
-                    dirs.add(dir);
-        }
+        if (ref.wide)
+            for (const dir of allPackageDirs())
+                dirs.add(dir);
         const direct = new Set(dirs);
         // Directories the command may have run in when a `cd` could not be followed: read, never judged absent from.
         for (const dir of ref.alsoDirs ?? []) {
-            const named = relativeDirectory(dir);
-            if (named !== undefined)
-                dirs.add(named);
+            const also = relativeDirectory(dir);
+            if (also !== undefined)
+                dirs.add(also);
         }
         const bodies = [];
         const bodyDirs = [];
         const primary = [];
-        // Every package was read, so which one a body belongs to is not what the command runs in.
-        const placed = picked !== undefined || ref.wide !== true;
+        // A selector or a workspace-wide run reads many packages, so which one a body belongs to is not known.
+        const placed = ref.wide !== true && ref.selects !== true;
         let defined = false;
         for (const dir of dirs) {
             const scripts = readScripts(dir);
@@ -9312,17 +9050,16 @@ const createScriptReader = (root) => {
                 ownLimit = true;
             }
         }
-        // A command that selects packages the check did not resolve cannot say a script is absent from where it runs.
-        const unresolvedSelection = picked === undefined && (ref.wide || ref.selects === true);
-        if (unresolvedSelection)
+        // A package selector, or a run across every package, cannot say a script is absent from where it runs.
+        const selection = ref.wide === true || ref.selects === true;
+        if (selection)
             ownLimit = true;
         return {
             defined,
             bodies,
             bodyDirs,
             primary,
-            exact: why === undefined && !unresolvedSelection,
-            selected: picked !== undefined,
+            exact: why === undefined && !selection,
             onlyUnplaced: ref.unplaced !== undefined && !ownLimit,
             ...(why === undefined ? {} : { why })
         };
@@ -10605,7 +10342,6 @@ const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
     // Every package-manager command may run code; only a confined install (and `config get`) clears it below.
     const facts = { ...noFacts(), runsOther: true };
     const flagDirs = [];
-    const filters = [];
     // `lerna run` runs the script in each package it selects, which the check does not resolve.
     let selects = manager === 'lerna';
     let ifPresent = false;
@@ -10637,13 +10373,15 @@ const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
             const [flag = '', inline] = token.split('=', 2);
             if (WIDE_FLAGS.has(flag) || (flag === '-w' && manager === 'npm') || flag === '--workspace')
                 wide = true;
-            // Any package selector besides an exact `--filter` leaves the check reading as it always has; a
-            // cluster of short flags (`-rw`, `-Fcore`) may hold one.
-            if ((WIDE_FLAGS.has(flag) && flag !== '--filter' && flag !== '-F') ||
+            // A package selector or a directory flag is read as it always has been; a cluster of short flags
+            // (`-rw`, `-Fcore`, `-iwr`) may hold one.
+            if (WIDE_FLAGS.has(flag) ||
+                DIR_FLAGS.has(flag) ||
                 flag === '--workspace' ||
+                flag === '--ws' ||
                 (manager === 'npm' && /^-[A-Za-z]*w/.test(flag)) ||
                 (manager === 'pnpm' &&
-                    ((/^-[A-Za-z]*[rwF]/.test(flag) && flag !== '-F') ||
+                    (/^-[A-Za-z]*[rwF]/.test(flag) ||
                         flag === '--workspace-root' ||
                         flag === '--parallel' ||
                         flag === '--filter-prod')))
@@ -10677,8 +10415,6 @@ const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
             }
             if (DIR_FLAGS.has(flag) && value !== undefined)
                 flagDirs.push(value);
-            if (manager === 'pnpm' && (flag === '--filter' || flag === '-F') && value !== undefined)
-                filters.push(unquote(value));
             if (flag === '--if-present')
                 ifPresent = true;
             continue;
@@ -10696,13 +10432,8 @@ const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
     if (overridden)
         ignoreScripts = false;
     const where = [...flagDirs, ...dirs];
-    // `pnpm --filter` alone names packages the lookup can resolve, kept apart from `wide`; beside another
-    // package selector it is read as `wide` is. `--if-present` is carried as `ifPresent`: it makes a script
-    // optional only where the lookup is exact.
-    const selection = {
-        ...(filters.length > 0 && !selects ? { filters, filterKind: 'pnpm' } : {}),
-        ...(selects ? { selects } : {})
-    };
+    // `--if-present` is carried as `ifPresent`: it makes a script optional only where the lookup is exact.
+    const selection = selects ? { selects } : {};
     const isPublish = publishWordTest(manager);
     if (sub === undefined) {
         // A bare `yarn` installs dependencies, and with them runs the lifecycle scripts of every workspace package.
@@ -10742,32 +10473,10 @@ const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
         }
         return facts;
     }
-    if (sub === 'workspace' && second !== undefined && third !== undefined) {
-        // `yarn workspace <package> <script>` and `yarn workspace <package> run <script>` run in that package.
-        const script = third === 'run' ? words[3] : third;
-        if (script !== undefined) {
-            // Without `run` the word may be a package binary (`yarn workspace infra cdk deploy`), as with `yarn <word>`.
-            const bare = third !== 'run';
-            facts.scripts.push({
-                name: script,
-                dirs: where,
-                wide: true,
-                filters: [unquote(second)],
-                filterKind: 'yarn',
-                ...(bare ? { bare } : {})
-            });
-            facts.runsCode = CODE_SCRIPTS.test(script);
-            if (bare) {
-                const ran = classify({ words: words.slice(2), dirs: where, depth: depth + 1 });
-                if (ran.publishes)
-                    facts.publishes = true;
-                facts.registryRunners.push(...ran.registryRunners);
-                if (ran.tooDeep) {
-                    facts.tooDeep = true;
-                    facts.runsCode = true;
-                }
-            }
-        }
+    if (sub === 'workspace' && third !== undefined) {
+        // `yarn workspace <package> <script>`
+        facts.scripts.push({ name: third, dirs: where, wide: true });
+        facts.runsCode = CODE_SCRIPTS.test(third);
         return facts;
     }
     const creator = registryRunner({
@@ -10850,9 +10559,7 @@ const classifyManagerWords = ({ manager, rest, dirs, depth }) => {
                 name,
                 optional: true,
                 dirs: where,
-                wide: wide || INSTALL_SUBCOMMANDS.has(sub) || REBUILD_SUBCOMMANDS.has(sub),
-                // An install reads every package's lifecycle scripts whatever it selects, so only a script run by name is narrowed.
-                ...(INSTALL_SUBCOMMANDS.has(sub) || REBUILD_SUBCOMMANDS.has(sub) ? {} : selection)
+                wide: wide || INSTALL_SUBCOMMANDS.has(sub) || REBUILD_SUBCOMMANDS.has(sub)
             });
         return facts;
     }
@@ -12822,37 +12529,30 @@ const placeStep = ({ job, step, checkouts, composite = false }) => {
 };
 /** How many scripts deep a wrapper chain is read; a longer chain is treated as other code. */
 const MAX_SCRIPT_DEPTH = 8;
-const scriptKey = (ref) => `${ref.name}|${ref.dirs.join(',')}|${ref.wide}|${(ref.filters ?? []).join(',')}|${ref.filterKind ?? ''}|${ref.selects === true}|${ref.ifPresent === true}|${(ref.alsoDirs ?? []).join(',')}`;
+const scriptKey = (ref) => `${ref.name}|${ref.dirs.join(',')}|${ref.wide}|${ref.selects === true}|${ref.ifPresent === true}|${(ref.alsoDirs ?? []).join(',')}`;
 /**
  * A script called from the body of another script runs in that script's package: it inherits the
- * directories and the workspace-wide lookup the outer script was found through. When the outer script
- * was found by an exact `--filter` or `yarn workspace` selection (`selected`), its body ran in one known
- * package (`bodyDir`), so the inner script is read there and the selection is not carried on to every package.
+ * directories, the workspace-wide lookup and the package selection the outer script was found through.
  */
-const nestedRef = ({ inner, outer, bodyDir, selected = false }) => bodyDir !== undefined && selected
-    ? {
-        ...inner,
-        dirs: [...new Set([...inner.dirs, bodyDir])],
-        ...(outer.unplaced === undefined ? {} : { unplaced: outer.unplaced })
-    }
-    : {
-        ...inner,
-        dirs: [
-            ...new Set([
-                ...inner.dirs,
-                ...outer.dirs,
-                // A script found in one of several candidate directories runs its inner scripts there.
-                ...(outer.alsoDirs === undefined || bodyDir === undefined ? [] : [bodyDir])
-            ])
-        ],
-        wide: inner.wide || outer.wide,
-        // An outer script run where the check could not tell leaves its inner scripts just as unplaced.
-        ...(outer.unplaced === undefined ? {} : { unplaced: outer.unplaced }),
-        // The outer script was read in more than one directory the check could not choose between.
-        ...(outer.alsoDirs === undefined
-            ? {}
-            : { alsoDirs: [...new Set([...(inner.alsoDirs ?? []), ...outer.alsoDirs])] })
-    };
+const nestedRef = ({ inner, outer, bodyDir }) => ({
+    ...inner,
+    dirs: [
+        ...new Set([
+            ...inner.dirs,
+            ...outer.dirs,
+            // A script found in one of several candidate directories runs its inner scripts there.
+            ...(outer.alsoDirs === undefined || bodyDir === undefined ? [] : [bodyDir])
+        ])
+    ],
+    wide: inner.wide || outer.wide,
+    ...(inner.selects === true || outer.selects === true ? { selects: true } : {}),
+    // An outer script run where the check could not tell leaves its inner scripts just as unplaced.
+    ...(outer.unplaced === undefined ? {} : { unplaced: outer.unplaced }),
+    // The outer script was read in more than one directory the check could not choose between.
+    ...(outer.alsoDirs === undefined
+        ? {}
+        : { alsoDirs: [...new Set([...(inner.alsoDirs ?? []), ...outer.alsoDirs])] })
+});
 const scanJob = ({ job, env }) => {
     const runs = [];
     /** A publish that is not only a dry run; text that names a publish with no dry-run flag counts as live. */
@@ -12956,12 +12656,12 @@ const scanJob = ({ job, env }) => {
         return verdict;
     };
     const readScriptIsPublish = ({ ref, depth, stack, key }) => {
-        const { bodies, bodyDirs, primary, selected } = env.reader.lookup(ref);
+        const { bodies, bodyDirs, primary } = env.reader.lookup(ref);
         const nestedStack = [...stack, key];
         // Only a job holding `id-token: write` reads past the first script; a token job keeps its one-level reading.
         const nested = ({ inner, bodyDir }) => idToken &&
             scriptIsPublish({
-                ref: nestedRef({ inner, outer: ref, bodyDir, selected }),
+                ref: nestedRef({ inner, outer: ref, bodyDir }),
                 depth: depth + 1,
                 stack: nestedStack
             });
@@ -13155,7 +12855,7 @@ const scanJob = ({ job, env }) => {
                 tooDeep = true;
             for (const next of inner.scripts)
                 followScript({
-                    ref: nestedRef({ inner: next, outer: ref, bodyDir, selected: found.selected }),
+                    ref: nestedRef({ inner: next, outer: ref, bodyDir }),
                     depth: depth + 1,
                     stack: [...stack, key],
                     outer: ref
@@ -13866,18 +13566,13 @@ const runnersIn = ({ text, baseDirs, reader, credential, followNested = false, p
     // follows, each script once (which also ends a cycle).
     const seen = new Set();
     const readScript = ({ ref, deeper }) => {
-        const { bodies, bodyDirs, selected } = reader.lookup(ref);
+        const { bodies, bodyDirs } = reader.lookup(ref);
         for (const [index, body] of bodies.entries()) {
             const inner = read({ body, viaScript: ref.name, dirs: [] });
             if (!deeper || inner === undefined)
                 continue;
             for (const next of inner.scripts) {
-                const nestedScript = nestedRef({
-                    inner: next,
-                    outer: ref,
-                    bodyDir: bodyDirs[index],
-                    selected
-                });
+                const nestedScript = nestedRef({ inner: next, outer: ref, bodyDir: bodyDirs[index] });
                 const key = scriptKey(nestedScript);
                 if (seen.has(key))
                     continue;

@@ -51,10 +51,12 @@ const workflow = ({
   workflowEnv,
   jobEnv,
   stepEnv,
-  before
+  before,
+  workingDirectory
 }: {
   kind: Kind;
   command: string;
+  workingDirectory?: string;
   workflowEnv?: string;
   jobEnv?: string;
   stepEnv?: string;
@@ -75,6 +77,7 @@ const workflow = ({
     '    steps:\n',
     before === undefined ? '' : `      - run: ${before}\n`,
     `      - run: ${command}\n`,
+    workingDirectory === undefined ? '' : `        working-directory: ${workingDirectory}\n`,
     stepEnv === undefined ? '' : `        env:\n          ${stepEnv}\n`
   ].join('');
 };
@@ -146,14 +149,16 @@ void describe('npm -w keeps the reading of every package, so a root that npm als
   }
 });
 
-void describe('pnpm --filter with an exact name or path reads the workspace root beside the package', () => {
+void describe('pnpm --filter keeps the reading of every package and the root', () => {
   for (const kind of KINDS) {
     for (const command of [
       'pnpm --filter a run release',
       'pnpm -F a run release',
       'pnpm --filter=a run release',
       'pnpm --filter ./packages/a run release',
-      'pnpm --filter a release'
+      'pnpm --filter a release',
+      'pnpm run release --filter a',
+      'pnpm release -F a'
     ]) {
       void it(`finds a root script that publishes for ${command} (${kind} job)`, () => {
         assert.ok(publishFound(findingsOf({ [WF]: workflow({ kind, command }), ...pnpmLayout() })));
@@ -170,18 +175,33 @@ void describe('pnpm --filter with an exact name or path reads the workspace root
       assert.ok(publishFound(findings));
     });
 
-    void it(`does not read a package the filter does not select (${kind} job)`, () => {
+    void it(`finds a publish in a package the filter does not name (${kind} job)`, () => {
       const findings = findingsOf({
         [WF]: workflow({ kind, command: 'pnpm --filter a run release' }),
         ...pnpmLayout(),
         'package.json': pkg({ test: 'echo' }, 'root'),
         'packages/b/package.json': pkg({ release: 'npm publish' }, 'b')
       });
-      assert.ok(!publishFound(findings));
+      assert.ok(publishFound(findings));
+    });
+
+    // A filter written after the script name is read as a filter wherever the command runs.
+    void it(`finds the publish of the directory the command runs in (${kind} job)`, () => {
+      const findings = findingsOf({
+        [WF]: workflow({
+          kind,
+          command: 'pnpm run release --filter a',
+          workingDirectory: 'packages/b'
+        }),
+        ...pnpmLayout(),
+        'package.json': pkg({ test: 'echo' }, 'root'),
+        'packages/b/package.json': pkg({ release: 'npm publish' }, 'b')
+      });
+      assert.ok(publishFound(findings));
     });
   }
 
-  void it('passes when the selected package defines the script and the root does not', () => {
+  void it('passes when a package defines the script', () => {
     for (const command of ['pnpm --filter a build', 'pnpm --filter a run build']) {
       const findings = findingsOf({
         [WF]: workflow({ kind: 'id', command }),
@@ -195,9 +215,9 @@ void describe('pnpm --filter with an exact name or path reads the workspace root
     }
   });
 
-  void it('reads only the selected package, not a sibling whose own script calls something undefined', () => {
-    // `web` defines `build`; `legacy` has a `build` that calls a script no package defines. A filter that
-    // selects `web` does not run `legacy`, so only the selected package and the root are read.
+  void it('reads a sibling package whose own script calls something undefined', () => {
+    // `legacy` has a `build` that calls a script no package defines. The filter is not resolved, so
+    // every package that defines `build` is read, as for `-r`.
     for (const command of ['pnpm --filter web build', 'pnpm --filter web run build']) {
       const findings = findingsOf({
         [WF]: workflow({ kind: 'id', command }),
@@ -206,36 +226,84 @@ void describe('pnpm --filter with an exact name or path reads the workspace root
         'packages/web/package.json': pkg({ build: 'tsc -b' }, 'web'),
         'packages/legacy/package.json': pkg({ build: 'pnpm run generate-everything' }, 'legacy')
       });
-      assert.ok(!fires(findings), command);
+      assert.ok(fires(findings), command);
     }
   });
 
-  void it('fires when neither the selected package nor the root defines the script', () => {
+  void it('keeps the notice when no package defines the script', () => {
     const findings = findingsOf({
       [WF]: workflow({ kind: 'id', command: 'pnpm --filter a run nope' }),
       ...pnpmLayout()
     });
-    assert.ok(fires(findings));
+    assert.ok(!fires(findings));
   });
 });
 
-void describe('yarn workspace <name> reads that package only', () => {
-  void it('does not read the root or a sibling', () => {
+void describe('a script reached through a package script keeps the reading of every package', () => {
+  // `a` runs `release`, whose body reaches a `pub` that only the root or another package publishes.
+  const layout = (inner: string): Record<string, string> => ({
+    'pnpm-workspace.yaml': "packages:\n  - 'packages/*'\n",
+    'package.json': pkg({ pub: 'npm publish' }, 'root'),
+    'packages/a/package.json': pkg({ release: inner, pub: 'echo ok' }, 'a'),
+    'packages/b/package.json': pkg({ pub: 'npm publish' }, 'b')
+  });
+
+  for (const outer of [
+    'pnpm --filter a run release',
+    'pnpm -F a run release',
+    'pnpm --filter ./packages/a run release'
+  ]) {
+    for (const inner of [
+      'pnpm -w run pub',
+      'pnpm --workspace-root run pub',
+      'pnpm -w pub',
+      'pnpm --parallel run pub',
+      'pnpm -rw run pub',
+      'pnpm -C ../b run pub',
+      'pnpm --dir ../.. run pub',
+      'npm --prefix ../b run pub',
+      'npm run pub --prefix ../..',
+      'yarn --cwd ../b run pub',
+      'npm run pub --ws',
+      'lerna run pub'
+    ]) {
+      void it(`finds the publish behind ${inner} reached by ${outer}`, () => {
+        const findings = findingsOf({
+          [WF]: workflow({ kind: 'id', command: outer }),
+          ...layout(inner)
+        });
+        assert.ok(publishFound(findings), inner);
+      });
+    }
+  }
+});
+
+void describe('yarn workspace <name> keeps the reading of every package and the root', () => {
+  void it('reads a sibling package', () => {
     const findings = findingsOf({
-      [WF]: workflow({ kind: 'id', command: 'yarn workspace a run release' }),
+      [WF]: workflow({ kind: 'id', command: 'yarn workspace a release' }),
       ...npmLayout(),
       'packages/b/package.json': pkg({ release: 'npm publish' }, 'b')
     });
-    assert.ok(!publishFound(findings));
+    assert.ok(publishFound(findings));
   });
 
-  void it('finds a publish in that package', () => {
+  void it('finds a publish in the named package', () => {
     const findings = findingsOf({
-      [WF]: workflow({ kind: 'id', command: 'yarn workspace a run release' }),
+      [WF]: workflow({ kind: 'id', command: 'yarn workspace a release' }),
       ...npmLayout(),
       'packages/a/package.json': pkg({ release: 'npm publish' }, 'a')
     });
     assert.ok(publishFound(findings));
+  });
+
+  void it('keeps the notice when no package defines the script', () => {
+    for (const command of ['yarn workspace a nope', 'yarn workspace a run nope']) {
+      assert.ok(
+        !fires(findingsOf({ [WF]: workflow({ kind: 'id', command }), ...npmLayout() })),
+        command
+      );
+    }
   });
 });
 
@@ -277,6 +345,13 @@ void describe('every other selector keeps the reading of every package and the r
     'pnpm --filter "@acme/*" run nope',
     'pnpm --filter core run nope',
     'pnpm -w run nope',
+    'pnpm --workspace-root run nope',
+    'pnpm --parallel run nope',
+    'pnpm -C packages/core run nope',
+    'pnpm --dir packages/core run nope',
+    'npm --prefix packages/core run nope',
+    'npm run nope --ws',
+    'npm run nope -iwr',
     'pnpm -Fcore run nope',
     'pnpm -rw run nope',
     'pnpm --filter-prod core run nope',

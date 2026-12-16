@@ -143,10 +143,10 @@ void describe('D1: a cd or a directory flag into another repository checkout is 
     );
   });
 
-  void it('still fires for a directory flag into this repository', () => {
+  void it('is read as a package selector for a directory flag into this repository', () => {
     const steps = TWO_CHECKOUTS + run('npm --prefix packages/a run nope');
     assert.ok(
-      fires(
+      !fires(
         findingsOf({
           [WF]: workflow({ kind: 'id', steps }),
           ...root,
@@ -212,12 +212,12 @@ void describe('D2: yarn workspace <name> <word> without run may be a binary', ()
     });
   }
 
-  void it('still fires for an explicit run of an absent script', () => {
+  void it('is read as a selector for an explicit run of an absent script', () => {
     const findings = findingsOf({
       [WF]: workflow({ kind: 'id', steps: run('yarn workspace web run nope') }),
       ...monorepo
     });
-    assert.ok(fires(findings));
+    assert.ok(!fires(findings));
   });
 
   void it('treats the same call as a binary like `yarn <word>` does', () => {

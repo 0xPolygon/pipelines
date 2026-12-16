@@ -68,8 +68,8 @@ const pkg = (scripts: Record<string, string>, name?: string): string =>
 
 const KINDS: Kind[] = ['id', 'token'];
 
-void describe('a selector that is not an exact --filter reads every package and the root', () => {
-  /** `@acme/core` publishes; `other` does not. The selector `core` is not an exact name. */
+void describe('a package selector reads every package and the root', () => {
+  /** `@acme/core` publishes; `other` does not. The selector `core` is not an exact name, and no selector is resolved. */
   const scoped = {
     'pnpm-workspace.yaml': "packages:\n  - 'packages/*'\n",
     'package.json': pkg({ test: 'echo' }, 'root'),
@@ -78,7 +78,7 @@ void describe('a selector that is not an exact --filter reads every package and 
   };
 
   for (const kind of KINDS) {
-    void it(`reads a publish behind a name that is not an exact package name (${kind} job)`, () => {
+    void it(`reads a publish behind a name that is not a package name (${kind} job)`, () => {
       const findings = findingsOf({
         [WF]: workflow({ kind, command: 'pnpm --filter core --filter other run release' }),
         ...scoped
@@ -107,7 +107,7 @@ void describe('a selector that is not an exact --filter reads every package and 
       assert.ok(publishFound(findings));
     });
 
-    void it(`resolves --filter ./path from the step's directory (${kind} job)`, () => {
+    void it(`reads every package for --filter ./path (${kind} job)`, () => {
       const findings = findingsOf({
         [WF]: workflow({ kind, command: 'pnpm --filter ./a run release', directory: 'packages' }),
         'pnpm-workspace.yaml': "packages:\n  - 'a'\n  - 'packages/*'\n",
@@ -150,17 +150,17 @@ void describe('a cd inside a package script resolves from that package', () => {
     'packages/b/package.json': pkg({ 'publish-it': 'npm publish' }, 'b')
   };
 
-  void it('reads the publish the cd reaches (filter, id-token job)', () => {
+  void it('reads the publish the cd reaches (working-directory, id-token job)', () => {
     const findings = findingsOf({
-      [WF]: workflow({ kind: 'id', command: 'pnpm --filter a run release' }),
+      [WF]: workflow({ kind: 'id', command: 'pnpm run release', directory: 'packages/a' }),
       ...files
     });
     assert.ok(publishFound(findings));
   });
 
-  void it('reads the publish the cd reaches (directory flag, id-token job)', () => {
+  void it('reads the publish the cd reaches (cd in the step, id-token job)', () => {
     const findings = findingsOf({
-      [WF]: workflow({ kind: 'id', command: 'pnpm -C packages/a run release' }),
+      [WF]: workflow({ kind: 'id', command: 'cd packages/a && pnpm run release' }),
       ...files
     });
     assert.ok(publishFound(findings));
@@ -168,7 +168,7 @@ void describe('a cd inside a package script resolves from that package', () => {
 
   void it('reads the wrapper as only the publish when the cd reaches the publishing script', () => {
     const findings = findingsOf({
-      [WF]: workflow({ kind: 'id', command: 'pnpm --filter a run release' }),
+      [WF]: workflow({ kind: 'id', command: 'pnpm run release', directory: 'packages/a' }),
       ...files
     });
     assert.ok(!findings.some((f) => f.ruleId === 'publisher/id-token-with-code'));
@@ -176,7 +176,7 @@ void describe('a cd inside a package script resolves from that package', () => {
 
   void it('keeps a cd the check cannot follow as a notice', () => {
     const findings = findingsOf({
-      [WF]: workflow({ kind: 'id', command: 'pnpm --filter a run release' }),
+      [WF]: workflow({ kind: 'id', command: 'pnpm run release', directory: 'packages/a' }),
       ...files,
       'packages/a/package.json': pkg({ release: 'cd "$TARGET" && pnpm run nowhere-defined' }, 'a')
     });
@@ -184,7 +184,7 @@ void describe('a cd inside a package script resolves from that package', () => {
   });
 });
 
-void describe('--if-present makes a script optional only on an exact lookup', () => {
+void describe('--if-present makes a script optional only on a lookup with no selector', () => {
   const files = {
     'pnpm-workspace.yaml': "packages:\n  - 'packages/*'\n",
     'package.json': pkg({ test: 'echo' }, 'root'),
@@ -218,28 +218,37 @@ void describe('--if-present makes a script optional only on an exact lookup', ()
     assert.ok(!fires(findings));
   });
 
-  void it('does not make a script optional behind a selector that is not resolved exactly', () => {
-    // A root script calls it: an absent script behind `--filter "web*"` may still be a publish somewhere.
+  for (const selected of [
+    'pnpm --filter "web*" --if-present run nowhere',
+    'pnpm --filter web --if-present run nowhere',
+    'pnpm -F web --if-present run nowhere',
+    'pnpm -w --if-present run nowhere',
+    'pnpm --parallel --if-present run nowhere',
+    'pnpm -C packages/web --if-present run nowhere',
+    'npm run nowhere --if-present --ws'
+  ]) {
+    void it(`does not make a script optional behind a selector: ${selected}`, () => {
+      // A root script calls it: an absent script behind a selector may still be a publish somewhere.
+      const findings = findingsOf({
+        [WF]: workflow({ kind: 'id', command: 'pnpm run ship' }),
+        ...files,
+        'package.json': pkg({ ship: selected }, 'root')
+      });
+      assert.ok(fires(findings), selected);
+    });
+  }
+
+  void it('does not make a script optional when the script that calls it was reached through a selector', () => {
     const findings = findingsOf({
-      [WF]: workflow({ kind: 'id', command: 'pnpm run ship' }),
+      [WF]: workflow({ kind: 'id', command: 'pnpm --parallel run ship' }),
       ...files,
-      'package.json': pkg({ ship: 'pnpm --filter "web*" --if-present run nowhere' }, 'root')
+      'package.json': pkg({ ship: 'pnpm run nowhere --if-present' }, 'root')
     });
     assert.ok(fires(findings));
   });
-
-  void it('makes a script optional behind an exact --filter', () => {
-    const findings = findingsOf({
-      [WF]: workflow({ kind: 'id', command: 'pnpm run ship' }),
-      ...files,
-      'package.json': pkg({ ship: 'pnpm --filter web --if-present run nowhere' }, 'root'),
-      'packages/web/package.json': pkg({ bundle: 'echo done' }, 'web')
-    });
-    assert.ok(!fires(findings));
-  });
 });
 
-void describe('an exact --filter that finds the script is silent', () => {
+void describe('a --filter whose package defines the script is silent', () => {
   const files = {
     'pnpm-workspace.yaml': "packages:\n  - 'packages/*'\n",
     'package.json': pkg({ test: 'echo' }, 'root'),
@@ -247,7 +256,7 @@ void describe('an exact --filter that finds the script is silent', () => {
     'packages/api/package.json': pkg({ test: 'echo' }, '@acme/api')
   };
 
-  void it('does not fire for an exact package name that defines the script', () => {
+  void it('does not fire for a package name that defines the script', () => {
     const findings = findingsOf({
       [WF]: workflow({ kind: 'id', command: 'pnpm --filter @acme/web run bundle' }),
       ...files

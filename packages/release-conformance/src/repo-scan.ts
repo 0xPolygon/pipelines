@@ -1147,49 +1147,39 @@ const placeStep = ({
 export const MAX_SCRIPT_DEPTH = 8;
 
 export const scriptKey = (ref: ScriptRef): string =>
-  `${ref.name}|${ref.dirs.join(',')}|${ref.wide}|${(ref.filters ?? []).join(',')}|${ref.filterKind ?? ''}|${ref.selects === true}|${ref.ifPresent === true}|${(ref.alsoDirs ?? []).join(',')}`;
+  `${ref.name}|${ref.dirs.join(',')}|${ref.wide}|${ref.selects === true}|${ref.ifPresent === true}|${(ref.alsoDirs ?? []).join(',')}`;
 
 /**
  * A script called from the body of another script runs in that script's package: it inherits the
- * directories and the workspace-wide lookup the outer script was found through. When the outer script
- * was found by an exact `--filter` or `yarn workspace` selection (`selected`), its body ran in one known
- * package (`bodyDir`), so the inner script is read there and the selection is not carried on to every package.
+ * directories, the workspace-wide lookup and the package selection the outer script was found through.
  */
 export const nestedRef = ({
   inner,
   outer,
-  bodyDir,
-  selected = false
+  bodyDir
 }: {
   inner: ScriptRef;
   outer: ScriptRef;
   bodyDir?: string | undefined;
-  selected?: boolean;
-}): ScriptRef =>
-  bodyDir !== undefined && selected
-    ? {
-        ...inner,
-        dirs: [...new Set([...inner.dirs, bodyDir])],
-        ...(outer.unplaced === undefined ? {} : { unplaced: outer.unplaced })
-      }
-    : {
-        ...inner,
-        dirs: [
-          ...new Set([
-            ...inner.dirs,
-            ...outer.dirs,
-            // A script found in one of several candidate directories runs its inner scripts there.
-            ...(outer.alsoDirs === undefined || bodyDir === undefined ? [] : [bodyDir])
-          ])
-        ],
-        wide: inner.wide || outer.wide,
-        // An outer script run where the check could not tell leaves its inner scripts just as unplaced.
-        ...(outer.unplaced === undefined ? {} : { unplaced: outer.unplaced }),
-        // The outer script was read in more than one directory the check could not choose between.
-        ...(outer.alsoDirs === undefined
-          ? {}
-          : { alsoDirs: [...new Set([...(inner.alsoDirs ?? []), ...outer.alsoDirs])] })
-      };
+}): ScriptRef => ({
+  ...inner,
+  dirs: [
+    ...new Set([
+      ...inner.dirs,
+      ...outer.dirs,
+      // A script found in one of several candidate directories runs its inner scripts there.
+      ...(outer.alsoDirs === undefined || bodyDir === undefined ? [] : [bodyDir])
+    ])
+  ],
+  wide: inner.wide || outer.wide,
+  ...(inner.selects === true || outer.selects === true ? { selects: true } : {}),
+  // An outer script run where the check could not tell leaves its inner scripts just as unplaced.
+  ...(outer.unplaced === undefined ? {} : { unplaced: outer.unplaced }),
+  // The outer script was read in more than one directory the check could not choose between.
+  ...(outer.alsoDirs === undefined
+    ? {}
+    : { alsoDirs: [...new Set([...(inner.alsoDirs ?? []), ...outer.alsoDirs])] })
+});
 
 const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan => {
   const runs: string[] = [];
@@ -1329,7 +1319,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     stack: string[];
     key: string;
   }): boolean => {
-    const { bodies, bodyDirs, primary, selected } = env.reader.lookup(ref);
+    const { bodies, bodyDirs, primary } = env.reader.lookup(ref);
     const nestedStack = [...stack, key];
     // Only a job holding `id-token: write` reads past the first script; a token job keeps its one-level reading.
     const nested = ({
@@ -1341,7 +1331,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     }): boolean =>
       idToken &&
       scriptIsPublish({
-        ref: nestedRef({ inner, outer: ref, bodyDir, selected }),
+        ref: nestedRef({ inner, outer: ref, bodyDir }),
         depth: depth + 1,
         stack: nestedStack
       });
@@ -1552,7 +1542,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       if (inner.tooDeep) tooDeep = true;
       for (const next of inner.scripts)
         followScript({
-          ref: nestedRef({ inner: next, outer: ref, bodyDir, selected: found.selected }),
+          ref: nestedRef({ inner: next, outer: ref, bodyDir }),
           depth: depth + 1,
           stack: [...stack, key],
           outer: ref

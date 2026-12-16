@@ -66,7 +66,7 @@ const monorepo = {
   'packages/lib/package.json': pkg({ test: 'echo' }, 'lib')
 };
 
-void describe('N3: workspace runners resolve against the packages they reach', () => {
+void describe('N3: workspace runners read every package they may reach', () => {
   for (const kind of KINDS) {
     for (const command of [
       'yarn workspace web run build',
@@ -84,7 +84,7 @@ void describe('N3: workspace runners resolve against the packages they reach', (
       });
     }
 
-    for (const command of ['yarn workspace web run release', 'npm run release -w web']) {
+    for (const command of ['yarn workspace web release', 'npm run release -w web']) {
       void it(`reads the publish in the package: ${command} (${kind} job)`, () => {
         const findings = findingsOf({ [WF]: workflow({ kind, command }), ...monorepo });
         assert.ok(publishFound(findings), command);
@@ -92,12 +92,12 @@ void describe('N3: workspace runners resolve against the packages they reach', (
     }
   }
 
-  void it('fires when the named workspace does not define the script', () => {
+  void it('stays a notice when the named workspace does not define the script', () => {
     const findings = findingsOf({
-      [WF]: workflow({ kind: 'id', command: 'yarn workspace web run nope' }),
+      [WF]: workflow({ kind: 'id', command: 'yarn workspace web nope' }),
       ...monorepo
     });
-    assert.ok(fires(findings));
+    assert.ok(!fires(findings));
   });
 
   for (const command of ['lerna run nope', 'npm run nope -w web', 'npm run nope --workspaces']) {
@@ -107,13 +107,13 @@ void describe('N3: workspace runners resolve against the packages they reach', (
     });
   }
 
-  void it('resolves the named package, not every package', () => {
-    // `lib` has no `build`; the named workspace is the one that runs, so its absence is real.
+  void it('reads every package, not only the named one', () => {
+    // `lib` has no `build`, but `web` does, and the named workspace is not resolved.
     const findings = findingsOf({
-      [WF]: workflow({ kind: 'id', command: 'yarn workspace lib run build' }),
+      [WF]: workflow({ kind: 'id', command: 'yarn workspace lib build' }),
       ...monorepo
     });
-    assert.ok(fires(findings));
+    assert.ok(!fires(findings));
   });
 
   void it('is a notice for a package named by a variable when a package defines the script', () => {

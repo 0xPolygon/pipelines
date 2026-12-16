@@ -395,7 +395,7 @@ suite('install and build detection', () => {
       baseDirs: ['x']
     });
     assert.deepEqual(facts.scripts, [
-      { name: 'build', dirs: ['pkg', 'x/packages/a'], wide: false }
+      { name: 'build', dirs: ['pkg', 'x/packages/a'], wide: false, selects: true }
     ]);
     assert.equal(facts.runsCode, true);
   });

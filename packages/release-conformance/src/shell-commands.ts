@@ -95,17 +95,9 @@ export interface ScriptRef {
    */
   alsoDirs?: string[];
   /**
-   * The only selectors the check resolves: pnpm `--filter` / `-F` (an exact package name or path) and
-   * `yarn workspace <name>`, as written. A selector that is not exact, or that sits beside another
-   * package selector, is read as `wide` is.
-   */
-  filters?: string[];
-  /** Which tool the `filters` were written for. */
-  filterKind?: 'pnpm' | 'yarn';
-  /**
-   * The command carries a package selector the check does not resolve (`-r`, `--parallel`, `-w`,
-   * `--workspaces`, `--filter-prod`): it is read where `wide` and `dirs` say, and a script it cannot find is
-   * not judged absent.
+   * The command carries a package selector or a directory flag (`-r`, `--filter`, `--parallel`, `-w`,
+   * `--workspaces`, `--ws`, `-C`, `--prefix`, `lerna run`). No selector is resolved: the command is read
+   * where `wide` and `dirs` say, and a script it cannot find is never judged absent.
    */
   selects?: boolean;
 }
@@ -1153,7 +1145,6 @@ const classifyManagerWords = ({
   // Every package-manager command may run code; only a confined install (and `config get`) clears it below.
   const facts: ShellFacts = { ...noFacts(), runsOther: true };
   const flagDirs: string[] = [];
-  const filters: string[] = [];
   // `lerna run` runs the script in each package it selects, which the check does not resolve.
   let selects = manager === 'lerna';
   let ifPresent = false;
@@ -1183,14 +1174,16 @@ const classifyManagerWords = ({
       const [flag = '', inline] = token.split('=', 2);
       if (WIDE_FLAGS.has(flag) || (flag === '-w' && manager === 'npm') || flag === '--workspace')
         wide = true;
-      // Any package selector besides an exact `--filter` leaves the check reading as it always has; a
-      // cluster of short flags (`-rw`, `-Fcore`) may hold one.
+      // A package selector or a directory flag is read as it always has been; a cluster of short flags
+      // (`-rw`, `-Fcore`, `-iwr`) may hold one.
       if (
-        (WIDE_FLAGS.has(flag) && flag !== '--filter' && flag !== '-F') ||
+        WIDE_FLAGS.has(flag) ||
+        DIR_FLAGS.has(flag) ||
         flag === '--workspace' ||
+        flag === '--ws' ||
         (manager === 'npm' && /^-[A-Za-z]*w/.test(flag)) ||
         (manager === 'pnpm' &&
-          ((/^-[A-Za-z]*[rwF]/.test(flag) && flag !== '-F') ||
+          (/^-[A-Za-z]*[rwF]/.test(flag) ||
             flag === '--workspace-root' ||
             flag === '--parallel' ||
             flag === '--filter-prod'))
@@ -1218,8 +1211,6 @@ const classifyManagerWords = ({
         index += 1;
       }
       if (DIR_FLAGS.has(flag) && value !== undefined) flagDirs.push(value);
-      if (manager === 'pnpm' && (flag === '--filter' || flag === '-F') && value !== undefined)
-        filters.push(unquote(value));
       if (flag === '--if-present') ifPresent = true;
       continue;
     }
@@ -1233,13 +1224,8 @@ const classifyManagerWords = ({
   // An install that says both "ignore scripts" and "do not" is read: it is not known which one wins.
   if (overridden) ignoreScripts = false;
   const where = [...flagDirs, ...dirs];
-  // `pnpm --filter` alone names packages the lookup can resolve, kept apart from `wide`; beside another
-  // package selector it is read as `wide` is. `--if-present` is carried as `ifPresent`: it makes a script
-  // optional only where the lookup is exact.
-  const selection: Pick<ScriptRef, 'filters' | 'filterKind' | 'selects'> = {
-    ...(filters.length > 0 && !selects ? { filters, filterKind: 'pnpm' as const } : {}),
-    ...(selects ? { selects } : {})
-  };
+  // `--if-present` is carried as `ifPresent`: it makes a script optional only where the lookup is exact.
+  const selection: Pick<ScriptRef, 'selects'> = selects ? { selects } : {};
   const isPublish = publishWordTest(manager);
   if (sub === undefined) {
     // A bare `yarn` installs dependencies, and with them runs the lifecycle scripts of every workspace package.
@@ -1278,31 +1264,10 @@ const classifyManagerWords = ({
     }
     return facts;
   }
-  if (sub === 'workspace' && second !== undefined && third !== undefined) {
-    // `yarn workspace <package> <script>` and `yarn workspace <package> run <script>` run in that package.
-    const script = third === 'run' ? words[3] : third;
-    if (script !== undefined) {
-      // Without `run` the word may be a package binary (`yarn workspace infra cdk deploy`), as with `yarn <word>`.
-      const bare = third !== 'run';
-      facts.scripts.push({
-        name: script,
-        dirs: where,
-        wide: true,
-        filters: [unquote(second)],
-        filterKind: 'yarn',
-        ...(bare ? { bare } : {})
-      });
-      facts.runsCode = CODE_SCRIPTS.test(script);
-      if (bare) {
-        const ran = classify({ words: words.slice(2), dirs: where, depth: depth + 1 });
-        if (ran.publishes) facts.publishes = true;
-        facts.registryRunners.push(...ran.registryRunners);
-        if (ran.tooDeep) {
-          facts.tooDeep = true;
-          facts.runsCode = true;
-        }
-      }
-    }
+  if (sub === 'workspace' && third !== undefined) {
+    // `yarn workspace <package> <script>`
+    facts.scripts.push({ name: third, dirs: where, wide: true });
+    facts.runsCode = CODE_SCRIPTS.test(third);
     return facts;
   }
   const creator = registryRunner({
@@ -1388,9 +1353,7 @@ const classifyManagerWords = ({
         name,
         optional: true,
         dirs: where,
-        wide: wide || INSTALL_SUBCOMMANDS.has(sub) || REBUILD_SUBCOMMANDS.has(sub),
-        // An install reads every package's lifecycle scripts whatever it selects, so only a script run by name is narrowed.
-        ...(INSTALL_SUBCOMMANDS.has(sub) || REBUILD_SUBCOMMANDS.has(sub) ? {} : selection)
+        wide: wide || INSTALL_SUBCOMMANDS.has(sub) || REBUILD_SUBCOMMANDS.has(sub)
       });
     return facts;
   }
