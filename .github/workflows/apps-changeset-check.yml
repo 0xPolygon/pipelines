@@ -8,7 +8,10 @@ permissions: {}
 jobs:
   check:
     name: Require changeset
-    if: "!startsWith(github.head_ref, 'changeset-release')"
+    # Skipped for the release bot's own changeset-release/* pull requests in
+    # the same repository: they consume the pending changesets, so none remain
+    # to require.
+    if: "!(startsWith(github.head_ref, 'changeset-release/') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == '0xpolygon-changesets-release-bot[bot]')"
     runs-on: ubuntu-latest
     permissions:
       contents: read
