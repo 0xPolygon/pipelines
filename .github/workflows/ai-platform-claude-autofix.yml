@@ -128,9 +128,9 @@ on:
           through to claude-code-action's `allowed_bots`. The action checks
           the workflow-TRIGGERING actor (github.actor), not the review
           author: for pull_request_review that is the reviewer. For the
-          failing-checks path the action never sees the real actor (the
-          repository_dispatch hop makes github.actor github-actions[bot] and
-          the action skips its actor check for that event), so the
+          failing-checks path the action never sees the real actor: the
+          repository_dispatch hop makes github.actor github-actions[bot],
+          so the fixer step admits only that account, and the
           dispatch-failing-checks job applies this same list itself to the
           actor of the failing check_suite / workflow_run — whoever pushed
           the failing commit, including this workflow's own claude[bot]
@@ -1379,10 +1379,18 @@ jobs:
           anthropic_api_key: ${{ secrets.CLAUDE_API_KEY }}
           # File tools cannot write outside the working directory.
           settings: '{"permissions":{"blockWritesOutsideWorkingDirectories":true}}'
-          # No allowed_bots here: on repository_dispatch the action skips its
-          # actor check entirely (src/entrypoints/prepare.ts only checks
-          # entity and workflow_run contexts), so the input would be inert.
-          # The dispatcher enforces the allowlist against the real actor.
+          # Agent mode runs the action's human-actor check on every event,
+          # repository_dispatch included (src/modes/agent/index.ts calls
+          # checkHumanActor). The dispatch-failing-checks job raises this
+          # event with the default GITHUB_TOKEN, so github.actor is always
+          # github-actions[bot]. Without this line every failing-checks run
+          # throws "Workflow initiated by non-human actor" before Claude
+          # starts. Only that account is admitted, not inputs.allowed_bots:
+          # the dispatcher already checked the real actor against
+          # allowed_bots, and it is the only intended source of this event.
+          # A human with write access who raises the event passes as a User
+          # account; any other bot that raises it itself is refused here.
+          allowed_bots: 'github-actions[bot]'
           # Visibility: see the note on the fix-review-feedback step. No
           # track_progress here: the action only supports it on PR/issue
           # events and throws on repository_dispatch (src/modes/detector.ts).
