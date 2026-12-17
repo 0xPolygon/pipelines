@@ -145,6 +145,8 @@ Add an `actions/checkout` step and a `docker compose up` step before the
 ```yaml
 steps:
   - uses: actions/checkout@<pin>  # needed to access docker-compose.yml
+    with:
+      persist-credentials: false
   - name: Start Firestore emulator
     run: docker compose up -d --wait  # or -f path/to/docker-compose.yml
   - id: docker-test
