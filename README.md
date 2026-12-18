@@ -746,7 +746,13 @@ Four notes on the review step:
 A script, not the model, posts the review as one comment on the pull request.
 On a later run it replaces the comment that it posted before. The comment
 begins with a hidden marker line; the line after it, `Reviewed at:`, names the
-head commit that was reviewed. The review follows.
+head commit that was reviewed. The review follows, with three changes that the
+script makes to the model's text. Text that matches a credential pattern (an
+Anthropic key, a GitHub token, an AWS access key id, a private key block, or
+`ANTHROPIC_API_KEY=`, `GITHUB_TOKEN=` or `CLAUDE_API_KEY=`) is not posted: the
+comment says that the review was withheld, and the check fails. Each `@` is
+followed by a zero-width space, so the text notifies no one. A body longer than
+60000 characters, the header included, is cut and ends with a line that says so.
 
 The check follows the first line of the review and nothing else of it:
 `Verdict: pass` passes the check and `Verdict: fail` fails it. The review's

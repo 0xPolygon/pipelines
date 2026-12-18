@@ -8,6 +8,12 @@
 // The second line of the comment names the head commit that the workflow took
 // from the event: the reviewing agent is given no commit and states none, so
 // the comment never carries a commit the model could have made up.
+//
+// The model's text is not posted as it is. A comment on a public repository is
+// public at once and a key in it cannot be taken back, so text that matches a
+// credential pattern is withheld and the check fails; an @ is followed by a
+// zero-width space so that the text cannot notify anyone; and the body is cut
+// below the size that GitHub refuses, so a long review still gets its comment.
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -20,6 +26,24 @@ const PASS =
   "The agent review's verdict is pass. Its findings, if any, are in the comment on the pull request.";
 const FAIL =
   "The agent review's verdict is fail. Its findings are in the comment on the pull request. The review recommends; a person decides the disposition of each finding.";
+
+const WITHHELD = 'The review was withheld: its text matched a credential pattern.';
+const TRUNCATED = '\n\n[The review was cut here: it was longer than a comment may be.]';
+// GitHub refuses a comment body of more than 65536 characters. The cap is well
+// below that, and it counts the whole body: the marker and header lines too.
+const MAX_BODY_LENGTH = 60_000;
+const ZERO_WIDTH_SPACE = '\u200B';
+
+// Shapes of credentials: an Anthropic key, GitHub tokens, an AWS access key
+// id, a private key block, and an assignment to one of the secrets' own names.
+const CREDENTIAL_PATTERNS = [
+  /sk-ant-/,
+  /gh[pousr]_[A-Za-z0-9_]{16,}/,
+  /github_pat_[A-Za-z0-9_]{16,}/,
+  /AKIA[A-Za-z0-9]{16}/,
+  /-----BEGIN [A-Z ]*PRIVATE KEY/,
+  /(?:ANTHROPIC_API_KEY|GITHUB_TOKEN|CLAUDE_API_KEY)=/
+];
 
 const REQUEST_TIMEOUT_MS = 15_000;
 const PAGE_SIZE = 100;
@@ -47,6 +71,19 @@ const readVerdict = (review) => {
   if (first === 'Verdict: pass') return 'pass';
   if (first === 'Verdict: fail') return 'fail';
   return null;
+};
+
+const looksLikeCredential = (text) => CREDENTIAL_PATTERNS.some((pattern) => pattern.test(text));
+
+const neutraliseMentions = (text) => text.replaceAll('@', `@${ZERO_WIDTH_SPACE}`);
+
+const capBody = (body) => {
+  if (body.length <= MAX_BODY_LENGTH) return body;
+  let end = MAX_BODY_LENGTH - TRUNCATED.length;
+  // Never end on the first half of a surrogate pair: it cannot be sent.
+  const last = body.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end--;
+  return body.slice(0, end) + TRUNCATED;
 };
 
 const makeClient = ({ apiUrl, token, fetchImpl }) => {
@@ -112,7 +149,9 @@ export async function main({ env = process.env, fetchImpl = fetch, log = console
   });
   const repository = (env.REPOSITORY ?? '').split('/').map(encodeURIComponent).join('/');
   const issuePath = `/repos/${repository}/issues/${encodeURIComponent(env.PULL_REQUEST_NUMBER ?? '')}`;
-  const body = `${MARKER}\nReviewed at: ${env.HEAD_SHA}\n${review}`;
+  const withheld = looksLikeCredential(review);
+  const text = withheld ? WITHHELD : neutraliseMentions(review);
+  const body = capBody(`${MARKER}\nReviewed at: ${env.HEAD_SHA}\n${text}`);
 
   const account = await readOwnAccount(client);
   const existing = await findOwnComment({ client, issuePath, account });
@@ -124,6 +163,10 @@ export async function main({ env = process.env, fetchImpl = fetch, log = console
     await client.succeeded(await client.send('POST', `${issuePath}/comments`, { body }));
   }
 
+  if (withheld) {
+    log(WITHHELD);
+    return 1;
+  }
   log(verdict === 'pass' ? PASS : FAIL);
   return verdict === 'pass' ? 0 : 1;
 }
