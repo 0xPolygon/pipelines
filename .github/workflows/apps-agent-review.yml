@@ -142,9 +142,9 @@ jobs:
               }
             }
 
-      # Writes the number of permission refusals to the job summary, the count
-      # only, so that a run shows whether the model reached for a path the
-      # settings deny. It holds no secret and cannot fail the job.
+      # Writes the number of permission refusals to the job log and the job
+      # summary, the count only, so that a run shows whether the model reached
+      # for a path the settings deny. It holds no secret and cannot fail the job.
       - name: Count the permission denials
         id: denials
         if: ${{ !cancelled() && steps.review.outcome != 'skipped' }}
@@ -153,6 +153,7 @@ jobs:
           EXECUTION_FILE: ${{ steps.review.outputs.execution_file }}
         run: |
           count="$(jq -r '[.[] | select(.type == "result")] | .[0] | if (.permission_denials | type) == "array" then (.permission_denials | length) else "unknown" end' "$EXECUTION_FILE" 2>/dev/null)" || count=unknown
+          echo "permission denials: $count"
           echo "permission denials: $count" >> "$GITHUB_STEP_SUMMARY"
 
       # Runs when the review step ran, also when it failed, so that a run with
