@@ -1,0 +1,39 @@
+name: Agent review report
+description: >
+  Posts the agent review as one comment on the pull request, replacing the
+  comment it posted before, and fails when the review's verdict is fail or the
+  review has no verdict line.
+
+inputs:
+  execution-file:
+    description: Path of the execution file that the review step wrote.
+    required: true
+  repository:
+    description: The repository, as owner/name.
+    required: true
+  pull-request-number:
+    description: Number of the pull request.
+    required: true
+  head-sha:
+    description: Head commit of the pull request, named on the second line of the comment.
+    required: true
+  token:
+    description: Token that may write comments on pull requests.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Post the review and decide the check
+      shell: bash
+      env:
+        # Context values are assigned to env vars before shell use to prevent
+        # expression injection.
+        ACTION_PATH: ${{ github.action_path }}
+        EXECUTION_FILE: ${{ inputs.execution-file }}
+        REPOSITORY: ${{ inputs.repository }}
+        PULL_REQUEST_NUMBER: ${{ inputs.pull-request-number }}
+        HEAD_SHA: ${{ inputs.head-sha }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+        GITHUB_API_URL: ${{ github.api_url }}
+      run: node "$ACTION_PATH/agent-review-report.mjs"

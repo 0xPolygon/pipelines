@@ -1,0 +1,52 @@
+name: Agent review scope
+description: >
+  Decides whether a pull request changed a file that agents interpret, and
+  writes the list of those files and their diff for the reviewing agent. It
+  first checks that the copy of the review content matches its manifest. It
+  only reads the repository under review; the two files it writes go to the
+  output directory the job gives it.
+
+inputs:
+  repository-path:
+    description: Directory of the checkout of the repository under review.
+    required: true
+  copy-path:
+    description: Directory of the copy of the review content (review.md, default-set.json and source.json).
+    required: true
+  base-sha:
+    description: Base commit of the pull request.
+    required: true
+  head-sha:
+    description: Head commit of the pull request.
+    required: true
+  output-path:
+    description: Directory, outside the repository under review, where the list and the diff are written.
+    required: true
+
+outputs:
+  changed:
+    description: Number of changed files that are in the set.
+    value: ${{ steps.scope.outputs.changed }}
+  list:
+    description: Path of the file with one changed path of the set to a line. Set only when changed is above 0.
+    value: ${{ steps.scope.outputs.list }}
+  diff:
+    description: Path of the file that holds the diff for exactly those paths. Set only when changed is above 0.
+    value: ${{ steps.scope.outputs.diff }}
+
+runs:
+  using: composite
+  steps:
+    - name: Decide which changed files are in the set
+      id: scope
+      shell: bash
+      env:
+        # Context values are assigned to env vars before shell use to prevent
+        # expression injection.
+        ACTION_PATH: ${{ github.action_path }}
+        REPOSITORY_DIR: ${{ inputs.repository-path }}
+        COPY_DIR: ${{ inputs.copy-path }}
+        BASE_SHA: ${{ inputs.base-sha }}
+        HEAD_SHA: ${{ inputs.head-sha }}
+        OUTPUT_DIR: ${{ inputs.output-path }}
+      run: node "$ACTION_PATH/agent-review-scope.mjs"
