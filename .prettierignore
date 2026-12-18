@@ -12,5 +12,8 @@ pnpm-lock.yaml
 .github/workflows/security-build.yml
 Support/
 
+# Copy of the agent review content; it must stay the bytes of its source
+.github/agent-review/
+
 # Release-conformance fixtures include deliberately unusual or broken YAML
 packages/release-conformance/test/fixtures/

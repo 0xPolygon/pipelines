@@ -8,6 +8,12 @@ import { describe, it } from 'node:test';
 
 import { main } from './agent-review-scope.mjs';
 
+// The copy and the settings file that this repository commits, read from the
+// working tree so the tests below check the real files.
+const REPOSITORY_ROOT = join(import.meta.dirname, '..', '..', '..');
+const COMMITTED_COPY = join(REPOSITORY_ROOT, '.github', 'agent-review');
+const committed = (path) => readFileSync(join(REPOSITORY_ROOT, path), 'utf8');
+
 const NONE =
   'No file that agents interpret changed in this pull request. The agent review has nothing to do.';
 const MANIFEST =
@@ -360,5 +366,30 @@ describe('agent review scope', () => {
     assert.match(diff, /^-bye$/m);
     assert.doesNotMatch(diff, /src\/a\.ts/);
     assert.doesNotMatch(diff, /two/);
+  });
+
+  describe('the copy committed in this repository', () => {
+    check('passes the manifest check of the script', () => {
+      const repo = makeRepo({ base: { 'BYLAWS.md': 'a\n' }, head: { 'BYLAWS.md': 'b\n' } });
+      const result = run({ repo, copy: COMMITTED_COPY });
+      assert.equal(result.code, 0);
+      assert.notEqual(result.out, MANIFEST);
+      assert.equal(result.outputs.changed, '1');
+    });
+
+    check('puts a change to the copy itself into the set, through the settings file', () => {
+      const review = '.github/agent-review/review.md';
+      const settings = '.daystrom/agent-review.json';
+      const repo = makeRepo({
+        base: { [settings]: committed(settings), [review]: 'a\n' },
+        head: { [review]: 'b\n' }
+      });
+      const result = run({ repo, copy: COMMITTED_COPY });
+      assert.equal(result.outputs.changed, '1');
+      assert.deepEqual(listOf(result), [review]);
+
+      const without = makeRepo({ base: { [review]: 'a\n' }, head: { [review]: 'b\n' } });
+      assert.equal(run({ repo: without, copy: COMMITTED_COPY }).outputs.changed, '0');
+    });
   });
 });
