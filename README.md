@@ -719,8 +719,7 @@ instruction to it.
 The workflow has no condition on who opened the pull request. A pull request
 that a bot opened is reviewed when the secret reaches it. When the secret does
 not reach it and it changes a file that agents interpret, it fails with the
-message above. After the review step, a step
-writes the number of permission denials to the job summary.
+message above.
 
 The CodeQL warnings `actions/untrusted-checkout`, on the two checkouts, and
 `actions/unpinned-tag`, on a trigger's `@main` call, are expected for this
@@ -729,9 +728,16 @@ is `pull_request` and never a privileged pull request trigger, the job's token
 holds only `contents: read` and `pull-requests: write`, and the `@main` call
 is deliberate.
 
-Two notes on the review step:
+Four notes on the review step:
 
-- The base action installs Claude Code at run time.
+- The base action installs Claude Code at run time. It fetches three things
+  at run time: Bun, its own dependencies, which it installs with
+  `bun install`, and the Claude Code install script, which it downloads from
+  `claude.ai` and pipes to `bash`.
+- The model pinned in the workflow is the model that writes the review. The
+  job's log can show other models that Claude Code calls itself.
+- In the log of each run, the base action's line `permission_denials_count`
+  gives the number of tool calls that were refused.
 - Setting `ACTIONS_STEP_DEBUG` to `true` makes the step print the model's full
   output in the job log, which on a public repository is public.
 

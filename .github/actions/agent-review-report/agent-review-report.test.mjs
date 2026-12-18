@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { main } from './agent-review-report.mjs';
 
@@ -25,11 +27,13 @@ let apiUrl;
 let requests;
 let comments;
 let userStatus;
+let postStatus;
 
 beforeEach(async () => {
   requests = [];
   comments = [];
   userStatus = 403;
+  postStatus = 201;
   server = createServer((request, response) => {
     let body = '';
     request.on('data', (chunk) => (body += chunk));
@@ -51,7 +55,7 @@ beforeEach(async () => {
       } else if (request.method === 'GET' && path === '/repos/o/r/issues/7/comments') {
         send(200, comments);
       } else if (request.method === 'POST' && path === '/repos/o/r/issues/7/comments') {
-        send(201, { id: 900, body: parsed.body, user: { login: BOT } });
+        send(postStatus, { id: 900, body: parsed.body, user: { login: BOT } });
       } else if (request.method === 'PATCH' && path.startsWith('/repos/o/r/issues/comments/')) {
         send(200, { id: Number(path.split('/').pop()), body: parsed.body });
       } else {
@@ -110,6 +114,39 @@ describe('agent review report', { timeout: 30000 }, () => {
     assert.equal(out, FAIL);
     assert.equal(writes().length, 1);
     assert.equal(writes()[0].method, 'POST');
+  });
+
+  it('fails the check and prints neither the token nor the review when GitHub refuses the comment', async () => {
+    postStatus = 403;
+    const review =
+      'Verdict: pass\n\nFinding: the quoted text is secret-sauce-1\nFinding: and secret-sauce-2\n';
+    const executionFile = join(mkdtempSync(join(tmpdir(), 'report-')), 'execution.json');
+    writeFileSync(executionFile, JSON.stringify(withResult(review)));
+    const script = fileURLToPath(new URL('./agent-review-report.mjs', import.meta.url));
+    const { code, out } = await new Promise((done) => {
+      execFile(
+        process.execPath,
+        [script],
+        {
+          env: {
+            EXECUTION_FILE: executionFile,
+            REPOSITORY: 'o/r',
+            PULL_REQUEST_NUMBER: '7',
+            HEAD_SHA: HEAD,
+            GITHUB_TOKEN: TOKEN,
+            GITHUB_API_URL: apiUrl
+          }
+        },
+        (error, stdout, stderr) => done({ code: error?.code ?? 0, out: `${stdout}\n${stderr}` })
+      );
+    });
+    assert.notEqual(code, 0);
+    assert.equal(writes().length, 1);
+    assert.equal(writes()[0].method, 'POST');
+    assert.equal(out.includes(TOKEN), false);
+    for (const line of review.split('\n')) {
+      if (line.trim() !== '' && line !== 'Verdict: pass') assert.equal(out.includes(line), false);
+    }
   });
 
   it('changes the comment that this account wrote before, and adds none', async () => {

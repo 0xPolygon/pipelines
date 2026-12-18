@@ -82,11 +82,12 @@ jobs:
           echo '::error::The agent review cannot run: the secret CLAUDE_API_KEY did not reach this pull request. A file that agents interpret changed, so this check fails. Either the secret is not set for this repository, or the pull request comes from a fork.'
           exit 1
 
-      # The instructions reach the model as its prompt, written outside the
-      # workspace, so that the model's tools have no path to the review content
-      # or to this file. The settings of the review step allow reads under
-      # `target` and `agent-review-input`; they deny `.pipelines` and every path
-      # outside the working directory.
+      # The instructions reach the model as its prompt. The prompt file is
+      # written under runner.temp, outside the working directory, and the
+      # settings deny `.pipelines`. When the repository under review is this one,
+      # `target` holds its own copy of the review content. The settings of the
+      # review step allow reads under `target` and `agent-review-input`; they
+      # deny `.pipelines` and every path outside the working directory.
       - name: Write the prompt file
         id: prompt
         if: ${{ steps.scope.outputs.changed != '0' && env.HAS_CLAUDE_API_KEY == 'true' }}
@@ -141,20 +142,6 @@ jobs:
                 ]
               }
             }
-
-      # Writes the number of permission refusals to the job log and the job
-      # summary, the count only, so that a run shows whether the model reached
-      # for a path the settings deny. It holds no secret and cannot fail the job.
-      - name: Count the permission denials
-        id: denials
-        if: ${{ !cancelled() && steps.review.outcome != 'skipped' }}
-        continue-on-error: true
-        env:
-          EXECUTION_FILE: ${{ steps.review.outputs.execution_file }}
-        run: |
-          count="$(jq -r '[.[] | select(.type == "result")] | .[0] | if (.permission_denials | type) == "array" then (.permission_denials | length) else "unknown" end' "$EXECUTION_FILE" 2>/dev/null)" || count=unknown
-          echo "permission denials: $count"
-          echo "permission denials: $count" >> "$GITHUB_STEP_SUMMARY"
 
       # Runs when the review step ran, also when it failed, so that a run with
       # no review fails with this action's sentence and never succeeds.
