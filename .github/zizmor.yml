@@ -1,0 +1,6 @@
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        '0xPolygon/pipelines/.github/workflows/apps-agent-review.yml': ref-pin
+        '*': hash-pin
