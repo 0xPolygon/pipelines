@@ -283,6 +283,7 @@ export function main({
           '--no-renames',
           '--no-ext-diff',
           '--no-textconv',
+          '--text',
           '--no-color',
           `${base}...${head}`,
           '--',
