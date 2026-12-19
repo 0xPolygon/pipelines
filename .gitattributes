@@ -2,3 +2,6 @@
 .github/actions/slack-notify/dist/** -diff linguist-generated=true
 .github/actions/upsert-changeset-comment/dist/** -diff linguist-generated=true
 .github/actions/release-conformance/dist/** -diff linguist-generated=true
+
+# The copy of the agent review content must stay the bytes of its source
+.github/agent-review/** linguist-generated=true

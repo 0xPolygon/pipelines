@@ -174,6 +174,20 @@ the same commit as any change to the workflow or its trigger. The guard in
 `.github/actions/static-deploy-guard/` decides which ref may deploy where; its tests are the
 specification.
 
+## Agent review: the generated copy and the trigger
+
+- **Never edit a file under `.github/agent-review/`.** Those files are a
+  generated copy whose source is the Daystrom plugin, and a release of Daystrom
+  proposes each new copy as a pull request here. `source.json` there holds the
+  SHA-256 of the other two files, and `apps-agent-review.yml` fails when the
+  copy does not match it.
+- **`apps-agent-review-trigger.yml` is the one trigger here that calls its
+  workflow at `@main` and not by a local path. Never change it to a local
+  path.** The reason: a pull request that proposes a new copy must be reviewed
+  by the copy on `main`, not by the copy that it proposes.
+  `scripts/test-agent-review-workflow.sh` fails when the trigger differs by one
+  byte, its comment lines included, from the text that the script holds.
+
 ## Adding a new custom action
 
 1. Create `packages/<name>/` with `src/index.ts`, `package.json` (declare runtime deps here),

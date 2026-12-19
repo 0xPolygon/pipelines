@@ -9,6 +9,7 @@ export default markdownlint({
     '**/CHANGELOG.md',
     'SECURITY.md',
     '.github/PULL_REQUEST_TEMPLATE.md',
-    'Support/**'
+    'Support/**',
+    '.github/agent-review/**'
   ]
 });
