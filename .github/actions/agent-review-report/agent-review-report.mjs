@@ -17,10 +17,11 @@
 // sentence in its place and the check fails. The match is made on the text as it
 // is and on a normalised copy of it, so a token that is escaped, written as HTML
 // entities or wrapped over lines is found too; this stops accidental and escaped
-// quoting, not a model that is steered to hide a key. An @ that does not follow
-// a letter, a digit or an underscore is followed by a zero-width space so that
-// the text cannot notify anyone; and the body is cut below the size that GitHub
-// refuses, so a long review still gets its comment.
+// quoting, not a model that is steered to hide a key. The log names the pattern
+// that matched and nothing else: the log of a public repository is public. An @
+// that does not follow a letter or a digit is followed by a zero-width space so
+// that the text cannot notify anyone; and the body is cut below the size that
+// GitHub refuses, so a long review still gets its comment.
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -28,14 +29,14 @@ import { fileURLToPath } from 'node:url';
 
 const MARKER = '<!-- agent-review -->';
 const NO_VERDICT =
-  'The agent review did not end with a verdict line, so this check fails. Run the job again.';
+  'The agent review did not begin with a verdict line, so this check fails. Run the job again.';
 const PASS =
   "The agent review's verdict is pass. Its findings, if any, are in the comment on the pull request.";
 const FAIL =
   "The agent review's verdict is fail. Its findings are in the comment on the pull request. The review recommends; a person decides the disposition of each finding.";
 
 const WITHHELD =
-  'The review was withheld: its text matched a credential pattern. Rerun the review; if it is withheld again, read the job log and review the change by hand.';
+  'The review was withheld: its text matched a credential pattern. Rerun the review; if it is withheld again, read the job log, which names the pattern that matched, and review the change by hand.';
 const TRUNCATED = '\n\n[The review was cut here: it was longer than a comment may be.]';
 // GitHub refuses a comment body of more than 65536 characters. The cap is well
 // below that, and it counts the whole body: the marker and header lines too.
@@ -46,15 +47,17 @@ const ZERO_WIDTH_SPACE = '\u200B';
 // key id and a private key block. A secret's name is not one: an ordinary
 // review of a workflow quotes GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}, and
 // withholding it would fail the check for no leak. Each prefix needs a body of
-// at least 20 characters, so that prose about a prefix is not a match.
+// at least 20 characters, so that prose about a prefix is not a match, and a
+// prefix counts only at the start of a word, so that an identifier that merely
+// contains one is not a match. The name is what the log shows of a match.
 const CREDENTIAL_PATTERNS = [
-  /sk-ant-[A-Za-z0-9_-]{20,}/,
-  /gh[pousr]_[A-Za-z0-9_-]{20,}/,
-  /github_pat_[A-Za-z0-9_-]{20,}/,
-  /AKIA[A-Za-z0-9]{16}/,
+  { name: 'anthropic-key', pattern: /(?<![A-Za-z0-9])sk-ant-[A-Za-z0-9_-]{20,}/ },
+  { name: 'github-token', pattern: /(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9_-]{20,}/ },
+  { name: 'github-pat', pattern: /(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_-]{20,}/ },
+  { name: 'aws-access-key-id', pattern: /(?<![A-Za-z0-9])AKIA[A-Za-z0-9]{16}/ },
   // The space before KEY is optional so that the normalised copy, which joins
   // a header that is wrapped between PRIVATE and KEY, matches too.
-  /-----BEGIN[A-Z ]*PRIVATE ?KEY/
+  { name: 'private-key', pattern: /-----BEGIN[A-Z ]*PRIVATE ?KEY/ }
 ];
 
 const NAMED_ENTITIES = new Map([
@@ -89,9 +92,13 @@ const readReview = (file) => {
   }
 };
 
-// The first line that is not blank, when it is exactly a verdict line.
+// The first line that is not blank, when it is exactly a verdict line. A review
+// with \r\n line breaks leaves a \r at the end of that line, which is not read.
 const readVerdict = (review) => {
-  const first = review.split('\n').find((line) => line.trim() !== '');
+  const first = review
+    .split('\n')
+    .find((line) => line.trim() !== '')
+    ?.replace(/\r$/, '');
   if (first === 'Verdict: pass') return 'pass';
   if (first === 'Verdict: fail') return 'fail';
   return null;
@@ -129,16 +136,21 @@ const joinLines = (text) => {
 // entities and joined wrapped lines: no backslash, no line break.
 const normalise = (text) => joinLines(decodeEntities(text).replace(/\\/g, ''));
 
-const looksLikeCredential = (text) => {
+// The name of the first pattern that matches the text as it is or its normalised
+// copy, or null. Only the name leaves this function: nothing of the text does.
+const findCredential = (text) => {
   const normalised = normalise(text);
-  return CREDENTIAL_PATTERNS.some((pattern) => pattern.test(text) || pattern.test(normalised));
+  const found = CREDENTIAL_PATTERNS.find(
+    ({ pattern }) => pattern.test(text) || pattern.test(normalised)
+  );
+  return found === undefined ? null : found.name;
 };
 
-// An @ can name an account unless a letter, a digit or an underscore comes just
-// before it, so every @ is changed but one in a word, as in owner/action@abc123
-// or a@b.example. That includes one at the start of the text or inside markup,
-// as in **@user** and *@user*.
-const neutraliseMentions = (text) => text.replace(/(?<![A-Za-z0-9_])@/g, `@${ZERO_WIDTH_SPACE}`);
+// An @ can name an account unless a letter or a digit comes just before it, so
+// every @ is changed but one in a word, as in owner/action@abc123 or
+// a@b.example. That includes one at the start of the text, after an underscore
+// and inside markup, as in _@user_, **@user** and *@user*.
+const neutraliseMentions = (text) => text.replace(/(?<![A-Za-z0-9])@/g, `@${ZERO_WIDTH_SPACE}`);
 
 const capBody = (body) => {
   if (body.length <= MAX_BODY_LENGTH) return body;
@@ -162,10 +174,11 @@ const makeClient = ({ apiUrl, token, fetchImpl }) => {
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
     });
-  // Only the status is reported: an answer's text can quote what was sent.
-  const succeeded = async (response) => {
+  // Only the status is reported: an answer's text can quote what was sent, and
+  // the error of a parser that is given text that is not JSON quotes some of it.
+  const succeeded = (response) => {
     if (!response.ok) throw new Error(`GitHub answered ${response.status}`);
-    return response.json();
+    return response;
   };
   return { send, succeeded };
 };
@@ -183,9 +196,10 @@ const readOwnAccount = async ({ send }) => {
 // and a pull request's author must not be able to take over the review comment.
 const findOwnComment = async ({ client, issuePath, account }) => {
   for (let page = 1; ; page++) {
-    const items = await client.succeeded(
+    const answer = client.succeeded(
       await client.send('GET', `${issuePath}/comments?per_page=${PAGE_SIZE}&page=${page}`)
     );
+    const items = await answer.json();
     const own = items.find(
       (comment) =>
         comment?.user?.login === account &&
@@ -212,22 +226,24 @@ export async function main({ env = process.env, fetchImpl = fetch, log = console
   });
   const repository = (env.REPOSITORY ?? '').split('/').map(encodeURIComponent).join('/');
   const issuePath = `/repos/${repository}/issues/${encodeURIComponent(env.PULL_REQUEST_NUMBER ?? '')}`;
-  const withheld = looksLikeCredential(review);
+  const matched = findCredential(review);
+  const withheld = matched !== null;
   const text = withheld ? WITHHELD : neutraliseMentions(review);
   const body = capBody(`${MARKER}\nReviewed at: ${env.HEAD_SHA}\n${text}`);
 
   const account = await readOwnAccount(client);
   const existing = await findOwnComment({ client, issuePath, account });
   if (existing) {
-    await client.succeeded(
+    client.succeeded(
       await client.send('PATCH', `/repos/${repository}/issues/comments/${existing.id}`, { body })
     );
   } else {
-    await client.succeeded(await client.send('POST', `${issuePath}/comments`, { body }));
+    client.succeeded(await client.send('POST', `${issuePath}/comments`, { body }));
   }
 
   if (withheld) {
     log(WITHHELD);
+    log(`matched pattern: ${matched}`);
     return 1;
   }
   log(verdict === 'pass' ? PASS : FAIL);

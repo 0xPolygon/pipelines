@@ -752,30 +752,36 @@ for three things that the script does:
 - **Withholding.** A review whose text matches a credential pattern is
   withheld whole, not edited: the comment carries one fixed sentence in its
   place, which says to rerun the review and, if it is withheld again, to read
-  the job log and review the change by hand, and the check fails whatever the
-  verdict. The patterns match the values of credentials, never their names: an
+  the job log, which names the pattern that matched, and review the change by
+  hand, and the check fails whatever the verdict. The job log names the
+  pattern that matched (for example `matched pattern: github-token`) and
+  prints nothing of the review; the name is in no comment.
+
+  The patterns match the values of credentials, never their names: an
   Anthropic key (`sk-ant-`), a GitHub token (`ghp_`, `gho_`, `ghu_`, `ghs_`,
   `ghr_` or `github_pat_`), each followed by at least 20 characters of letters,
   digits, `_` and `-`; an AWS access key id (`AKIA` and 16 characters); and a
-  private key block header. A review that quotes
-  `GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}` or the name of any other secret
-  is posted. The text is matched as it is and as a normalised copy that has its
-  backslashes removed, its HTML entities decoded (numeric ones, and `&amp;`,
-  `&lt;`, `&gt;`, `&quot;`, `&apos;` and `&lowbar;`) and each line break removed
-  together with the white space around it, so a token that is escaped, written as
-  entities or wrapped over lines is found too. Spaces within a line are kept, so
+  private key block header. A prefix counts only at the start of a word: no
+  letter or digit comes just before it, so an identifier that merely contains
+  one, such as `weighs_in_the_balance_of_everything`, is posted. A review that
+  quotes `GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}` or the name of any other
+  secret is posted. The text is matched as it is and as a normalised copy that
+  has its backslashes removed, its HTML entities decoded (numeric ones, and the
+  named ones listed under the known limits below) and each line break removed
+  together with the white space around it, so a token that is escaped, written
+  as entities or wrapped over lines is found too. Spaces within a line are kept, so
   a sentence such as "ghp_ marks a GitHub token" is not read as a token, and a
   private key header wrapped between `PRIVATE` and `KEY` is found. The filter
   stops accidental and escaped quoting; it does not stop a model that is steered
   to hide a key, for instance by spacing a token out inside a line.
 - **Mentions.** An `@` is followed by a zero-width space, so the text notifies
-  no one, unless a letter, a digit or an underscore comes just before it. This
-  covers an `@` at the start of the text, after whitespace or punctuation, and
-  inside markup, as in `**@user**` and `*@user*`; a name such as `@types/x` in
-  code is changed too and reads with an invisible space in it. An `@` that
-  follows a letter, a digit or an underscore, as in `owner/action@abc123` or
-  `a@b.example`, is left as it is: that is the one case that remains
-  unchanged, and GitHub does not read it as a mention.
+  no one, unless a letter or a digit comes just before it. This covers an `@`
+  at the start of the text, after whitespace or punctuation, after an
+  underscore and inside markup, as in `**@user**`, `*@user*`, `_@user_` and
+  `__@user__`; a name such as `@types/x` in code is changed too and reads with
+  an invisible space in it. An `@` that follows a letter or a digit, as in
+  `owner/action@abc123` or `a@b.example`, is left as it is: that is the one
+  case that remains unchanged.
 - **Length.** A body longer than 60000 characters, the header included, is cut
   and ends with a line that says so.
 
@@ -784,7 +790,22 @@ withheld: `Verdict: pass` passes the check and `Verdict: fail` fails it, and a
 withheld review fails it whatever its verdict. The review's instructions set
 the verdict to `fail` when at least one finding has the grade `blocker`, and to
 `pass` otherwise. When the review has no verdict line, no comment is posted, a
-comment from an earlier run stays as it was, and the check fails.
+comment from an earlier run stays as it was, and the check fails. A `\r` at the
+end of the verdict line, from `\r\n` line breaks, is not read.
+
+Known limits of the filter and the cap:
+
+- A line that ends in a bare prefix, followed by a line that starts with a
+  hyphenated word of 20 or more characters, is withheld: the lines are joined
+  and the word reads as the token.
+- AWS's documented example key id (`AKIA`, then `IOSFODNN7EXAMPLE`), a
+  `ghp_xxxx` placeholder of 20 or more characters and a private key header
+  quoted alone in prose are withheld. A pull request that holds one may fail on every run.
+- The entity decoder reads the numeric forms and these named ones: `amp`,
+  `lt`, `gt`, `quot`, `apos`, `lowbar`, `nbsp`, `NewLine` and `Tab`. A form
+  such as `&UnderBar;` is not decoded.
+- A token wrapped inside a blockquote or a list, where the continuation line
+  starts with `>` or a bullet, is not rejoined and is posted.
 
 The review recommends; a person decides the disposition of each finding.
 

@@ -1,8 +1,10 @@
 name: Agent review report
 description: >
   Posts the agent review as one comment on the pull request, replacing the
-  comment it posted before, and fails when the review's verdict is fail or the
-  review has no verdict line.
+  comment it posted before. The review may also be withheld: when its text
+  matches a credential pattern, the comment holds a fixed sentence in its place.
+  Fails when the review's verdict is fail, the review is withheld or the review
+  has no verdict line.
 
 inputs:
   execution-file:

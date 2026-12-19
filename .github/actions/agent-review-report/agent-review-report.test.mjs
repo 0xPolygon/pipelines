@@ -10,14 +10,14 @@ import { fileURLToPath } from 'node:url';
 import { main } from './agent-review-report.mjs';
 
 const NO_VERDICT =
-  'The agent review did not end with a verdict line, so this check fails. Run the job again.';
+  'The agent review did not begin with a verdict line, so this check fails. Run the job again.';
 const PASS =
   "The agent review's verdict is pass. Its findings, if any, are in the comment on the pull request.";
 const FAIL =
   "The agent review's verdict is fail. Its findings are in the comment on the pull request. The review recommends; a person decides the disposition of each finding.";
 
 const WITHHELD =
-  'The review was withheld: its text matched a credential pattern. Rerun the review; if it is withheld again, read the job log and review the change by hand.';
+  'The review was withheld: its text matched a credential pattern. Rerun the review; if it is withheld again, read the job log, which names the pattern that matched, and review the change by hand.';
 const TRUNCATED = '\n\n[The review was cut here: it was longer than a comment may be.]';
 // What GitHub refuses: a comment body of more than this many characters.
 const GITHUB_BODY_LIMIT = 65536;
@@ -25,8 +25,10 @@ const GITHUB_BODY_LIMIT = 65536;
 const BODY_CAP = 60000;
 
 const MARKER = '<!-- agent-review -->';
-const TOKEN = 'ghs_secret-token-value';
+const TOKEN = 'a-token-of-the-test';
 const HEAD = 'c'.repeat(40);
+// What the log says after the fixed sentence: the name of the pattern, nothing else.
+const withheldLog = (name) => `${WITHHELD}\nmatched pattern: ${name}`;
 const BOT = 'github-actions[bot]';
 
 // A local server that stands in for the GitHub API and records each request.
@@ -36,12 +38,14 @@ let requests;
 let comments;
 let userStatus;
 let postStatus;
+let writeAnswer;
 
 beforeEach(async () => {
   requests = [];
   comments = [];
   userStatus = 403;
   postStatus = 201;
+  writeAnswer = undefined;
   server = createServer((request, response) => {
     let body = '';
     // Without this a character split across two chunks becomes two U+FFFD.
@@ -56,6 +60,11 @@ beforeEach(async () => {
         body: parsed
       });
       const send = (status, payload) => {
+        if (writeAnswer !== undefined && request.method !== 'GET') {
+          response.writeHead(status, { 'Content-Type': 'text/plain' });
+          response.end(writeAnswer);
+          return;
+        }
         response.writeHead(status, { 'Content-Type': 'application/json' });
         response.end(JSON.stringify(payload));
       };
@@ -114,9 +123,6 @@ describe('agent review report', { timeout: 30000 }, () => {
     assert.equal(writes().length, 1);
     assert.equal(writes()[0].method, 'POST');
     assert.equal(writes()[0].authorization, `Bearer ${TOKEN}`);
-    const lines = writes()[0].body.body.split('\n');
-    assert.equal(lines[0], MARKER);
-    assert.equal(lines[1], `Reviewed at: ${HEAD}`);
     assert.equal(writes()[0].body.body, `${MARKER}\nReviewed at: ${HEAD}\n${review}`);
   });
 
@@ -224,26 +230,44 @@ describe('agent review report', { timeout: 30000 }, () => {
   const anthropicKey = ['sk', 'ant', 'api03'].join('-') + '-abcdefghijklmnopqrstuvwx';
   const githubToken = ['gh', 'p_'].join('') + 'a1B2c3D4e5F6g7H8i9J0k1L2';
   const credentials = [
-    ['an Anthropic key', anthropicKey],
-    ['a GitHub token', githubToken],
-    ['a GitHub fine-grained token', ['github', 'pat', '11ABCDEFG0abcdefghijkl'].join('_')],
-    ['an AWS access key id', ['AK', 'IA'].join('') + '1234567890ABCDEF'],
-    ['a private key block', ['-----BEGIN', 'RSA PRIVATE', 'KEY-----'].join(' ')]
+    ['an Anthropic key', anthropicKey, 'anthropic-key'],
+    ['a GitHub token', githubToken, 'github-token'],
+    [
+      'a GitHub fine-grained token',
+      ['github', 'pat', '11ABCDEFG0abcdefghijkl'].join('_'),
+      'github-pat'
+    ],
+    ['an AWS access key id', ['AK', 'IA'].join('') + '1234567890ABCDEF', 'aws-access-key-id'],
+    ['a private key block', ['-----BEGIN', 'RSA PRIVATE', 'KEY-----'].join(' '), 'private-key']
   ];
 
-  for (const [name, credential] of credentials) {
+  for (const [name, credential, patternName] of credentials) {
     it(`withholds a review that holds ${name}, posts a fixed sentence in its place and fails the check`, async () => {
       for (const verdict of ['pass', 'fail']) {
         requests = [];
         const review = `Verdict: ${verdict}\n\nFinding: the change prints ${credential} here.\n`;
         const { code, out } = await run(withResult(review));
         assert.equal(code, 1);
-        assert.equal(out, WITHHELD);
+        assert.equal(out, withheldLog(patternName));
         assert.equal(writes().length, 1);
         assert.equal(writes()[0].body.body, `${MARKER}\nReviewed at: ${HEAD}\n${WITHHELD}`);
       }
     });
   }
+
+  // The log of a public repository is public: it names the pattern and holds
+  // nothing of the review. The comment holds the fixed sentence and no name.
+  it('names the matched pattern in the log, and only the name, and not in the comment', async () => {
+    const review = `Verdict: pass\n\nFinding: unique-prose-marker prints ${anthropicKey} here.\n`;
+    const { out } = await run(withResult(review));
+    assert.equal(out, withheldLog('anthropic-key'));
+    assert.equal(out.includes('unique-prose-marker'), false);
+    assert.equal(out.includes(anthropicKey), false);
+    assert.equal(out.includes('Finding'), false);
+    const body = writes()[0].body.body;
+    assert.equal(body, `${MARKER}\nReviewed at: ${HEAD}\n${WITHHELD}`);
+    for (const [, , patternName] of credentials) assert.equal(body.includes(patternName), false);
+  });
 
   it('replaces the comment of an earlier run with the withheld sentence', async () => {
     comments = [
@@ -294,40 +318,58 @@ describe('agent review report', { timeout: 30000 }, () => {
   const hidden = [
     [
       'every hyphen and underscore escaped with a backslash',
-      ['sk', 'ant', 'api03', 'abcdefghijklmnopqrstuvwx'].join('\\-')
+      ['sk', 'ant', 'api03', 'abcdefghijklmnopqrstuvwx'].join('\\-'),
+      'anthropic-key'
     ],
-    ['a GitHub token with its underscores escaped', githubToken.replaceAll('_', '\\_')],
+    [
+      'a GitHub token with its underscores escaped',
+      githubToken.replaceAll('_', '\\_'),
+      'github-token'
+    ],
     [
       'hyphens written as decimal and hexadecimal entities',
-      ['sk', 'ant', 'api03'].join('&#45;') + '&#x2d;abcdefghijklmnopqrstuvwx'
+      ['sk', 'ant', 'api03'].join('&#45;') + '&#x2d;abcdefghijklmnopqrstuvwx',
+      'anthropic-key'
     ],
-    ['hyphens written as upper-case hexadecimal entities', anthropicKey.replaceAll('-', '&#X2D;')],
-    ['underscores written as a named entity', githubToken.replaceAll('_', '&lowbar;')],
+    [
+      'hyphens written as upper-case hexadecimal entities',
+      anthropicKey.replaceAll('-', '&#X2D;'),
+      'anthropic-key'
+    ],
+    [
+      'underscores written as a named entity',
+      githubToken.replaceAll('_', '&lowbar;'),
+      'github-token'
+    ],
     [
       'a token wrapped across a line break',
-      `${anthropicKey.slice(0, 20)}\n${anthropicKey.slice(20)}`
+      `${anthropicKey.slice(0, 20)}\n${anthropicKey.slice(20)}`,
+      'anthropic-key'
     ],
     [
       'a token wrapped with a space and a break',
-      `${githubToken.slice(0, 8)} \n  ${githubToken.slice(8)}`
+      `${githubToken.slice(0, 8)} \n  ${githubToken.slice(8)}`,
+      'github-token'
     ],
     [
       'a token wrapped with a carriage return and blank lines',
-      `${anthropicKey.slice(0, 12)}\r\n\r\n   ${anthropicKey.slice(12)}`
+      `${anthropicKey.slice(0, 12)}\r\n\r\n   ${anthropicKey.slice(12)}`,
+      'anthropic-key'
     ],
     [
       'a private key header wrapped between PRIVATE and KEY',
-      ['-----BEGIN', 'RSA PRIVATE\nKEY-----'].join(' ')
+      ['-----BEGIN', 'RSA PRIVATE\nKEY-----'].join(' '),
+      'private-key'
     ]
   ];
 
-  for (const [name, text] of hidden) {
+  for (const [name, text, patternName] of hidden) {
     it(`withholds a review that holds a token with ${name}`, async () => {
       const { code, out } = await run(
         withResult(`Verdict: pass\n\nThe change prints ${text} here.\n`)
       );
       assert.equal(code, 1);
-      assert.equal(out, WITHHELD);
+      assert.equal(out, withheldLog(patternName));
       assert.equal(writes()[0].body.body, `${MARKER}\nReviewed at: ${HEAD}\n${WITHHELD}`);
     });
   }
@@ -357,6 +399,94 @@ describe('agent review report', { timeout: 30000 }, () => {
     });
   }
 
+  // The size of the body is what makes a prefix a credential: one character
+  // fewer is posted and the exact size is withheld. Each string is built from
+  // fragments at run time.
+  const thresholds = [
+    ['sk-ant-', ['sk', 'ant', ''].join('-'), 20, 'anthropic-key'],
+    ['gh[pousr]_ (ghp_)', ['gh', 'p_'].join(''), 20, 'github-token'],
+    ['gh[pousr]_ (ghu_)', ['gh', 'u_'].join(''), 20, 'github-token'],
+    ['github_pat_', ['github', 'pat', ''].join('_'), 20, 'github-pat'],
+    ['AKIA', ['AK', 'IA'].join(''), 16, 'aws-access-key-id']
+  ];
+
+  for (const [name, prefix, size, patternName] of thresholds) {
+    it(`posts ${name} with a body of ${size - 1} characters and withholds one of ${size}`, async () => {
+      const shorter = `Verdict: pass\n\nThe change prints ${prefix}${'a'.repeat(size - 1)} here.\n`;
+      const first = await run(withResult(shorter));
+      assert.equal(first.code, 0);
+      assert.equal(first.out, PASS);
+      assert.equal(writes()[0].body.body, `${MARKER}\nReviewed at: ${HEAD}\n${shorter}`);
+
+      requests = [];
+      const exact = `Verdict: pass\n\nThe change prints ${prefix}${'a'.repeat(size)} here.\n`;
+      const second = await run(withResult(exact));
+      assert.equal(second.code, 1);
+      assert.equal(second.out, withheldLog(patternName));
+    });
+  }
+
+  // A prefix counts at the start of a word only: an identifier that contains
+  // one is not a credential, the same prefix after a space or a line break is.
+  describe('a prefix inside an identifier', () => {
+    const inside = 'weighs_in_the_balance_of_everything';
+    const token = ['gh', 'p_'].join('') + 'a'.repeat(20);
+
+    it('is posted as it is and passes', async () => {
+      assert.equal(inside.includes(['gh', 's_'].join('')), true);
+      const review = `Verdict: pass\n\nThe name ${inside} is long.\n`;
+      const { code, out } = await run(withResult(review));
+      assert.equal(code, 0);
+      assert.equal(out, PASS);
+      assert.equal(writes()[0].body.body, `${MARKER}\nReviewed at: ${HEAD}\n${review}`);
+    });
+
+    // Every prefix has its own boundary: a word of letters in front of a full
+    // size body is posted, whichever prefix it is.
+    for (const [name, prefix, size] of thresholds) {
+      it(`is posted when ${name} follows letters in a word and has a full body`, async () => {
+        const review = `Verdict: pass\n\nThe name word${prefix}${'a'.repeat(size)} is long.\n`;
+        const { code, out } = await run(withResult(review));
+        assert.equal(code, 0);
+        assert.equal(out, PASS);
+        assert.equal(writes()[0].body.body, `${MARKER}\nReviewed at: ${HEAD}\n${review}`);
+      });
+    }
+
+    for (const [name, text] of [
+      ['after a space', `The change prints ${token} here.`],
+      ['at the start of a line', `The change prints\n${token}\nhere.`]
+    ]) {
+      it(`is withheld when the same prefix comes ${name}`, async () => {
+        const { code, out } = await run(withResult(`Verdict: pass\n\n${text}\n`));
+        assert.equal(code, 1);
+        assert.equal(out, withheldLog('github-token'));
+      });
+    }
+  });
+
+  it('reads the verdict line of a review whose line breaks are \\r\\n', async () => {
+    const { code, out } = await run(withResult('Verdict: pass\r\n\r\nNothing to flag.\r\n'));
+    assert.equal(code, 0);
+    assert.equal(out, PASS);
+    assert.equal(writes().length, 1);
+  });
+
+  // A parser that is given text that is not JSON quotes a few characters of it
+  // in its error, so the answer to a write is not parsed: only its status counts.
+  for (const method of ['POST', 'PATCH']) {
+    it(`does not parse the answer to a ${method} as JSON, and reports only the status`, async () => {
+      writeAnswer = 'plain-answer-marker';
+      if (method === 'PATCH') {
+        comments = [{ id: 12, user: { login: BOT }, body: `${MARKER}\nold\n` }];
+      }
+      const { code, out } = await run(withResult('Verdict: pass\n'));
+      assert.equal(code, 0);
+      assert.equal(out, PASS);
+      assert.equal(writes()[0].method, method);
+    });
+  }
+
   it('follows an @ that starts a word with a zero-width space, so that the text notifies no one', async () => {
     const review =
       'Verdict: pass\n\n@someone, ask @octocat and (@org/team-name) or "@quoted"\n@line-start\n';
@@ -375,6 +505,19 @@ describe('agent review report', { timeout: 30000 }, () => {
       writes()[0].body.body,
       `${MARKER}\nReviewed at: ${HEAD}\n` +
         'Verdict: pass\n\nAsk **@\u200Buser** or *@\u200Buser* or ~@\u200Buser~ about it.\n'
+    );
+  });
+
+  it('follows an @ after an underscore with a zero-width space', async () => {
+    await run(
+      withResult(
+        'Verdict: pass\n\nAsk _@user_ or __@user__ about it, and pin owner/action@abc123.\n'
+      )
+    );
+    assert.equal(
+      writes()[0].body.body,
+      `${MARKER}\nReviewed at: ${HEAD}\n` +
+        'Verdict: pass\n\nAsk _@\u200Buser_ or __@\u200Buser__ about it, and pin owner/action@abc123.\n'
     );
   });
 
