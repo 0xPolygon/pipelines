@@ -746,20 +746,45 @@ Four notes on the review step:
 A script, not the model, posts the review as one comment on the pull request.
 On a later run it replaces the comment that it posted before. The comment
 begins with a hidden marker line; the line after it, `Reviewed at:`, names the
-head commit that was reviewed. The review follows, with three changes that the
-script makes to the model's text. Text that matches a credential pattern (an
-Anthropic key, a GitHub token, an AWS access key id, a private key block, or
-`ANTHROPIC_API_KEY=`, `GITHUB_TOKEN=` or `CLAUDE_API_KEY=`) is not posted: the
-comment says that the review was withheld, and the check fails. Each `@` is
-followed by a zero-width space, so the text notifies no one. A body longer than
-60000 characters, the header included, is cut and ends with a line that says so.
+head commit that was reviewed. The review follows as the model wrote it, except
+for three things that the script does:
 
-The check follows the first line of the review and nothing else of it:
-`Verdict: pass` passes the check and `Verdict: fail` fails it. The review's
-instructions set the verdict to `fail` when at least one finding has the grade
-`blocker`, and to `pass` otherwise. When the review has no verdict line, no
-comment is posted, a comment from an earlier run stays as it was, and the
-check fails.
+- **Withholding.** A review whose text matches a credential pattern is
+  withheld whole, not edited: the comment carries one fixed sentence in its
+  place, which says to rerun the review and, if it is withheld again, to read
+  the job log and review the change by hand, and the check fails whatever the
+  verdict. The patterns match the values of credentials, never their names: an
+  Anthropic key (`sk-ant-`), a GitHub token (`ghp_`, `gho_`, `ghu_`, `ghs_`,
+  `ghr_` or `github_pat_`), each followed by at least 20 characters of letters,
+  digits, `_` and `-`; an AWS access key id (`AKIA` and 16 characters); and a
+  private key block header. A review that quotes
+  `GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}` or the name of any other secret
+  is posted. The text is matched as it is and as a normalised copy that has its
+  backslashes removed, its HTML entities decoded (numeric ones, and `&amp;`,
+  `&lt;`, `&gt;`, `&quot;`, `&apos;` and `&lowbar;`) and each line break removed
+  together with the white space around it, so a token that is escaped, written as
+  entities or wrapped over lines is found too. Spaces within a line are kept, so
+  a sentence such as "ghp_ marks a GitHub token" is not read as a token, and a
+  private key header wrapped between `PRIVATE` and `KEY` is found. The filter
+  stops accidental and escaped quoting; it does not stop a model that is steered
+  to hide a key, for instance by spacing a token out inside a line.
+- **Mentions.** An `@` is followed by a zero-width space, so the text notifies
+  no one, unless a letter, a digit or an underscore comes just before it. This
+  covers an `@` at the start of the text, after whitespace or punctuation, and
+  inside markup, as in `**@user**` and `*@user*`; a name such as `@types/x` in
+  code is changed too and reads with an invisible space in it. An `@` that
+  follows a letter, a digit or an underscore, as in `owner/action@abc123` or
+  `a@b.example`, is left as it is: that is the one case that remains
+  unchanged, and GitHub does not read it as a mention.
+- **Length.** A body longer than 60000 characters, the header included, is cut
+  and ends with a line that says so.
+
+The check follows the first line of the review, except for a review that is
+withheld: `Verdict: pass` passes the check and `Verdict: fail` fails it, and a
+withheld review fails it whatever its verdict. The review's instructions set
+the verdict to `fail` when at least one finding has the grade `blocker`, and to
+`pass` otherwise. When the review has no verdict line, no comment is posted, a
+comment from an earlier run stays as it was, and the check fails.
 
 The review recommends; a person decides the disposition of each finding.
 
