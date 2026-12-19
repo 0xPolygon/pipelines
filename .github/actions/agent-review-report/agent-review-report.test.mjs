@@ -374,6 +374,54 @@ describe('agent review report', { timeout: 30000 }, () => {
     });
   }
 
+  // Joining lines puts the last character of a line directly before the next
+  // line, which would defeat the left boundary of a prefix. A token that starts a
+  // line and is visible only once escapes or entities are resolved is still found
+  // in the copy that keeps the line breaks.
+  describe('a token that starts a line after a line that ends in a letter', () => {
+    const body = 'a1B2c3D4e5F6g7H8i9J0k1L2';
+    const ghp = ['gh', 'p_'].join('');
+    const anthropicPrefix = ['sk', 'ant', ''].join('\\-');
+    const startsLine = [
+      [
+        'an escaped underscore after a paragraph break',
+        `The value is\n\n${['gh', 'p'].join('')}\\_${body}\n`,
+        'github-token'
+      ],
+      [
+        'an underscore written as an entity',
+        `The token\n${['gh', 'p'].join('')}&lowbar;${body}\n`,
+        'github-token'
+      ],
+      [
+        'escaped hyphens on the line after the verdict',
+        `Verdict: pass\n${anthropicPrefix}${body}\n`,
+        'anthropic-key'
+      ]
+    ];
+
+    for (const [name, text, patternName] of startsLine) {
+      it(`withholds ${name}`, async () => {
+        const review = text.startsWith('Verdict: pass') ? text : `Verdict: pass\n\n${text}`;
+        const { code, out } = await run(withResult(review));
+        assert.equal(code, 1);
+        assert.equal(out, withheldLog(patternName));
+        assert.equal(writes()[0].body.body, `${MARKER}\nReviewed at: ${HEAD}\n${WITHHELD}`);
+      });
+    }
+
+    // The known limit, pinned: wrapped over lines and starting a line after a
+    // letter, the token is whole only in the joined copy, where the letter before
+    // it defeats the boundary. The README lists it.
+    it('posts a token that is both wrapped and starts a line (known limit)', async () => {
+      const review = `Verdict: pass\n\nThe token\n${ghp}${body.slice(0, 8)}\n${body.slice(8)}\n`;
+      const { code, out } = await run(withResult(review));
+      assert.equal(code, 0);
+      assert.equal(out, PASS);
+      assert.equal(writes()[0].body.body, `${MARKER}\nReviewed at: ${HEAD}\n${review}`);
+    });
+  });
+
   it('posts ordinary prose that holds a prefix, whose words add up to less than a token', async () => {
     const review =
       'Verdict: pass\n\nThe prefix sk-ant-\nis only a prefix here. Likewise ghp_ is one,\nand github_pat_ is another. Escape a hyphen as \\- or write &#45; or &amp; in a table.\n';
@@ -475,7 +523,7 @@ describe('agent review report', { timeout: 30000 }, () => {
   // A parser that is given text that is not JSON quotes a few characters of it
   // in its error, so the answer to a write is not parsed: only its status counts.
   for (const method of ['POST', 'PATCH']) {
-    it(`does not parse the answer to a ${method} as JSON, and reports only the status`, async () => {
+    it(`does not parse the answer to a ${method} as JSON`, async () => {
       writeAnswer = 'plain-answer-marker';
       if (method === 'PATCH') {
         comments = [{ id: 12, user: { login: BOT }, body: `${MARKER}\nold\n` }];

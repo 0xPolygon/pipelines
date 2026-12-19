@@ -93,7 +93,7 @@ const readReview = (file) => {
 };
 
 // The first line that is not blank, when it is exactly a verdict line. A review
-// with \r\n line breaks leaves a \r at the end of that line, which is not read.
+// with \r\n line breaks leaves a \r at the end of that line, which is ignored.
 const readVerdict = (review) => {
   const first = review
     .split('\n')
@@ -132,16 +132,20 @@ const joinLines = (text) => {
     .join('');
 };
 
-// The text as a reader sees it once a renderer has dropped escapes, decoded
-// entities and joined wrapped lines: no backslash, no line break.
-const normalise = (text) => joinLines(decodeEntities(text).replace(/\\/g, ''));
+// The text as a reader sees it once a renderer has dropped escapes and decoded
+// entities. The line breaks stay, so a line start is a boundary for a prefix.
+const unescape = (text) => decodeEntities(text).replace(/\\/g, '');
 
-// The name of the first pattern that matches the text as it is or its normalised
-// copy, or null. Only the name leaves this function: nothing of the text does.
+// The name of the first pattern that matches the text as it is, with escapes and
+// entities resolved, or with the lines joined as well, or null. Joining puts the
+// last character of a line directly before the next line, so a token that starts
+// a line would fail a prefix's left boundary there: the copy that keeps the line
+// breaks is tested too. Only the name leaves this function: nothing of the text does.
 const findCredential = (text) => {
-  const normalised = normalise(text);
+  const resolved = unescape(text);
+  const joined = joinLines(resolved);
   const found = CREDENTIAL_PATTERNS.find(
-    ({ pattern }) => pattern.test(text) || pattern.test(normalised)
+    ({ pattern }) => pattern.test(text) || pattern.test(resolved) || pattern.test(joined)
   );
   return found === undefined ? null : found.name;
 };

@@ -765,11 +765,12 @@ for three things that the script does:
   letter or digit comes just before it, so an identifier that merely contains
   one, such as `weighs_in_the_balance_of_everything`, is posted. A review that
   quotes `GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}` or the name of any other
-  secret is posted. The text is matched as it is and as a normalised copy that
-  has its backslashes removed, its HTML entities decoded (numeric ones, and the
-  named ones listed under the known limits below) and each line break removed
-  together with the white space around it, so a token that is escaped, written
-  as entities or wrapped over lines is found too. Spaces within a line are kept, so
+  secret is posted. The text is matched as it is and as two normalised copies.
+  Both have their backslashes removed and their HTML entities decoded (numeric
+  ones, and the named ones listed under the known limits below). In one the line
+  breaks stay, so that a line start is a boundary; in the other each line break
+  is removed together with the white space around it. So a token that is
+  escaped, written as entities or wrapped over lines is found too. Spaces within a line are kept, so
   a sentence such as "ghp_ marks a GitHub token" is not read as a token, and a
   private key header wrapped between `PRIVATE` and `KEY` is found. The filter
   stops accidental and escaped quoting; it does not stop a model that is steered
@@ -791,7 +792,7 @@ withheld review fails it whatever its verdict. The review's instructions set
 the verdict to `fail` when at least one finding has the grade `blocker`, and to
 `pass` otherwise. When the review has no verdict line, no comment is posted, a
 comment from an earlier run stays as it was, and the check fails. A `\r` at the
-end of the verdict line, from `\r\n` line breaks, is not read.
+end of the verdict line, from `\r\n` line breaks, is ignored.
 
 Known limits of the filter and the cap:
 
@@ -806,6 +807,12 @@ Known limits of the filter and the cap:
   such as `&UnderBar;` is not decoded.
 - A token wrapped inside a blockquote or a list, where the continuation line
   starts with `>` or a bullet, is not rejoined and is posted.
+- A token that is wrapped over lines and also starts a line, after a line that
+  ends in a letter or a digit, is posted: it is whole only in the joined copy,
+  where that letter comes just before the prefix.
+- A token that directly follows a letter or a digit that an encoding left is
+  posted: a literal backslash and `n` in a quoted JSON string, `%3D`, or a
+  terminal colour code.
 
 The review recommends; a person decides the disposition of each finding.
 
