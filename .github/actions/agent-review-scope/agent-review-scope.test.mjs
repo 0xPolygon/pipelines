@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { main } from './agent-review-scope.mjs';
+import { git as scopeGit, main } from './agent-review-scope.mjs';
 
 // The copy and the settings file that this repository commits, read from the
 // working tree so the tests below check the real files.
@@ -122,13 +122,33 @@ const run = ({ repo, copy = makeCopy() }) => {
 
 const listOf = (result) => readFileSync(result.outputs.list, 'utf8').split('\n').filter(Boolean);
 
-const lock = (files) =>
+// A lock that records, for each path, the hash of the content it is given.
+const lock = (contents) =>
   JSON.stringify({
     lock: 1,
     daystrom: '1.0.0',
     runners: ['claude'],
-    layers: { core: { files: Object.fromEntries(files.map((f) => [f, sha256(f)])), skills: {} } }
+    layers: {
+      core: {
+        files: Object.fromEntries(Object.entries(contents).map(([f, text]) => [f, sha256(text)])),
+        skills: {}
+      }
+    }
   });
+
+// Runs fn with some environment variables set, and restores them after.
+const withEnv = (vars, fn) => {
+  const saved = Object.fromEntries(Object.keys(vars).map((name) => [name, process.env[name]]));
+  Object.assign(process.env, vars);
+  try {
+    return fn();
+  } finally {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+};
 
 describe('agent review scope', () => {
   check('counts nothing for a change to an ordinary source file, and writes no file', () => {
@@ -191,8 +211,8 @@ describe('agent review scope', () => {
         }
       });
       const result = run({ repo });
-      assert.equal(result.outputs.changed, '1');
-      assert.deepEqual(listOf(result), ['config/x.yml']);
+      assert.equal(result.outputs.changed, '2');
+      assert.deepEqual(listOf(result), ['.daystrom/agent-review.json', 'config/x.yml']);
     });
 
     check('a path that a pattern matches that the head removed and the base holds', () => {
@@ -207,8 +227,8 @@ describe('agent review scope', () => {
         }
       });
       const result = run({ repo });
-      assert.equal(result.outputs.changed, '1');
-      assert.deepEqual(listOf(result), ['config/x.yml']);
+      assert.equal(result.outputs.changed, '2');
+      assert.deepEqual(listOf(result), ['.daystrom/agent-review.json', 'config/x.yml']);
     });
 
     check('a pattern star stays in one directory and a double star crosses directories', () => {
@@ -252,24 +272,123 @@ describe('agent review scope', () => {
   );
 
   describe('the lock of the Kit', () => {
-    check('does not count a file that the lock at the base lists, and counts its neighbour', () => {
-      const dir = '.claude/skills/kit-skill';
+    const dir = '.claude/skills/kit-skill';
+    const lockPath = '.daystrom/kit/lock.json';
+
+    check(
+      'does not count a stamped file changed with its hash, lists the lock and a neighbour',
+      () => {
+        const repo = makeRepo({
+          base: {
+            [lockPath]: lock({ [`${dir}/SKILL.md`]: 'a\n', [`${dir}/ref.md`]: 'a\n' }),
+            [`${dir}/SKILL.md`]: 'a\n',
+            [`${dir}/ref.md`]: 'a\n',
+            [`${dir}/own.md`]: 'a\n'
+          },
+          head: {
+            [lockPath]: lock({ [`${dir}/SKILL.md`]: 'b\n', [`${dir}/ref.md`]: 'b\n' }),
+            [`${dir}/SKILL.md`]: 'b\n',
+            [`${dir}/ref.md`]: 'b\n',
+            [`${dir}/own.md`]: 'b\n'
+          }
+        });
+        const result = run({ repo });
+        assert.equal(result.outputs.changed, '2');
+        assert.deepEqual(listOf(result), [`${dir}/own.md`, lockPath]);
+      }
+    );
+
+    check('counts a stamped file edited while the lock keeps its old hash', () => {
       const repo = makeRepo({
         base: {
-          '.daystrom/kit/lock.json': lock([`${dir}/SKILL.md`, `${dir}/ref.md`]),
+          [lockPath]: lock({ [`${dir}/SKILL.md`]: 'a\n', [`${dir}/ref.md`]: 'a\n' }),
           [`${dir}/SKILL.md`]: 'a\n',
-          [`${dir}/ref.md`]: 'a\n',
-          [`${dir}/own.md`]: 'a\n'
+          [`${dir}/ref.md`]: 'a\n'
         },
-        head: {
-          [`${dir}/SKILL.md`]: 'b\n',
-          [`${dir}/ref.md`]: 'b\n',
-          [`${dir}/own.md`]: 'b\n'
-        }
+        head: { [`${dir}/SKILL.md`]: 'edited\n' }
       });
       const result = run({ repo });
       assert.equal(result.outputs.changed, '1');
-      assert.deepEqual(listOf(result), [`${dir}/own.md`]);
+      assert.deepEqual(listOf(result), [`${dir}/SKILL.md`]);
+    });
+
+    check('counts a change to the lock alone, and one to the settings file alone', () => {
+      const lockOnly = makeRepo({
+        base: { [lockPath]: lock({ 'other.md': 'a\n' }) },
+        head: { [lockPath]: lock({ 'other.md': 'b\n' }) }
+      });
+      assert.deepEqual(listOf(run({ repo: lockOnly })), [lockPath]);
+
+      const settings = '.daystrom/agent-review.json';
+      const settingsOnly = makeRepo({
+        base: { [settings]: JSON.stringify({ add: [] }) },
+        head: { [settings]: JSON.stringify({ add: [], note: 'changed' }) }
+      });
+      assert.deepEqual(listOf(run({ repo: settingsOnly })), [settings]);
+    });
+  });
+
+  describe('protection of the git calls', () => {
+    const diffOf = (repo) => {
+      const result = run({ repo });
+      return readFileSync(result.outputs.diff, 'utf8');
+    };
+    const changedRepo = () =>
+      makeRepo({ base: { 'BYLAWS.md': 'old\n' }, head: { 'BYLAWS.md': 'new\n' } });
+    const configFile = (text) => {
+      const path = join(mkdtempSync(join(tmpdir(), 'scope-config-')), 'config');
+      writeFileSync(path, text);
+      return path;
+    };
+
+    check('a diff is not changed by the global configuration of the runner', () => {
+      const repo = changedRepo();
+      const diff = withEnv({ GIT_CONFIG_GLOBAL: configFile('[diff]\n\tnoprefix = true\n') }, () =>
+        diffOf(repo)
+      );
+      assert.match(diff, /^--- a\/BYLAWS\.md$/m);
+      assert.match(diff, /^\+\+\+ b\/BYLAWS\.md$/m);
+    });
+
+    check('a diff is not changed by the system configuration', () => {
+      const repo = changedRepo();
+      const diff = withEnv(
+        { GIT_CONFIG_SYSTEM: configFile('[diff]\n\tnoprefix = true\n'), GIT_CONFIG_NOSYSTEM: '' },
+        () => diffOf(repo)
+      );
+      assert.match(diff, /^--- a\/BYLAWS\.md$/m);
+    });
+
+    check('a command that refreshes the index runs no program named by the repository', () => {
+      const repo = changedRepo();
+      const marker = join(repo.dir, '..', `fsmonitor-marker-${process.pid}-${Date.now()}`);
+      const hook = join(mkdtempSync(join(tmpdir(), 'scope-hook-')), 'fsmonitor.sh');
+      writeFileSync(hook, `#!/bin/sh\ntouch '${marker}'\nexit 1\n`, { mode: 0o755 });
+      git(repo.dir, 'config', 'core.fsmonitor', hook);
+      scopeGit(repo.dir, ['status', '--porcelain']);
+      assert.equal(existsSync(marker), false);
+    });
+
+    check('a command that makes a commit runs no hook of the repository', () => {
+      const repo = changedRepo();
+      const marker = join(repo.dir, '..', `hook-marker-${process.pid}-${Date.now()}`);
+      const hook = join(repo.dir, '.git', 'hooks', 'pre-commit');
+      mkdirSync(dirname(hook), { recursive: true });
+      writeFileSync(hook, `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+      scopeGit(repo.dir, [
+        '-c',
+        'user.name=t',
+        '-c',
+        'user.email=t@example.com',
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '--allow-empty',
+        '-q',
+        '-m',
+        'empty'
+      ]);
+      assert.equal(existsSync(marker), false);
     });
   });
 
