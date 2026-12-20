@@ -126,11 +126,12 @@ const runnersIn = ({
   // follows, each script once (which also ends a cycle).
   const seen = new Set<string>();
   const readScript = ({ ref, deeper }: { ref: ScriptRef; deeper: boolean }): void => {
-    for (const body of reader.lookup(ref).bodies) {
+    const { bodies, bodyDirs } = reader.lookup(ref);
+    for (const [index, body] of bodies.entries()) {
       const inner = read({ body, viaScript: ref.name, dirs: [] });
       if (!deeper || inner === undefined) continue;
       for (const next of inner.scripts) {
-        const nestedScript = nestedRef({ inner: next, outer: ref });
+        const nestedScript = nestedRef({ inner: next, outer: ref, bodyDir: bodyDirs[index] });
         const key = scriptKey(nestedScript);
         if (seen.has(key)) continue;
         seen.add(key);

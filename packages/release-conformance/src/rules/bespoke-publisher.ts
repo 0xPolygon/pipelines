@@ -340,9 +340,16 @@ const callsKnownPipelinesWorkflow = (job: JobModel): boolean =>
 
 const unresolvedNote = (info: JobScan | undefined): string => {
   const names = info?.unresolvedScripts ?? [];
-  return names.length === 0
-    ? ''
-    : ` It runs ${names.map((n) => `\`${n}\``).join(', ')}, which no package.json the check reads defines.`;
+  const unplaced = info?.unplacedScripts ?? [];
+  if (names.length === 0)
+    return unplaced.length === 0
+      ? ''
+      : ` ${unplaced.map(({ name, reason }) => `could not resolve ${name}: ${reason}`).join('; ')}.`;
+  const shown = names.map((n) => `\`${n}\``).join(', ');
+  const base = ` It runs ${shown}, which no package.json the check reads defines`;
+  return unplaced.length === 0
+    ? `${base}.`
+    : `${base}; ${unplaced.map(({ name, reason }) => `could not resolve ${name}: ${reason}`).join('; ')}.`;
 };
 
 const unclassifiedNotices = ({
