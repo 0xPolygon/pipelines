@@ -7,7 +7,7 @@
 # own workflow. Text checks strip comment lines before matching; structural
 # checks parse the files with the `yaml` devDependency.
 #
-# Usage: bash scripts/test-agent-review-workflow.sh [workflow-file [trigger-file]]
+# Usage: bash scripts/test-agent-review-workflow.sh [workflow-file [trigger-file [code-review-workflow-file [hashes-file]]]]
 # Requires: bash, grep, cmp, node, and the repo's devDependencies installed
 # (`pnpm install`), for the `yaml` parser.
 set -uo pipefail
@@ -15,6 +15,8 @@ set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORKFLOW="${1:-$REPO_ROOT/.github/workflows/apps-agent-review.yml}"
 TRIGGER="${2:-$REPO_ROOT/.github/workflows/apps-agent-review-trigger.yml}"
+CODE_REVIEW="${3:-$REPO_ROOT/.github/workflows/apps-claude-code-review.yml}"
+HASHES="${4:-$REPO_ROOT/.github/actions/claude-binaries/hashes.json}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -26,14 +28,14 @@ check() { # check DESCRIPTION CONDITION_EXIT_CODE [DETAIL]
   if [ "$2" -eq 0 ]; then pass "$1"; else fail "$1${3:+ ($3)}"; fi
 }
 
-for f in "$WORKFLOW" "$TRIGGER"; do
+for f in "$WORKFLOW" "$TRIGGER" "$CODE_REVIEW" "$HASHES"; do
   if [ ! -f "$f" ]; then
     fail "file exists ($f)"
     echo "Results: $PASS passed, $FAIL failed"
     exit 1
   fi
 done
-pass "workflow and trigger exist"
+pass "workflow, trigger, code review workflow and hashes file exist"
 
 # The trigger a consumer copies, byte for byte. A consumer changes nothing in
 # it, so any difference is a defect.
@@ -166,8 +168,8 @@ full_output="$(query "$WORKFLOW" 'out(reviewSteps.every((s) => String(s.with?.sh
 check "show_full_output is false" $? "got: $full_output"
 
 inputs="$(query "$WORKFLOW" 'out(reviewSteps.map((s) => Object.keys(s.with ?? {}).sort()))')"
-[ "$inputs" = '[["anthropic_api_key","claude_args","prompt_file","settings","show_full_output"]]' ]
-check "the review step's inputs are exactly the key, prompt_file, claude_args, settings and show_full_output (no plugin, marketplace, token or bot list)" $? "got: $inputs"
+[ "$inputs" = '[["anthropic_api_key","claude_args","path_to_bun_executable","path_to_claude_code_executable","prompt_file","settings","show_full_output"]]' ]
+check "the review step's inputs are exactly the key, prompt_file, claude_args, settings, show_full_output and the two executable paths (no plugin, marketplace, token or bot list)" $? "got: $inputs"
 
 # --- The prompt ---
 # The instructions reach the model as a prompt file outside the workspace: the
@@ -190,7 +192,7 @@ check "the prompt file is the review content, an empty line and the fixed task t
 # the scope action writes, so the model's readable directories hold only what
 # this workflow chose. The prompt step writes one file, the prompt file under
 # runner.temp.
-workspace="$(query "$WORKFLOW" 'const checkouts = steps.filter((s) => String(s.uses ?? "").startsWith("actions/checkout@")); const scopeSteps = steps.filter((s) => String(s.uses ?? "").endsWith("/agent-review-scope")); const runSteps = steps.filter((s) => "run" in s); const promptStep = steps.find((s) => s.id === "prompt"); const redirects = (s) => String(s.run).replace(/^\s*cat <<\x27TASK\x27\n[\s\S]*?^TASK\n/m, "").match(/>+/g)?.length ?? 0; const allowedUses = ["./.pipelines/.github/actions/agent-review-scope", "./.pipelines/.github/actions/agent-review-report"]; out({ checkouts: checkouts.length > 0 && checkouts.every((s) => ["target", ".pipelines"].includes(s.with?.path)), scopeOutput: scopeSteps.length === 1 && scopeSteps[0].with?.["output-path"] === "agent-review-input", promptFileUnderTemp: /^\$\{\{ runner\.temp \}\}\/[A-Za-z0-9._-]+$/.test(promptStep?.env?.PROMPT_FILE ?? ""), knownActionsOnly: steps.filter((s) => s.uses !== undefined).every((s) => s.uses.startsWith("actions/checkout@") || s.uses.startsWith("anthropics/claude-code-action/base-action@") || allowedUses.includes(s.uses)), runSteps: runSteps.map((s) => s.id ?? s.name).sort(), promptWritesOnlyItsFile: promptStep !== undefined && redirects(promptStep) === 1 && /^\}\s*>\s*"\$PROMPT_FILE"$/m.test(String(promptStep.run)), otherRunStepsWriteNothing: runSteps.filter((s) => s !== promptStep).every((s) => redirects(s) === 0 && !/\btee\b/.test(String(s.run))) })')"
+workspace="$(query "$WORKFLOW" 'const checkouts = steps.filter((s) => String(s.uses ?? "").startsWith("actions/checkout@")); const scopeSteps = steps.filter((s) => String(s.uses ?? "").endsWith("/agent-review-scope")); const runSteps = steps.filter((s) => "run" in s); const promptStep = steps.find((s) => s.id === "prompt"); const redirects = (s) => String(s.run).replace(/^\s*cat <<\x27TASK\x27\n[\s\S]*?^TASK\n/m, "").match(/>+/g)?.length ?? 0; const allowedUses = ["./.pipelines/.github/actions/agent-review-scope", "./.pipelines/.github/actions/agent-review-report", "./.pipelines/.github/actions/claude-binaries"]; out({ checkouts: checkouts.length > 0 && checkouts.every((s) => ["target", ".pipelines"].includes(s.with?.path)), scopeOutput: scopeSteps.length === 1 && scopeSteps[0].with?.["output-path"] === "agent-review-input", promptFileUnderTemp: /^\$\{\{ runner\.temp \}\}\/[A-Za-z0-9._-]+$/.test(promptStep?.env?.PROMPT_FILE ?? ""), knownActionsOnly: steps.filter((s) => s.uses !== undefined).every((s) => s.uses.startsWith("actions/checkout@") || s.uses.startsWith("anthropics/claude-code-action/base-action@") || allowedUses.includes(s.uses)), runSteps: runSteps.map((s) => s.id ?? s.name).sort(), promptWritesOnlyItsFile: promptStep !== undefined && redirects(promptStep) === 1 && /^\}\s*>\s*"\$PROMPT_FILE"$/m.test(String(promptStep.run)), otherRunStepsWriteNothing: runSteps.filter((s) => s !== promptStep).every((s) => redirects(s) === 0 && !/\btee\b/.test(String(s.run))) })')"
 [ "$workspace" = '{"checkouts":true,"scopeOutput":true,"promptFileUnderTemp":true,"knownActionsOnly":true,"runSteps":["Fail when the secret did not reach this pull request","prompt"],"promptWritesOnlyItsFile":true,"otherRunStepsWriteNothing":true}' ]
 check "the job's workspace holds only the checkouts at target and .pipelines and the directory agent-review-input; the only file a run step writes is the prompt file under runner.temp" $? "got: $workspace"
 
@@ -200,9 +202,9 @@ conds="$(query "$WORKFLOW" 'const changed = "steps.scope.outputs.changed != \x27
 check "every step after scope needs changed != 0; the credential step needs the secret not set; the prompt and review steps need it set; the report step runs unless cancelled, when the review step ran" $? "got: $conds"
 
 # --- Pins ---
-bad_pins="$(query "$WORKFLOW" 'const local = ["./.pipelines/.github/actions/agent-review-scope", "./.pipelines/.github/actions/agent-review-report"]; out(steps.map((s) => s.uses).filter((u) => u !== undefined).filter((u) => !local.includes(u) && !/^[^@\s]+@[0-9a-f]{40}$/.test(u)))')"
+bad_pins="$(query "$WORKFLOW" 'const local = ["./.pipelines/.github/actions/agent-review-scope", "./.pipelines/.github/actions/agent-review-report", "./.pipelines/.github/actions/claude-binaries"]; out(steps.map((s) => s.uses).filter((u) => u !== undefined).filter((u) => !local.includes(u) && !/^[^@\s]+@[0-9a-f]{40}$/.test(u)))')"
 [ "$bad_pins" = '[]' ]
-check "every step uses: is pinned to a 40-hex commit, but the two local actions" $? "got: $bad_pins"
+check "every step uses: is pinned to a 40-hex commit, but the three local actions" $? "got: $bad_pins"
 
 # --- The checkout is data ---
 # The repository under review sits in `target`, and its author controls every
@@ -213,6 +215,33 @@ check "every step uses: is pinned to a 40-hex commit, but the two local actions"
 executed="$(query "$WORKFLOW" 'import { posix } from "node:path"; const under = (p) => { const n = posix.normalize(String(p)); return n === "target" || n.startsWith("target/"); }; const interpreters = "node|nodejs|npm|npx|pnpm|pnpx|yarn|bun|bunx|deno|sh|bash|zsh|python[0-9.]*|source|eval|make|cd"; const commandPosition = /(^|[;&|(`]|\$\()\s*(\.\s+)?(\.\/)?target\//; const interpreterArgument = new RegExp("\\b(" + interpreters + ")\\b[^\\n]*[\\s=\x27\"(:](\\.\\/)?target(\\/|[\\s\x27\"]|$)"); const found = []; const defaultDirs = [w.defaults?.run?.["working-directory"], ...jobs.map((j) => j.defaults?.run?.["working-directory"])]; defaultDirs.filter((d) => d !== undefined && under(d)).forEach((d) => found.push("defaults working-directory: " + d)); steps.forEach((s) => { const id = s.name ?? s.id ?? s.uses ?? "(unnamed)"; if (typeof s.uses === "string" && under(s.uses)) found.push(id + ": uses " + s.uses); if (s["working-directory"] !== undefined && under(s["working-directory"])) found.push(id + ": working-directory " + s["working-directory"]); String(s.run ?? "").replace(/\\\n/g, " ").split("\n").filter((l) => !/^\s*#/.test(l)).forEach((l) => { if (commandPosition.test(l) || interpreterArgument.test(l)) found.push(id + ": run " + l.trim()); }); }); out(found)')"
 [ "$executed" = '[]' ]
 check "nothing from the reviewed repository's checkout (target) is executed: no run command, working directory or local action under target" $? "got: $executed"
+
+# --- Pinned binaries ---
+# The two workflows run one action commit, and the composite action downloads
+# the Bun and Claude Code versions that commit pins, checked against hashes
+# committed here. The review runs those files by path, so its own download is
+# skipped.
+pin_state="$(HASHES_FILE="$HASHES" AGENT_FILE="$WORKFLOW" CODE_FILE="$CODE_REVIEW" node --input-type=module -e '
+  import { readFileSync } from "node:fs";
+  import { parse } from "yaml";
+  const stepsOf = (file) => Object.values(parse(readFileSync(file, "utf8")).jobs ?? {}).flatMap((j) => j.steps ?? []);
+  const refs = (file) => stepsOf(file).map((s) => s.uses).filter((u) => typeof u === "string" && u.startsWith("anthropics/claude-code-action"));
+  const agent = refs(process.env.AGENT_FILE);
+  const code = refs(process.env.CODE_FILE);
+  const shas = [...agent, ...code].map((u) => u.split("@")[1] ?? "");
+  const expected = JSON.parse(readFileSync(process.env.HASHES_FILE, "utf8")).action?.sha;
+  console.log(JSON.stringify({ agentRefs: agent.length > 0, codeRefs: code.length > 0, allHex: shas.every((s) => /^[0-9a-f]{40}$/.test(s)), oneCommit: new Set(shas).size === 1, matchesHashes: typeof expected === "string" && shas.every((s) => s === expected) }));
+' 2>&1)"
+[ "$pin_state" = '{"agentRefs":true,"codeRefs":true,"allHex":true,"oneCommit":true,"matchesHashes":true}' ]
+check "P1: pinned binaries: every claude-code-action reference in both workflows names one 40-hex commit, the one in hashes.json" $? "got: $pin_state"
+
+agent_binaries="$(query "$WORKFLOW" 'const sparse = steps.filter((s) => String(s.uses ?? "").startsWith("actions/checkout@") && s.with?.path === ".pipelines").flatMap((s) => String(s.with["sparse-checkout"] ?? "").split("\n").map((l) => l.trim()).filter((l) => l !== "")); const bins = steps.filter((s) => s.id === "binaries"); const b = bins[0]; const review = reviewSteps[0]; out({ sparse: sparse.includes(".github/actions/claude-binaries"), one: bins.length === 1, local: b?.uses === "./.pipelines/.github/actions/claude-binaries", sameCondition: typeof b?.if === "string" && b.if === review?.if, bare: b !== undefined && !("with" in b) && !("env" in b), before: steps.indexOf(b) >= 0 && steps.indexOf(b) < steps.indexOf(review), bunInput: review?.with?.path_to_bun_executable === "${{ steps.binaries.outputs.bun_path }}", claudeInput: review?.with?.path_to_claude_code_executable === "${{ steps.binaries.outputs.claude_path }}" })')"
+[ "$agent_binaries" = '{"sparse":true,"one":true,"local":true,"sameCondition":true,"bare":true,"before":true,"bunInput":true,"claudeInput":true}' ]
+check "P2: pinned binaries: agent review: sparse checkout lists the action; the binaries step is local, bare, under the review step's condition and before it; the review step's two path inputs are the two outputs" $? "got: $agent_binaries"
+
+code_binaries="$(query "$CODE_REVIEW" 'const isCheckout = (s) => String(s.uses ?? "").startsWith("actions/checkout@"); const pipelinesAt = steps.findIndex((s) => isCheckout(s) && s.with?.path === ".pipelines"); const p = steps[pipelinesAt]; const repoAt = steps.findIndex((s) => isCheckout(s) && s.with?.path === undefined); const bins = steps.filter((s) => s.id === "binaries"); const b = bins[0]; const binAt = steps.indexOf(b); const actions = steps.filter((s) => String(s.uses ?? "").startsWith("anthropics/claude-code-action")); out({ pipelinesCheckout: pipelinesAt >= 0 && p.with?.repository === "${{ job.workflow_repository }}" && p.with?.ref === "${{ job.workflow_sha }}" && String(p.with?.["sparse-checkout"] ?? "").trim() === ".github/actions/claude-binaries" && String(p.with?.["persist-credentials"]) === "false", one: bins.length === 1, local: b?.uses === "./.pipelines/.github/actions/claude-binaries", bare: b !== undefined && !("if" in b) && !("with" in b) && !("env" in b), order: pipelinesAt >= 0 && pipelinesAt < binAt && repoAt > binAt, actionSteps: actions.length > 0, allInputs: actions.every((s) => s.with?.path_to_bun_executable === "${{ steps.binaries.outputs.bun_path }}" && s.with?.path_to_claude_code_executable === "${{ steps.binaries.outputs.claude_path }}") })')"
+[ "$code_binaries" = '{"pipelinesCheckout":true,"one":true,"local":true,"bare":true,"order":true,"actionSteps":true,"allInputs":true}' ]
+check "P3: pinned binaries: code review: the .pipelines checkout and the binaries step come before the repository checkout; every action step's two path inputs are the two outputs" $? "got: $code_binaries"
 
 # --- The trigger ---
 trigger_uses="$(query "$TRIGGER" 'const u = jobs.map((j) => j.uses); out(u.length > 0 && u.every((x) => typeof x === "string" && !x.startsWith("./") && x.endsWith("@main")))')"

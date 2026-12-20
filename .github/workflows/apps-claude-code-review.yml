@@ -81,6 +81,24 @@ jobs:
 
         You must end by running exactly one `gh pr review` command. Never dismiss a `CHANGES_REQUESTED` review — the only dismissal you ever perform is the stale-approval one in Step 1.
     steps:
+      # The pinned Bun and Claude Code executables come first, before the
+      # repository checkout. That checkout empties the workspace, so the
+      # reviewed tree holds nothing of ours, and the binaries survive it because
+      # the action writes them under runner.temp. The action steps below take
+      # these paths and skip their own run-time download.
+      - name: Check out the pinned binaries action
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .pipelines
+          sparse-checkout: .github/actions/claude-binaries
+          persist-credentials: false
+
+      - name: Download and verify Bun and Claude Code
+        id: binaries
+        uses: ./.pipelines/.github/actions/claude-binaries
+
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -94,6 +112,8 @@ jobs:
         with:
           anthropic_api_key: ${{ secrets.CLAUDE_API_KEY }}
           show_full_output: false
+          path_to_bun_executable: ${{ steps.binaries.outputs.bun_path }}
+          path_to_claude_code_executable: ${{ steps.binaries.outputs.claude_path }}
           # The action refuses non-human actors by default; allow claude[bot] so
           # PRs it authors still get reviewed.
           allowed_bots: claude
@@ -165,6 +185,8 @@ jobs:
         with:
           anthropic_api_key: ${{ secrets.CLAUDE_API_KEY }}
           github_token: ${{ steps.reviewer-token.outputs.token }}
+          path_to_bun_executable: ${{ steps.binaries.outputs.bun_path }}
+          path_to_claude_code_executable: ${{ steps.binaries.outputs.claude_path }}
           allowed_bots: claude
           claude_args: |
             --model claude-sonnet-5-5
@@ -182,6 +204,8 @@ jobs:
         uses: anthropics/claude-code-action@4845bacbb38b3c4b15d948f035349786f678e068 # v1.0.267
         with:
           anthropic_api_key: ${{ secrets.CLAUDE_API_KEY }}
+          path_to_bun_executable: ${{ steps.binaries.outputs.bun_path }}
+          path_to_claude_code_executable: ${{ steps.binaries.outputs.claude_path }}
           allowed_bots: claude
           claude_args: |
             --model claude-sonnet-5-5
