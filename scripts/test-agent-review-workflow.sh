@@ -204,6 +204,16 @@ bad_pins="$(query "$WORKFLOW" 'const local = ["./.pipelines/.github/actions/agen
 [ "$bad_pins" = '[]' ]
 check "every step uses: is pinned to a 40-hex commit, but the two local actions" $? "got: $bad_pins"
 
+# --- The checkout is data ---
+# The repository under review sits in `target`, and its author controls every
+# byte of it. Nothing in the job may run anything from it: no command that names
+# a path under target, no working directory under target, no local action from it.
+# The model reads it; no step executes it. The scope action takes `target` as an
+# input path, and its own code lives under `.pipelines`, so neither is flagged.
+executed="$(query "$WORKFLOW" 'import { posix } from "node:path"; const under = (p) => { const n = posix.normalize(String(p)); return n === "target" || n.startsWith("target/"); }; const interpreters = "node|nodejs|npm|npx|pnpm|pnpx|yarn|bun|bunx|deno|sh|bash|zsh|python[0-9.]*|source|eval|make|cd"; const commandPosition = /(^|[;&|(`]|\$\()\s*(\.\s+)?(\.\/)?target\//; const interpreterArgument = new RegExp("\\b(" + interpreters + ")\\b[^\\n]*[\\s=\x27\"(:](\\.\\/)?target(\\/|[\\s\x27\"]|$)"); const found = []; const defaultDirs = [w.defaults?.run?.["working-directory"], ...jobs.map((j) => j.defaults?.run?.["working-directory"])]; defaultDirs.filter((d) => d !== undefined && under(d)).forEach((d) => found.push("defaults working-directory: " + d)); steps.forEach((s) => { const id = s.name ?? s.id ?? s.uses ?? "(unnamed)"; if (typeof s.uses === "string" && under(s.uses)) found.push(id + ": uses " + s.uses); if (s["working-directory"] !== undefined && under(s["working-directory"])) found.push(id + ": working-directory " + s["working-directory"]); String(s.run ?? "").replace(/\\\n/g, " ").split("\n").filter((l) => !/^\s*#/.test(l)).forEach((l) => { if (commandPosition.test(l) || interpreterArgument.test(l)) found.push(id + ": run " + l.trim()); }); }); out(found)')"
+[ "$executed" = '[]' ]
+check "nothing from the reviewed repository's checkout (target) is executed: no run command, working directory or local action under target" $? "got: $executed"
+
 # --- The trigger ---
 trigger_uses="$(query "$TRIGGER" 'const u = jobs.map((j) => j.uses); out(u.length > 0 && u.every((x) => typeof x === "string" && !x.startsWith("./") && x.endsWith("@main")))')"
 [ "$trigger_uses" = 'true' ]
