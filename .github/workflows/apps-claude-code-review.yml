@@ -84,9 +84,9 @@ jobs:
       # The pinned Bun and Claude Code executables come first, before the
       # repository checkout. That checkout empties the workspace, so the
       # reviewed tree holds nothing of ours, and the binaries survive it because
-      # the action writes them under runner.temp. The action steps below take
+      # the script writes them under runner.temp. The action steps below take
       # these paths and skip their own run-time download.
-      - name: Check out the pinned binaries action
+      - name: Check out the verification script
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: ${{ job.workflow_repository }}

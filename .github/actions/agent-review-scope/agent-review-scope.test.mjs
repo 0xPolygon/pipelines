@@ -312,6 +312,59 @@ describe('agent review scope', () => {
       assert.deepEqual(listOf(result), [`${dir}/SKILL.md`]);
     });
 
+    check('counts a lock entry that the base does not have', () => {
+      const repo = makeRepo({
+        base: { [lockPath]: lock({ 'other.md': 'a\n' }), 'AGENTS.md': 'old\n' },
+        head: {
+          [lockPath]: lock({ 'other.md': 'a\n', 'AGENTS.md': 'new\n' }),
+          'AGENTS.md': 'new\n'
+        }
+      });
+      const result = run({ repo });
+      assert.equal(result.outputs.changed, '2');
+      assert.deepEqual(listOf(result), [lockPath, 'AGENTS.md']);
+    });
+
+    check('counts a file named in a lock that the pull request creates', () => {
+      const repo = makeRepo({
+        base: { 'AGENTS.md': 'old\n' },
+        head: { [lockPath]: lock({ 'AGENTS.md': 'new\n' }), 'AGENTS.md': 'new\n' }
+      });
+      const result = run({ repo });
+      assert.equal(result.outputs.changed, '2');
+      assert.deepEqual(listOf(result), [lockPath, 'AGENTS.md']);
+    });
+
+    check('counts a file that the lock records with two different hashes', () => {
+      const twoHashes = JSON.stringify({
+        lock: 1,
+        layers: {
+          first: { files: { 'AGENTS.md': sha256('other\n') } },
+          second: { files: { 'AGENTS.md': sha256('new\n') } }
+        }
+      });
+      const repo = makeRepo({
+        base: { [lockPath]: lock({ 'AGENTS.md': 'old\n' }), 'AGENTS.md': 'old\n' },
+        head: { [lockPath]: twoHashes, 'AGENTS.md': 'new\n' }
+      });
+      const result = run({ repo });
+      assert.deepEqual(listOf(result), [lockPath, 'AGENTS.md']);
+    });
+
+    check('lists a changed file when the lock cannot be read', () => {
+      const atHead = makeRepo({
+        base: { [lockPath]: lock({ 'AGENTS.md': 'old\n' }), 'AGENTS.md': 'old\n' },
+        head: { [lockPath]: 'not json', 'AGENTS.md': 'new\n' }
+      });
+      assert.deepEqual(listOf(run({ repo: atHead })), [lockPath, 'AGENTS.md']);
+
+      const atBase = makeRepo({
+        base: { [lockPath]: 'not json', 'AGENTS.md': 'old\n' },
+        head: { [lockPath]: lock({ 'AGENTS.md': 'new\n' }), 'AGENTS.md': 'new\n' }
+      });
+      assert.deepEqual(listOf(run({ repo: atBase })), [lockPath, 'AGENTS.md']);
+    });
+
     check('counts a change to the lock alone, and one to the settings file alone', () => {
       const lockOnly = makeRepo({
         base: { [lockPath]: lock({ 'other.md': 'a\n' }) },

@@ -154,14 +154,19 @@ const readLockedHashes = (repo, commit, files) => {
   return locked;
 };
 
-// A file is stamped only while its content is the one the lock records: a
-// listed path alone would let a pull request change a Kit file unseen.
-const readStampedPaths = (repo, commit, files) => {
+// A file is stamped only when the lock at the base already lists its path and
+// its content at the head is the one the lock at the head records. The base
+// lock decides which paths the Kit owns, so a lock that the pull request
+// creates, or an entry that it adds, stamps nothing: a pull request could
+// otherwise name any file that agents interpret in the lock and leave it out
+// of the review. The head lock only supplies the hash to compare with.
+const readStampedPaths = ({ repo, base, baseFiles, head, headFiles }) => {
   const stamped = new Set();
-  for (const [path, hash] of readLockedHashes(repo, commit, files)) {
-    if (typeof hash !== 'string' || !files.has(path)) continue;
+  const listedAtBase = readLockedHashes(repo, base, baseFiles);
+  for (const [path, hash] of readLockedHashes(repo, head, headFiles)) {
+    if (typeof hash !== 'string' || !headFiles.has(path) || !listedAtBase.has(path)) continue;
     const actual = createHash('sha256')
-      .update(readBlobBytes(repo, commit, path))
+      .update(readBlobBytes(repo, head, path))
       .digest('hex');
     if (actual === hash) stamped.add(path);
   }
@@ -248,9 +253,9 @@ export function main({
     .split('\0')
     .filter(Boolean);
 
-  // Read at the head: only changed paths are listed, and a changed file never
-  // matches the lock at the base.
-  const stamped = defaults.exceptStamped ? readStampedPaths(repo, head, headFiles) : new Set();
+  const stamped = defaults.exceptStamped
+    ? readStampedPaths({ repo, base, baseFiles, head, headFiles })
+    : new Set();
   const skillDirs = [...baseFiles, ...headFiles]
     .filter((path) => posix.basename(path) === 'SKILL.md')
     .map((path) => posix.dirname(path).replace(/^\.$/, ''));

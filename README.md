@@ -680,18 +680,21 @@ set:
 - a file whose path matches a pattern that the repository added.
 
 A repository that holds the Daystrom Kit has a file `.daystrom/kit/lock.json`,
-the Kit's lock, which records a SHA-256 for each file it lists. A file that the
-lock lists is not in the set, whatever else holds, but only while its content
-at the head of the pull request has the SHA-256 that the lock at the head
-records for it. A file whose content differs from that hash is treated as any
-other file, and so is a file that the lock records with two different hashes.
-A lock that cannot be read lists nothing. The lock and
+the Kit's lock, which records a SHA-256 for each file it lists. A file is left
+out of the set only when both of these hold: the lock at the base of the pull
+request already lists the path of the file, and the content of the file at the
+head has the SHA-256 that the lock at the head records for it. A file that
+fails either test is treated as any other file, and so is a file that the lock
+at the head records with two different hashes. A lock that cannot be read
+lists nothing. A lock that the pull request creates, and an entry that the
+pull request adds to the lock, leave nothing out. A file that a Kit update or
+a first install adds is therefore reviewed once. The lock and
 `.daystrom/agent-review.json` are always in the set, so a pull request that
-changes either one starts the review. Because the lock is read at the head,
-this is a known limit: a pull request that changes a file the lock lists and
-also writes that file's new hash into the lock leaves that file out of the
-set, though the change to the lock is in the set and is reviewed. In a
-repository without the lock, no file is left out this way.
+changes either one starts the review. This is the known limit: a pull request
+that changes a file the lock at the base already lists, and also writes that
+file's new hash into the lock, leaves that file out of the set, though the
+change to the lock is in the set and is reviewed. In a repository whose base
+has no lock, no file is left out this way.
 
 A repository adds paths with the file `.daystrom/agent-review.json`: an
 object whose key `add` is a list of patterns. Each pattern is matched against

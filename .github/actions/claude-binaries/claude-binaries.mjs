@@ -1,8 +1,8 @@
 // Downloads the two executables that the pinned claude-code-action would
 // otherwise fetch while it runs (Bun, and Claude Code through an install
-// script that serves the latest release, not the pinned one), checks each
-// against the SHA-256 committed in hashes.json, and only then makes them
-// available to the action through its path_to_bun_executable and
+// script that downloads and runs the latest release, not the pinned one),
+// checks each against the SHA-256 committed in hashes.json, and only then
+// makes them available to the action through its path_to_bun_executable and
 // path_to_claude_code_executable inputs. With those inputs set the action
 // downloads and installs nothing itself.
 //

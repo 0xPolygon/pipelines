@@ -121,6 +121,7 @@ describe('claude-binaries', () => {
       assert.equal(result.code, 1);
       assert.deepEqual(result.outputs, {});
       assert.equal(existsSync(join(result.installDir, 'bin')), false);
+      assert.equal(existsSync(join(result.installDir, 'download')), false);
       assert.deepEqual(result.logs, [
         `Hash mismatch for claude 2.0.0: expected ${wrong}, got ${sha256(CLAUDE_BYTES)}. Nothing was installed.`
       ]);
