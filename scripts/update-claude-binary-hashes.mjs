@@ -9,7 +9,7 @@
 // workflows pin. They live in three places (the base action, the full action
 // and an entrypoint), so the script fails unless each pin is found and the
 // readings of the same pin agree: a version the action does not itself use
-// would make the composite verify the wrong binary.
+// would make the verification step check the wrong binary.
 //
 // It executes nothing it fetches and downloads no binary. The hashes are the
 // publishers' own (Bun's release checksum file, Claude Code's release

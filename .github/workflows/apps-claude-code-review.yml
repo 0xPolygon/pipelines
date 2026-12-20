@@ -95,9 +95,13 @@ jobs:
           sparse-checkout: .github/actions/claude-binaries
           persist-credentials: false
 
+      # A run step, not a local action: the job holds id-token: write, and the
+      # release conformance check can read a run step but not a local action.
       - name: Download and verify Bun and Claude Code
         id: binaries
-        uses: ./.pipelines/.github/actions/claude-binaries
+        env:
+          INSTALL_DIR: ${{ runner.temp }}/claude-binaries
+        run: node "$GITHUB_WORKSPACE/.pipelines/.github/actions/claude-binaries/claude-binaries.mjs"
 
       - name: Checkout repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1

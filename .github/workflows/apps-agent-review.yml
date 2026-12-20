@@ -113,11 +113,17 @@ jobs:
       # The two executables come from a step that holds no secret and checks
       # them against hashes committed in this repository. Under the same
       # condition as the review step, so a pull request with nothing to review
-      # downloads nothing.
+      # downloads nothing. The script runs directly, not as a local action, the
+      # same way as in apps-claude-code-review.yml, whose job holds
+      # id-token: write: the release conformance check can read a run step but
+      # not a local action. The script comes from the `.pipelines` checkout
+      # above, never from `target`.
       - name: Download and verify Bun and Claude Code
         id: binaries
         if: ${{ steps.scope.outputs.changed != '0' && env.HAS_CLAUDE_API_KEY == 'true' }}
-        uses: ./.pipelines/.github/actions/claude-binaries
+        env:
+          INSTALL_DIR: ${{ runner.temp }}/claude-binaries
+        run: node "$GITHUB_WORKSPACE/.pipelines/.github/actions/claude-binaries/claude-binaries.mjs"
 
       # The base action, not the full action: the full action runs git in the
       # job's working directory on a pull request, which is not a repository.
