@@ -10,7 +10,7 @@
       "bun": {
         "version": "1.4.4",
         "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-x64.zip",
-        "sha256": "bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c",
+        "sha256": "bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395d",
         "archiveMember": "bun-linux-x64/bun",
         "checksumSource": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/SHASUMS256.txt"
       },
