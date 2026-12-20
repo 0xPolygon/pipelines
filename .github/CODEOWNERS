@@ -48,6 +48,10 @@
 /.github/actions/upsert-changeset-comment/     @0xPolygon/product-applications
 /.github/actions/workspace-patterns/           @0xPolygon/product-applications
 /.github/scripts/                              @0xPolygon/product-applications
+/.github/agent-review/                         @0xPolygon/product-applications
+/.github/actions/agent-review-scope/           @0xPolygon/product-applications
+/.github/actions/agent-review-report/          @0xPolygon/product-applications
+/.daystrom/                                    @0xPolygon/product-applications
 
 /packages/                                     @0xPolygon/product-applications
 /scripts/                                      @0xPolygon/product-applications

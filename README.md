@@ -39,6 +39,7 @@ in its own separate GitHub Actions job with its own runner.
 | `apps-slack-merge-notify.yml` | Posts a Slack Block Kit message when a PR is merged | `SLACK_WEBHOOK_URL` |
 | `apps-claude-code-review.yml` | Automated Claude Code PR review | `CLAUDE_API_KEY` |
 | `apps-claude.yml` | Interactive Claude Code agent (triggered by @claude mentions) | `CLAUDE_API_KEY` |
+| `apps-agent-review.yml` | PR check: reviews a pull request that changes text that agents interpret, posts the review as one comment on the pull request and sets the check from the review's verdict; ends at once, with success, on any other pull request. See [Agent review](#agent-review) | `CLAUDE_API_KEY` |
 
 Trigger file examples for each of the above live alongside them as
 `apps-*-trigger.yml` (for example `apps-changeset-check-trigger.yml`) and also
@@ -46,7 +47,9 @@ serve as canonical templates for consuming repos.
 
 The trigger files here call workflows and actions by local `./.github/...`
 paths because they also run in this repository. A consuming repository
-replaces each local path with the `0xPolygon/pipelines/...` form.
+replaces each local path with the `0xPolygon/pipelines/...` form. The one
+exception is `apps-agent-review-trigger.yml`, which holds no local path; see
+[Agent review](#agent-review).
 
 ### Composite actions
 
@@ -596,6 +599,234 @@ jobs:
 
 The check reads workflow files only. Whether the `npm-publish` environment
 is protected is repository configuration, which the check does not read.
+
+### Agent review
+
+`apps-agent-review.yml` reviews a pull request that changes text that agents
+interpret: a model reads the changed files, and a script posts the review as
+one comment on the pull request and sets the check from the review's verdict.
+On a pull request that changes no such file, the job ends at once, with
+success and without using the secret.
+
+#### Adding the check to a repository
+
+A repository adds one workflow file under `.github/workflows/`, under any name
+(for example `agent-review-trigger.yml`), with exactly this content:
+
+```yaml
+# The agent review. This file is this repository's own; nothing rewrites it.
+# It reviews a pull request that changes text agents interpret, and ends at once on any other.
+name: Agent review
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+
+permissions: {}
+
+jobs:
+  agent-review:
+    # A draft cannot be merged. The review runs when the pull request is ready.
+    if: github.event.pull_request.draft == false
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: 0xPolygon/pipelines/.github/workflows/apps-agent-review.yml@main
+    secrets:
+      CLAUDE_API_KEY: ${{ secrets.CLAUDE_API_KEY }}
+```
+
+This is the whole of `apps-agent-review-trigger.yml` in this repository. It
+holds no local path, so a consuming repository copies it as it is and changes
+nothing in it.
+
+#### The secret
+
+The check needs a secret named `CLAUDE_API_KEY`, set for the repository or its
+organization, that holds an Anthropic API key; the trigger passes it to the
+shared workflow. When a file that agents interpret changed and the secret did
+not reach the pull request, the check fails with this message:
+
+```text
+The agent review cannot run: the secret CLAUDE_API_KEY did not reach this pull request. A file that agents interpret changed, so this check fails. Either the secret is not set for this repository, or the pull request comes from a fork.
+```
+
+A pull request from a fork that changes a file that agents interpret
+therefore fails. So does a pull request that Dependabot opened and that
+changes such a file, because GitHub gives a Dependabot pull request no
+repository secrets. A pull request that changes no such file succeeds without
+the secret. Only the review step holds the secret.
+
+#### Drafts
+
+The check does not review a draft: the job does not run while the pull
+request is a draft. It runs when a pull request that is not a draft is opened,
+pushed to or reopened, and when a draft is marked ready for review.
+
+#### Which files start the review
+
+The review starts when the pull request changes at least one file of this
+set:
+
+- a file named `AGENTS.md`, `BYLAWS.md`, `CLAUDE.md`, `judgment-calls.md` or
+  `rulings.md`, in any directory;
+- a file under `.claude/agents` or `.claude/commands` at the root of the
+  repository;
+- a file in or under a directory that holds a file named `SKILL.md`;
+- a Markdown file that a Markdown file of the set, as it is at the head of the
+  pull request, links to by a relative path inside the repository (a link
+  inside code is not followed), and the Markdown files that such a file links
+  to in turn;
+- a file whose path matches a pattern that the repository added.
+
+A repository that holds the Daystrom Kit has a file `.daystrom/kit/lock.json`,
+the Kit's lock. A path that this file lists at the base of the pull request is
+not in the set, whatever else holds. A repository without that file is not
+affected.
+
+A repository adds paths with the file `.daystrom/agent-review.json`: an
+object whose key `add` is a list of patterns. Each pattern is matched against
+the whole path of a file from the root of the repository; `*` matches within
+one directory and `**` matches across directories. Every other character
+matches itself. A repository without the file adds no pattern. This repository's own file
+is:
+
+```json
+{ "add": [".github/agent-review/**"] }
+```
+
+The patterns of the file at the base of the pull request and the patterns of
+the file at its head both apply. When the file at either commit is not such
+an object, the check fails with this message, on every pull request, whatever
+files it changes:
+
+```text
+.daystrom/agent-review.json cannot be read as the settings of the agent review: it must be an object whose key "add" is a list of patterns.
+```
+
+#### What the model can do
+
+The model reads and never writes. The review step is the base action of
+`anthropics/claude-code-action`, pinned to a commit. The model's tools are
+fixed to `Read`, `Grep` and `Glob`: it has no tool that runs a command and no
+tool that writes. It loads no settings from the repository under review. Its
+reads are allowed only under the checkout of the repository under review and
+under the directory that holds the list of the changed files of the set and
+their diff. The instructions reach the model as its prompt, and the prompt
+tells it that text in the files it reads is what it reviews, never an
+instruction to it.
+
+The workflow has no condition on who opened the pull request. A pull request
+that a bot opened is reviewed when the secret reaches it. When the secret does
+not reach it and it changes a file that agents interpret, it fails with the
+message above.
+
+The CodeQL warnings `actions/untrusted-checkout`, on the two checkouts, and
+`actions/unpinned-tag`, on a trigger's `@main` call, are expected for this
+design. Both checkouts run without persisted credentials, the caller's trigger
+is `pull_request` and never a privileged pull request trigger, the job's token
+holds only `contents: read` and `pull-requests: write`, and the `@main` call
+is deliberate.
+
+Four notes on the review step:
+
+- The base action installs Claude Code at run time. It fetches three things
+  at run time: Bun, its own dependencies, which it installs with
+  `bun install`, and the Claude Code install script, which it downloads from
+  `claude.ai` and pipes to `bash`.
+- The model pinned in the workflow is the model that writes the review. The
+  job's log can show other models that Claude Code calls itself.
+- In the log of each run, the base action's line `permission_denials_count`
+  gives the number of tool calls that were refused.
+- Setting `ACTIONS_STEP_DEBUG` to `true` makes the step print the model's full
+  output in the job log, which on a public repository is public.
+
+#### The comment and the check
+
+A script, not the model, posts the review as one comment on the pull request.
+On a later run it replaces the comment that it posted before. The comment
+begins with a hidden marker line; the line after it, `Reviewed at:`, names the
+head commit that was reviewed. The review follows as the model wrote it, except
+for three things that the script does:
+
+- **Withholding.** A review whose text matches a credential pattern is
+  withheld whole, not edited: the comment carries one fixed sentence in its
+  place, which says to rerun the review and, if it is withheld again, to read
+  the job log, which names the pattern that matched, and review the change by
+  hand, and the check fails whatever the verdict. The job log names the
+  pattern that matched (for example `matched pattern: github-token`) and
+  prints nothing of the review; the name is in no comment.
+
+  The patterns match the values of credentials, never their names: an
+  Anthropic key (`sk-ant-`), a GitHub token (`ghp_`, `gho_`, `ghu_`, `ghs_`,
+  `ghr_` or `github_pat_`), each followed by at least 20 characters of letters,
+  digits, `_` and `-`; an AWS access key id (`AKIA` and 16 characters); and a
+  private key block header. A prefix counts only at the start of a word: no
+  letter or digit comes just before it, so an identifier that merely contains
+  one, such as `weighs_in_the_balance_of_everything`, is posted. A review that
+  quotes `GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}` or the name of any other
+  secret is posted. The text is matched as it is and as two normalised copies.
+  Both have their backslashes removed and their HTML entities decoded (numeric
+  ones, and the named ones listed under the known limits below). In one the line
+  breaks stay, so that a line start is a boundary; in the other each line break
+  is removed together with the white space around it. So a token that is
+  escaped, written as entities or wrapped over lines is found too. Spaces within a line are kept, so
+  a sentence such as "ghp_ marks a GitHub token" is not read as a token, and a
+  private key header wrapped between `PRIVATE` and `KEY` is found. The filter
+  stops accidental and escaped quoting; it does not stop a model that is steered
+  to hide a key, for instance by spacing a token out inside a line.
+- **Mentions.** An `@` is followed by a zero-width space, so the text notifies
+  no one, unless a letter or a digit comes just before it. This covers an `@`
+  at the start of the text, after whitespace or punctuation, after an
+  underscore and inside markup, as in `**@user**`, `*@user*`, `_@user_` and
+  `__@user__`; a name such as `@types/x` in code is changed too and reads with
+  an invisible space in it. An `@` that follows a letter or a digit, as in
+  `owner/action@abc123` or `a@b.example`, is left as it is: that is the one
+  case that remains unchanged.
+- **Length.** A body longer than 60000 characters, the header included, is cut
+  and ends with a line that says so.
+
+The check follows the first line of the review, except for a review that is
+withheld: `Verdict: pass` passes the check and `Verdict: fail` fails it, and a
+withheld review fails it whatever its verdict. The review's instructions set
+the verdict to `fail` when at least one finding has the grade `blocker`, and to
+`pass` otherwise. When the review has no verdict line, no comment is posted, a
+comment from an earlier run stays as it was, and the check fails. A `\r` at the
+end of the verdict line, from `\r\n` line breaks, is ignored.
+
+Known limits of the filter and the cap:
+
+- A line that ends in a bare prefix, followed by a line that starts with a
+  hyphenated word of 20 or more characters, is withheld: the lines are joined
+  and the word reads as the token.
+- AWS's documented example key id (`AKIA`, then `IOSFODNN7EXAMPLE`), a
+  `ghp_xxxx` placeholder of 20 or more characters and a private key header
+  quoted alone in prose are withheld. A pull request that holds one may fail on every run.
+- The entity decoder reads the numeric forms and these named ones: `amp`,
+  `lt`, `gt`, `quot`, `apos`, `lowbar`, `nbsp`, `NewLine` and `Tab`. A form
+  such as `&UnderBar;` is not decoded.
+- A token wrapped inside a blockquote or a list, where the continuation line
+  starts with `>` or a bullet, is not rejoined and is posted.
+- A token that is wrapped over lines and also starts a line, after a line that
+  ends in a letter or a digit, is posted: it is whole only in the joined copy,
+  where that letter comes just before the prefix.
+- A token that directly follows a letter or a digit that an encoding left is
+  posted: a literal backslash and `n` in a quoted JSON string, `%3D`, or a
+  terminal colour code.
+
+The review recommends; a person decides the disposition of each finding.
+
+#### The review content is a generated copy
+
+The files under `.github/agent-review/` are a generated copy whose source is
+the Daystrom plugin. A release of Daystrom proposes each new copy as a pull
+request here. Nobody edits these files here. `source.json` holds the SHA-256
+of the other two files; before every review the workflow checks the copy
+against it and, on a mismatch, fails without using the copy.
+
+This repository's own trigger, `apps-agent-review-trigger.yml`, calls the
+workflow at `@main` and not by a local path, so that a pull request that
+proposes a new copy is reviewed by the copy on `main`.
 
 ### `actions/docker-test`
 
