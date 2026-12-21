@@ -9,7 +9,10 @@
 # credentials, and this repository's own commit into `.pipelines`, so no file
 # of the reviewed repository can share a path with the instructions or the
 # scripts. The list and the diff go to `agent-review-input`, beside both and
-# inside neither. Only the review step holds the secret.
+# inside neither. Only the review step holds the secret. The Bun and Claude
+# Code executables it runs are downloaded and checked against pinned hashes in
+# an earlier step that holds no secret, so the step with the key installs
+# nothing at run time.
 #
 # Never add a privileged pull request trigger: the caller's trigger is
 # `pull_request`. On that event GitHub runs the workflow file of the pull
@@ -64,6 +67,7 @@ jobs:
             .github/agent-review
             .github/actions/agent-review-scope
             .github/actions/agent-review-report
+            .github/actions/claude-binaries
           persist-credentials: false
 
       - name: Find the changed files that agents interpret
@@ -106,8 +110,25 @@ jobs:
           TASK
           } > "$PROMPT_FILE"
 
+      # The two executables come from a step that holds no secret and checks
+      # them against hashes committed in this repository. Under the same
+      # condition as the review step, so a pull request with nothing to review
+      # downloads nothing. The script runs directly, not as a local action, the
+      # same way as in apps-claude-code-review.yml, whose job holds
+      # id-token: write: the release conformance check can read a run step but
+      # not a local action. The script comes from the `.pipelines` checkout
+      # above, never from `target`.
+      - name: Download and verify Bun and Claude Code
+        id: binaries
+        if: ${{ steps.scope.outputs.changed != '0' && env.HAS_CLAUDE_API_KEY == 'true' }}
+        env:
+          INSTALL_DIR: ${{ runner.temp }}/claude-binaries
+        run: node "$GITHUB_WORKSPACE/.pipelines/.github/actions/claude-binaries/claude-binaries.mjs"
+
       # The base action, not the full action: the full action runs git in the
       # job's working directory on a pull request, which is not a repository.
+      # The two path inputs make it skip its own download of Bun and Claude
+      # Code, which would otherwise run in this step, next to the secret.
       # `--tools` removes every tool but the three that read; `--setting-sources user`
       # loads the settings below and nothing from the repository under review.
       # An allow rule does not refuse a read inside the working directory, so the
@@ -120,6 +141,8 @@ jobs:
           anthropic_api_key: ${{ secrets.CLAUDE_API_KEY }}
           show_full_output: false
           prompt_file: ${{ runner.temp }}/agent-review-prompt.md
+          path_to_bun_executable: ${{ steps.binaries.outputs.bun_path }}
+          path_to_claude_code_executable: ${{ steps.binaries.outputs.claude_path }}
           claude_args: |
             --model claude-fable-5-2
             --tools "Read,Grep,Glob"

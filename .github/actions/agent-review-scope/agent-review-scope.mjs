@@ -33,12 +33,28 @@ const MAX_BUFFER = 1024 * 1024 * 1024;
 // Keeps one git command line far below the operating system's limit.
 const PATHSPEC_BYTES_PER_CALL = 100_000;
 
-const git = (repo, args, extraEnv = {}) =>
-  execFileSync('git', ['-C', repo, ...args], {
-    encoding: 'utf8',
-    maxBuffer: MAX_BUFFER,
-    env: { ...process.env, ...extraEnv }
-  });
+// The repository under review controls its own configuration and hooks, and
+// the runner's user and system configuration can change what git prints, so
+// every call turns off the two ways a git command runs a program named there
+// and reads no configuration but the repository's. The settings come after
+// the environment and the caller's variables so that neither can undo them.
+const gitRaw = (repo, args, extraEnv, encoding) =>
+  execFileSync(
+    'git',
+    ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', repo, ...args],
+    {
+      encoding,
+      maxBuffer: MAX_BUFFER,
+      env: {
+        ...process.env,
+        ...extraEnv,
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null'
+      }
+    }
+  );
+
+export const git = (repo, args, extraEnv = {}) => gitRaw(repo, args, extraEnv, 'utf8');
 
 // A value from the environment is turned into a full commit id by git itself;
 // --end-of-options stops one that starts with "-" being read as an option.
@@ -58,7 +74,11 @@ const listFiles = (repo, commit) => {
   return files;
 };
 
-const readBlob = (repo, commit, path) => git(repo, ['show', `${commit}:${path}`]);
+// cat-file prints the stored bytes and nothing else: no textconv or other
+// conversion that a configuration or attribute could ask for.
+const readBlob = (repo, commit, path) => git(repo, ['cat-file', 'blob', `${commit}:${path}`]);
+const readBlobBytes = (repo, commit, path) =>
+  gitRaw(repo, ['cat-file', 'blob', `${commit}:${path}`], {}, null);
 
 const manifestMatches = (copyDir) => {
   try {
@@ -114,19 +134,43 @@ const readAddedPatterns = (repo, commit, files) => {
   return valid ? settings.add : null;
 };
 
-// Every path that the Kit's lock lists, in any layer.
-const readLockedPaths = (repo, commit, files) => {
-  const locked = new Set();
+// The files that the Kit's lock lists, in any layer, as a map from path to the
+// hash the lock records. A path recorded with two different values is left
+// out: it cannot be said which one is true.
+const readLockedHashes = (repo, commit, files) => {
+  const locked = new Map();
   if (!files.has(LOCK_PATH)) return locked;
   try {
     const { layers } = JSON.parse(readBlob(repo, commit, LOCK_PATH));
     for (const layer of Object.values(layers ?? {})) {
-      for (const path of Object.keys(layer?.files ?? {})) locked.add(path);
+      for (const [path, hash] of Object.entries(layer?.files ?? {})) {
+        locked.set(path, locked.has(path) && locked.get(path) !== hash ? null : hash);
+      }
     }
   } catch {
     // A lock that cannot be read lists nothing: more files are reviewed, never fewer.
+    return new Map();
   }
   return locked;
+};
+
+// A file is stamped only when the lock at the base already lists its path and
+// its content at the head is the one the lock at the head records. The base
+// lock decides which paths the Kit owns, so a lock that the pull request
+// creates, or an entry that it adds, stamps nothing: a pull request could
+// otherwise name any file that agents interpret in the lock and leave it out
+// of the review. The head lock only supplies the hash to compare with.
+const readStampedPaths = ({ repo, base, baseFiles, head, headFiles }) => {
+  const stamped = new Set();
+  const listedAtBase = readLockedHashes(repo, base, baseFiles);
+  for (const [path, hash] of readLockedHashes(repo, head, headFiles)) {
+    if (typeof hash !== 'string' || !headFiles.has(path) || !listedAtBase.has(path)) continue;
+    const actual = createHash('sha256')
+      .update(readBlobBytes(repo, head, path))
+      .digest('hex');
+    if (actual === hash) stamped.add(path);
+  }
+  return stamped;
 };
 
 const isMarkdown = (path) => /\.md$/i.test(path);
@@ -209,14 +253,18 @@ export function main({
     .split('\0')
     .filter(Boolean);
 
-  const locked = defaults.exceptStamped ? readLockedPaths(repo, base, baseFiles) : new Set();
+  const stamped = defaults.exceptStamped
+    ? readStampedPaths({ repo, base, baseFiles, head, headFiles })
+    : new Set();
   const skillDirs = [...baseFiles, ...headFiles]
     .filter((path) => posix.basename(path) === 'SKILL.md')
     .map((path) => posix.dirname(path).replace(/^\.$/, ''));
   const underDirectory = (path, directory) => directory === '' || path.startsWith(`${directory}/`);
 
   const inDefaultOrAdded = (path) => {
-    if (locked.has(path)) return false;
+    // A change to what the review covers, or to what it excuses, starts it.
+    if (path === LOCK_PATH || path === SETTINGS_PATH) return true;
+    if (stamped.has(path)) return false;
     if (defaults.files?.includes(posix.basename(path))) return true;
     if (defaults.directories?.some((d) => underDirectory(path, d.replace(/\/+$/, '')))) return true;
     if (defaults.skillDirectories && skillDirs.some((d) => underDirectory(path, d))) return true;
@@ -235,7 +283,7 @@ export function main({
         if (
           headFiles.has(target) &&
           isMarkdown(target) &&
-          !locked.has(target) &&
+          !stamped.has(target) &&
           !inSet.has(target)
         ) {
           inSet.add(target);
