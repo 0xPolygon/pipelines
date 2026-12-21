@@ -5,7 +5,8 @@
 # cannot guarantee the approval gate; this script verifies it out of band.
 #
 # Usage: scripts/check-publish-environment.sh <owner>/<repo>
-# Needs: gh (authenticated, read access to the repo's environments), jq.
+# Needs: gh (authenticated, read access to the repo's environments; a
+# GITHUB_TOKEN needs `actions: read` for a private repository), jq.
 # GH_BIN overrides the gh executable so tests never touch the network.
 set -euo pipefail
 
@@ -22,8 +23,11 @@ err_file="$(mktemp)"
 trap 'rm -f "$err_file"' EXIT
 
 if ! env_json="$("$GH_BIN" api -X GET "repos/$OWNER_REPO/environments/$ENVIRONMENT_NAME" 2>"$err_file")"; then
-  if grep -q '404' "$err_file"; then
-    echo "FAIL environment '$ENVIRONMENT_NAME' does not exist in $OWNER_REPO (404)"
+  # A private repository answers 404 (or 403) both for a missing environment
+  # and for a token without `actions: read`, so neither can be told apart and
+  # neither may pass.
+  if grep -qE '404|403' "$err_file"; then
+    echo "FAIL could not read environment '$ENVIRONMENT_NAME' in $OWNER_REPO (HTTP 404/403). Two causes look the same: (1) the environment does not exist, so create it and protect it (required reviewers, prevent self-review, no administrator bypass, deployment limited to the default branch); (2) the token cannot read it, so grant 'actions: read' on the job that calls the release workflow. This check never passes on either."
   else
     echo "FAIL could not read environment '$ENVIRONMENT_NAME' in $OWNER_REPO: $(cat "$err_file")"
   fi

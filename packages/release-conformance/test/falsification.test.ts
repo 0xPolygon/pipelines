@@ -81,7 +81,10 @@ const CASES: Record<string, Case> = {
   },
   'caller/permissions-floor': {
     passing: [{ path: 'shared-caller/pass-canonical-shape.yml' }],
-    failing: [{ path: 'shared-caller/fail-floor-missing-attestations.yml' }]
+    failing: [
+      { path: 'shared-caller/fail-floor-missing-attestations.yml' },
+      { path: 'shared-caller/fail-floor-actions-read-missing.yml' }
+    ]
   },
   'caller/publish-permission-scope': {
     passing: [{ path: 'shared-caller/pass-extra-steps-job.yml' }],
