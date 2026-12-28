@@ -1,0 +1,51 @@
+name: Static deploy wrangler check
+
+# The static deploy workflow installs the wrangler pinned in
+# .github/actions/static-deploy-guard/wrangler with --frozen-lockfile, but only
+# inside a consuming repository's jobs. This job runs the same install, with the
+# same pnpm and Node, on every pull request that changes that package, so a
+# lockfile that does not install frozen fails here before it merges. It is not a
+# required check: the paths filter means it does not run on every pull request.
+on:
+  pull_request:
+    paths:
+      - .github/actions/static-deploy-guard/wrangler/**
+      - .github/workflows/apps-static-deploy.yml
+      - .github/workflows/apps-static-deploy-wrangler-check.yml
+      - scripts/check-pinned-wrangler-install.sh
+
+permissions: {}
+
+jobs:
+  install:
+    name: Pinned wrangler installs frozen
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # checkout
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: |
+            /.github/actions/static-deploy-guard/wrangler/
+            /scripts/check-pinned-wrangler-install.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      # The pnpm and the Node version the deploy job uses, from the same files.
+      - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061 # v4.2.0
+        with:
+          package_json_file: .github/actions/static-deploy-guard/wrangler/package.json
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .github/actions/static-deploy-guard/wrangler/.nvmrc
+          check-latest: false
+          package-manager-cache: false
+
+      - name: Install wrangler
+        working-directory: .github/actions/static-deploy-guard/wrangler
+        run: pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+
+      - name: Check the install
+        run: bash scripts/check-pinned-wrangler-install.sh
