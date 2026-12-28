@@ -42,6 +42,12 @@ jobs:
       !startsWith(github.head_ref, 'changeset-release/') &&
       !contains(github.event.pull_request.labels.*.name, 'disable-claude-code-review')
     runs-on: ubuntu-latest
+    # One review per pull request at a time, so that a comment posted while a
+    # comment-mode run is in progress is that run's (see the verdict step). A
+    # newer head cancels the review of an older one.
+    concurrency:
+      group: claude-code-review-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     # Comment mode now waits for its review agents (see the env on that step),
     # so a stuck review would otherwise run until GitHub's 6-hour job default.
     # 20 minutes is a ceiling, not a target; raise it if reviews legitimately run longer.
@@ -87,6 +93,12 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      # The verdict step counts only comments posted from this time on.
+      - name: Record when the review starts
+        id: review-start
+        if: inputs.mode == 'comment'
+        run: echo "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
       - name: Run Claude Code Review (comment)
         id: review-comment
         if: inputs.mode == 'comment'
@@ -107,7 +119,14 @@ jobs:
             --allowedTools "Read,Grep,Glob,Task,Agent,TodoWrite,mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh pr list:*),Bash(gh pr checks:*),Bash(gh repo view:*),Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh search:*),Bash(git log:*),Bash(git diff:*),Bash(git show:*),Bash(git blame:*),Bash(git rev-parse:*)"
           plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
           plugins: 'code-review@claude-code-plugins'
-          prompt: '/code-review:code-review --comment'
+          # The review command stops in its step 1 when Claude has already
+          # commented on the pull request, so without the text after --comment
+          # every later commit would go unreviewed. The verdict step below
+          # fails the check when the review posts nothing, whatever the reason.
+          prompt: |
+            /code-review:code-review --comment
+
+            This run reviews head commit ${{ github.event.pull_request.head.sha }}. Every comment already on this pull request is about an earlier commit. In step 1, the conditions "Claude has already commented on this PR" and "does not need code review" do not apply to this run: review this commit. Stop in step 1 only if the pull request is closed or a draft.
           additional_permissions: |
             actions: read
         env:
@@ -139,6 +158,32 @@ jobs:
             ($d | group_by(.tool_name)[] | "  \(.[0].tool_name): \(length)"),
             "Summary: \((.result // "") | split("\n") | map(select(test("\\S"))) | (.[0] // "(none)") | .[0:300])"' "$EXECUTION_FILE"
           echo "::${token}::"
+
+      # Checked out after the review, so the reviewed tree never holds it.
+      - name: Check out the verdict script
+        if: ${{ !cancelled() && inputs.mode == 'comment' && steps.review-comment.outcome != 'skipped' }}
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .pipelines
+          sparse-checkout: .github/actions/claude-review-verdict
+          persist-credentials: false
+
+      # The review step succeeds even when the review stops without reading the
+      # change. This step decides the check: it passes only when this run left
+      # a review on the head commit, and then posts a comment naming that commit.
+      # A run step, not a local action: the job holds id-token: write.
+      - name: Decide the check and post the verdict
+        if: ${{ !cancelled() && inputs.mode == 'comment' && steps.review-comment.outcome != 'skipped' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          STARTED_AT: ${{ steps.review-start.outputs.at }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node "$GITHUB_WORKSPACE/.pipelines/.github/actions/claude-review-verdict/claude-review-verdict.mjs"
 
       # Claude approves or requests changes directly via `gh pr review` (see
       # the prompt below), so it needs Bash access to the gh subcommands that
