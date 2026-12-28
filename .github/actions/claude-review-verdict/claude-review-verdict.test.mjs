@@ -43,6 +43,16 @@ describe('findReview', () => {
     assert.deepEqual(count([stopped], []), { inline: 0, summaries: 0 });
   });
 
+  it('does not count a comment of this run under the heading that is not the no-issues summary', () => {
+    // A model that stops and explains itself in the command's own format.
+    const skipped = issue(
+      BOT,
+      AFTER,
+      '## Code review\n\nSkipped: this pull request was already reviewed.'
+    );
+    assert.deepEqual(count([skipped], []), { inline: 0, summaries: 0 });
+  });
+
   it('does not count another account', () => {
     assert.deepEqual(count([issue('someone', AFTER, '## Code review')], []), {
       inline: 0,
@@ -84,11 +94,17 @@ describe('main', () => {
   let issueComments;
   let reviewComments;
   let posted;
+  // What the next GETs of the issue comments get before a normal answer: a
+  // status code, or 'drop' to close the connection without an answer.
+  let faults;
+  let issueGets;
 
   beforeEach(async () => {
     issueComments = [];
     reviewComments = [];
     posted = [];
+    faults = [];
+    issueGets = 0;
     server = createServer((request, response) => {
       let body = '';
       request.setEncoding('utf8');
@@ -96,6 +112,19 @@ describe('main', () => {
       request.on('end', () => {
         const path = new URL(request.url, 'http://x').pathname;
         response.setHeader('content-type', 'application/json');
+        if (request.method === 'GET' && path === '/repos/o/r/issues/7/comments') {
+          issueGets++;
+          const fault = faults.shift();
+          if (fault === 'drop') {
+            request.socket.destroy();
+            return;
+          }
+          if (fault !== undefined) {
+            response.statusCode = fault;
+            response.end('{}');
+            return;
+          }
+        }
         if (request.method === 'POST' && path === '/repos/o/r/issues/7/comments') {
           posted.push(JSON.parse(body).body);
           response.statusCode = 201;
@@ -114,7 +143,13 @@ describe('main', () => {
     api = `http://127.0.0.1:${server.address().port}`;
   });
 
-  afterEach(() => new Promise((done) => server.close(done)));
+  afterEach(
+    () =>
+      new Promise((done) => {
+        server.close(done);
+        server.closeAllConnections();
+      })
+  );
 
   const env = (extra = {}) => ({
     GITHUB_API_URL: api,
@@ -143,6 +178,28 @@ describe('main', () => {
     reviewComments = [inline(BOT, AFTER, HEAD)];
     assert.equal(await main(env()), 0);
     assert.equal(posted.length, 1);
+  });
+
+  it('retries a 5xx answer and a dropped connection, then passes', async () => {
+    issueComments = [issue(BOT, AFTER, '## Code review\n\nNo issues found.')];
+    faults = [502, 'drop'];
+    assert.equal(await main(env(), { retryDelayMs: 1 }), 0);
+    assert.equal(issueGets, 3);
+    assert.equal(posted.length, 1);
+  });
+
+  it('gives up after a bounded number of 5xx answers', async () => {
+    faults = [503, 503, 503, 503, 503];
+    await assert.rejects(main(env(), { retryDelayMs: 1 }), /answered 503 \(after 3 attempts\)/);
+    assert.equal(issueGets, 3);
+    assert.deepEqual(posted, []);
+  });
+
+  it('fails at once on a 4xx answer', async () => {
+    faults = [403, 403];
+    await assert.rejects(main(env(), { retryDelayMs: 1 }), /answered 403$/);
+    assert.equal(issueGets, 1);
+    assert.deepEqual(posted, []);
   });
 
   it('refuses a head that is not a full commit SHA', async () => {
