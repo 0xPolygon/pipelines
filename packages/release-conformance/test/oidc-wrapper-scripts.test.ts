@@ -293,3 +293,65 @@ void describe('a wrapper script that calls the script holding the publish', () =
     });
   });
 });
+
+void describe('a chain of publish-only scripts, read once per script and depth', () => {
+  const PIN = '0000000000000000000000000000000000000000';
+  const publishStep = (command: string, kind: 'oidc' | 'token' = 'oidc'): string =>
+    `      - uses: changesets/action@${PIN}\n        with:\n          publish: ${command}\n${
+      kind === 'oidc' ? '' : '        env:\n          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}\n'
+    }`;
+  /** `s0` calls `s1` and so on to a last script that only publishes; `wrap` calls `s0`. */
+  const publishChain = (count: number): Record<string, string> => ({
+    ...chain({ count, last: 'npm publish' }),
+    wrap: 'npm run s0'
+  });
+  const errors = (steps: string, scripts: Record<string, string>): string[] =>
+    ids(runTree({ kind: 'oidc', steps, packages: { 'package.json': scripts } }), 'error');
+
+  void it('is the publish down to the depth the check reads, and code beyond it', () => {
+    assert.deepEqual(errors(publishStep('npm run s0'), publishChain(8)), []);
+    assert.deepEqual(errors(publishStep('npm run s0'), publishChain(9)), []);
+    assert.deepEqual(errors(publishStep('npm run s0'), publishChain(10)), OIDC_FIRES);
+    assert.deepEqual(errors(publishStep('npm run s0'), publishChain(11)), OIDC_FIRES);
+  });
+
+  void it('is judged at the depth it is reached at, whichever step reads it first', () => {
+    // Reached through a wrapper the same chain is one script deeper than when it is run directly.
+    for (const steps of [
+      publishStep('npm run s0') + publishStep('npm run wrap'),
+      publishStep('npm run wrap') + publishStep('npm run s0')
+    ])
+      assert.deepEqual(errors(steps, publishChain(9)), OIDC_FIRES);
+    assert.deepEqual(
+      errors(publishStep('npm run s0') + publishStep('npm run wrap'), publishChain(8)),
+      []
+    );
+  });
+
+  void it('is judged for the package it runs in when two packages share a script name', () => {
+    const inPackage = (dir: string, kind: 'oidc' | 'token'): string =>
+      `      - run: npm run release\n        working-directory: ${dir}\n${
+        kind === 'oidc' ? '' : '        env:\n          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}\n'
+      }`;
+    for (const kind of ['oidc', 'token'] as const)
+      for (const steps of [
+        inPackage('packages/a', kind) + inPackage('packages/b', kind),
+        inPackage('packages/b', kind) + inPackage('packages/a', kind)
+      ])
+        assert.deepEqual(
+          ids(
+            runTree({
+              kind,
+              steps,
+              packages: {
+                'package.json': {},
+                'packages/a/package.json': { release: 'npm publish' },
+                'packages/b/package.json': { release: 'npm install && npm publish' }
+              }
+            }),
+            'error'
+          ),
+          kind === 'oidc' ? OIDC_FIRES : ['publisher/token-with-code']
+        );
+  });
+});

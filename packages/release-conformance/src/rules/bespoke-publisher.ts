@@ -11,6 +11,7 @@ import type {
 
 import { CALLEE_REPOSITORY, sameRepository } from '../canonical.ts';
 import { analyzeShell } from '../shell-commands.ts';
+import { inputValues } from '../workflow-model.ts';
 
 /** Rules a dated in-file marker may waive. */
 export const PUBLISHER_WAIVABLE_RULES = [
@@ -207,7 +208,12 @@ const setupNodeCachesByDefault = ({
 }): boolean => {
   const name = actionName(step);
   if (name === undefined || !SETUP_NODE_ACTION.test(name)) return false;
-  if (step.with['package-manager-cache']?.trim().toLowerCase() === 'false') return false;
+  const managerCache = inputValues({ inputs: step.with, name: 'package-manager-cache' });
+  if (
+    managerCache.length > 0 &&
+    managerCache.every((value) => value.trim().toLowerCase() === 'false')
+  )
+    return false;
   const ref = step.uses?.ref ?? '';
   const major = FULL_SHA.test(ref)
     ? commentMajor({ step, lines })
@@ -224,8 +230,11 @@ const cacheProblem = ({
 }): string | undefined => {
   const name = actionName(step);
   if (name !== undefined && CACHE_ACTION.test(name)) return 'remove the cache action';
-  const cache = step.with['cache'];
-  if (cache !== undefined && cache.trim() !== '' && cache.trim() !== 'false')
+  if (
+    inputValues({ inputs: step.with, name: 'cache' }).some(
+      (cache) => cache.trim() !== '' && cache.trim() !== 'false'
+    )
+  )
     return 'remove the `cache` input';
   if (setupNodeCachesByDefault({ step, lines }))
     return 'set `package-manager-cache: false` on the setup action, which caches by default';

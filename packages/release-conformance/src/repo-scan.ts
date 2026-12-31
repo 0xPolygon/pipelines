@@ -41,6 +41,7 @@ import {
   MAX_WORKFLOW_BYTES,
   NPM_REGISTRY_CLASS,
   NPM_TOKEN_KEYS,
+  inputValues,
   parseWorkflow,
   secretReferences,
   unreadableWorkflow
@@ -807,11 +808,11 @@ const setupNodeMovesRegistry = ({
   uses: string;
   inputs: Record<string, string>;
 }): boolean => {
-  const url = inputs['registry-url'];
   return (
     uses.split('@')[0]?.toLowerCase() === 'actions/setup-node' &&
-    url !== undefined &&
-    !NPMJS_REGISTRY_URL.test(url.trim())
+    inputValues({ inputs, name: 'registry-url' }).some(
+      (url) => !NPMJS_REGISTRY_URL.test(url.trim())
+    )
   );
 };
 
@@ -868,7 +869,7 @@ export const installsThroughAction = ({
 }): boolean =>
   uses !== undefined &&
   /^pnpm\/action-setup(?:\/[^@]*)?(?:@|$)/i.test(uses.trim()) &&
-  truthyInput(withInputs['run_install']);
+  inputValues({ inputs: withInputs, name: 'run_install' }).some(truthyInput);
 
 /** A `uses:` value that is code beside a publishing token: anything but an exact match on the list above. */
 const usesIsCode = (raw: string): boolean => {
@@ -928,13 +929,17 @@ const actionStepIsCode = ({
   commandsRunCode: (text: string) => boolean;
 }): boolean => {
   if (installsThroughAction({ uses: raw, with: withInputs }))
-    return installRunsRepoCode(withInputs['run_install']);
+    return inputValues({ inputs: withInputs, name: 'run_install' }).some(installRunsRepoCode);
   if (isChangesetsAction(raw) && changesetsPublishesPackages(withInputs)) {
     return (
-      CHANGESETS_PUBLISH_INPUTS.some((key) => {
-        const publish = withInputs[key];
-        return publish !== undefined && publish.trim() !== '' && commandsRunCode(publish);
-      }) || CHANGESETS_VERSION_INPUTS.some((key) => versionInputIsCode(withInputs[key]))
+      CHANGESETS_PUBLISH_INPUTS.some((name) =>
+        inputValues({ inputs: withInputs, name }).some(
+          (publish) => publish.trim() !== '' && commandsRunCode(publish)
+        )
+      ) ||
+      CHANGESETS_VERSION_INPUTS.some((name) =>
+        inputValues({ inputs: withInputs, name }).some(versionInputIsCode)
+      )
     );
   }
   return usesIsCode(raw);
@@ -952,10 +957,11 @@ const CHANGESETS_PUBLISH_INPUTS = ['publish', 'publish-script'];
 const CHANGESETS_VERSION_INPUTS = ['version', 'version-script'];
 
 const changesetsPublishesPackages = (withInputs: Record<string, string>): boolean =>
-  CHANGESETS_PUBLISH_INPUTS.some((key) => {
-    const command = withInputs[key] ?? '';
-    return command.trim() !== '' && !isTagOnly(command);
-  });
+  CHANGESETS_PUBLISH_INPUTS.some((name) =>
+    inputValues({ inputs: withInputs, name }).some(
+      (command) => command.trim() !== '' && !isTagOnly(command)
+    )
+  );
 
 /** A write to a file every later step reads: `$GITHUB_ENV` and `$GITHUB_OUTPUT`. */
 const STEP_STATE_WRITE = /\bGITHUB_(?:ENV|OUTPUT)\b/;
@@ -1050,8 +1056,8 @@ const checkoutsOf = ({ job, repository }: { job: JobModel; repository: string })
         step.uses.repo === 'checkout'
     )
     .map((step) => {
-      const rawPath = (step.with['path'] ?? '').trim();
-      const target = (step.with['repository'] ?? '').trim();
+      const rawPath = (inputValues({ inputs: step.with, name: 'path' })[0] ?? '').trim();
+      const target = (inputValues({ inputs: step.with, name: 'repository' })[0] ?? '').trim();
       let path: string | undefined;
       if (rawPath === '') path = '';
       else if (!/[$`]/.test(rawPath) && !posix.isAbsolute(rawPath)) {

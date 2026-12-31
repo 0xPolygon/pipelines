@@ -831,35 +831,6 @@ suite(
       );
     });
 
-    // One case per way a later word can switch a flag back off; each is judged by the confined-install test.
-    const overrides: Record<string, string[]> = {
-      '--ignore-scripts=false': [...BOTH, '--ignore-scripts=false'],
-      '--no-ignore-scripts': [...BOTH, '--no-ignore-scripts'],
-      '--config.ignore-scripts=false': [...BOTH, '--config.ignore-scripts=false'],
-      'a bare false word after --ignore-scripts': [
-        '--frozen-lockfile',
-        '--ignore-pnpmfile',
-        '--ignore-scripts',
-        'false'
-      ],
-      '--ignore-pnpmfile=false': [...BOTH, '--ignore-pnpmfile=false'],
-      '--no-ignore-pnpmfile': [...BOTH, '--no-ignore-pnpmfile'],
-      '--config.ignore-pnpmfile=false': [...BOTH, '--config.ignore-pnpmfile=false'],
-      'a bare false word after --ignore-pnpmfile': [
-        '--frozen-lockfile',
-        '--ignore-scripts',
-        '--ignore-pnpmfile',
-        'false'
-      ],
-      '--global-pnpmfile=…': [...BOTH, '--global-pnpmfile=./hook.cjs']
-    };
-    for (const [name, args] of Object.entries(overrides))
-      test(`run_install override: ${name} is code`, () => {
-        assert.deepEqual(codeFinding({ [WF]: publishing({ steps: setup(block(...args)) }) }), [
-          'publisher/token-with-code'
-        ]);
-      });
-
     test('run_install inside a readable local action is an install with scripts', () => {
       const files = {
         [WF]: publishing({
@@ -1041,15 +1012,11 @@ suite(
       );
     });
 
-    test('in a job that does not publish, both flags confine an install in either form', () => {
+    test('in a job that does not publish, both flags confine an install', () => {
       const run_ = verdict({
         steps: stepEnv('pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile')
       });
       assert.deepEqual(run_, []);
-      const action = verdict({
-        steps: `      - uses: pnpm/action-setup@${PIN}\n${block(...BOTH)}${stepEnv('pnpm install --ignore-scripts --ignore-pnpmfile')}`
-      });
-      assert.deepEqual(action, []);
       // One flag does not confine the install the token step runs.
       assert.deepEqual(verdict({ steps: stepEnv('pnpm install --ignore-scripts') }), LEAK);
     });

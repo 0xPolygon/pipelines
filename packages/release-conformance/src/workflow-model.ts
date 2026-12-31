@@ -135,6 +135,22 @@ export const usesSecretsDynamically = (text: string): boolean => {
   return false;
 };
 
+/**
+ * The values given to the action input `name` (written in lower case) in a `with:` map. GitHub hands an
+ * input to its action as `INPUT_<NAME>` in upper case, so keys that differ only in case name one input; all
+ * of them are returned, so a caller can judge every value the action might receive.
+ */
+export const inputValues = ({
+  inputs,
+  name
+}: {
+  inputs: Record<string, string>;
+  name: string;
+}): string[] =>
+  Object.entries(inputs)
+    .filter(([key]) => key.toLowerCase() === name)
+    .map(([, value]) => value);
+
 /** Environment variable names the npm client reads its registry token from. */
 export const NPM_TOKEN_KEYS = new Set(['NODE_AUTH_TOKEN', 'NPM_TOKEN']);
 

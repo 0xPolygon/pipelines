@@ -296,10 +296,13 @@ const tokenVar = String.raw`\$\{?(?:auth|GITHUB_TOKEN|GIT_CONFIG_VALUE_0)\b`;
 const writesToken = (run) => /GITHUB_OUTPUT|GITHUB_STATE/.test(run) || new RegExp(`(?:>|\\btee\\b)[^\\n]*${tokenVar}|${tokenVar}[^\\n]*(?:>|\\btee\\b)`).test(run);
 check('snapshot: no step writes the token to GITHUB_OUTPUT or GITHUB_STATE, or redirects or tees it into a file', !snap.some((st) => writesToken(String(st.run ?? ''))));
 // Version job: one checkout of the caller repository, with full history so
-// `changeset version` never fetches, and no git credential anywhere in the job.
+// `changeset version` never fetches, no job-level env that carries git auth, and no step of the
+// workflow's own that carries or writes a git credential. The changesets/action 1.x step writes its own
+// credential inside that step.
 const verSteps = jobs.version?.steps ?? [];
 const verCallerCheckouts = verSteps.filter((st) => stepUses(st) === 'actions/checkout' && !('repository' in (st.with ?? {})));
 check('version: exactly one checkout of the caller repository, with fetch-depth: 0 and persist-credentials: false', verCallerCheckouts.length === 1 && verCallerCheckouts[0].with?.['fetch-depth'] === 0 && verCallerCheckouts[0].with?.['persist-credentials'] === false, json(verCallerCheckouts.map((st) => st.with)));
+check('version: no job-level env carries git auth (GIT_CONFIG_*, extraheader)', !/extraheader|GIT_CONFIG_/i.test(json(jobs.version?.env ?? {})), json(jobs.version?.env));
 check('version: no step carries git auth or writes it (extraheader, GIT_CONFIG_*, .netrc, git config, credential helper, GITHUB_ENV)', !verSteps.some((st) => /extraheader|GIT_CONFIG_/.test(json(st)) || /GITHUB_ENV|git config|\.netrc|credential\./.test(String(st.run ?? ''))), json(verSteps.filter((st) => /extraheader|GIT_CONFIG_/.test(json(st)) || /GITHUB_ENV|git config|\.netrc|credential\./.test(String(st.run ?? ''))).map((st) => st.name ?? st.uses)));
 check('no job-level or step-level env in build and publish', ['build', 'publish'].every((n) => !('env' in (jobs[n] ?? {})) && (jobs[n]?.steps ?? []).every((st) => !('env' in st))));
 

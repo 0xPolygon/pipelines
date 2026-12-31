@@ -140,7 +140,7 @@ void describe('D3: an optional inner script behind a cd the check cannot follow'
     assert.ok(fires(findings));
   });
 
-  void it('keeps main for an expression working-directory and a cd the check cannot follow', () => {
+  void it('fires for an expression working-directory and a cd the check cannot follow', () => {
     const findings = findingsOf({
       [WF]: workflow({
         kind: 'id',
@@ -150,4 +150,28 @@ void describe('D3: an optional inner script behind a cd the check cannot follow'
     });
     assert.ok(fires(findings));
   });
+});
+
+void describe('a package selector or a directory flag behind a cd the check cannot follow', () => {
+  // A command that selects packages, runs workspace-wide or names a directory cannot say where a script is
+  // absent from, so the unfollowed cd is not the only limit and an absent inner script is not excused.
+  const commands = [
+    'pnpm -r run build',
+    'pnpm --filter a run build',
+    'npm run build --workspaces',
+    'npm run build -w packages/a',
+    'npm --prefix packages/a run build'
+  ];
+  for (const command of commands)
+    for (const [callName, call] of Object.entries({
+      'with --if-present': 'npm run prebundle --if-present && tsc',
+      'without --if-present': 'npm run prebundle && tsc'
+    }))
+      void it(`fires: ${command}, ${callName}`, () => {
+        const findings = findingsOf({
+          [WF]: workflow({ kind: 'id', steps: run(`cd "$DIR"\n${command}`) }),
+          ...withInner(call)
+        });
+        assert.ok(fires(findings), command);
+      });
 });
