@@ -12453,7 +12453,7 @@ const stepTokenReach = ({ text, baseDirs, shell }) => {
 };
 const referencesInput = ({ step, name }) => {
     const escaped = name.replace(/[^A-Za-z0-9_-]/g, '');
-    const pattern = new RegExp(`\\binputs\\s*(?:\\.\\s*${escaped}\\b|\\[\\s*['"]${escaped}['"]\\s*\\])|toJSON\\s*\\(\\s*inputs\\s*\\)`);
+    const pattern = new RegExp(`\\binputs\\s*(?:\\.\\s*${escaped}\\b|\\[\\s*['"]${escaped}['"]\\s*\\])|toJSON\\s*\\(\\s*inputs\\s*\\)`, 'i');
     return [step.run ?? '', ...Object.values(step.env), ...Object.values(step.with)].some((text) => pattern.test(text));
 };
 const CALLABLE_WITHOUT_CALLER = "a callable workflow with no same-repository caller runs in its caller's checkout";

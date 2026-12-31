@@ -185,3 +185,29 @@ void describe('claude_args of the pinned claude-code-action is read in any case'
     ]);
   });
 });
+
+void describe('the input that carries the npm token is matched to its reference in any case', () => {
+  const LEAK = ['publisher/npm-token-unconfined'];
+  const files = ({
+    key,
+    reference
+  }: {
+    key: string;
+    reference: string;
+  }): Record<string, string> => ({
+    [WF]: `${TOKEN_NO_ENVIRONMENT}      - uses: ./.github/actions/setup\n        with:\n          ${key}: \${{ secrets.NPM_TOKEN }}\n`,
+    '.github/actions/setup/action.yml': `runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: echo "NODE_AUTH_TOKEN=\${{ inputs.${reference} }}" >> "$GITHUB_ENV"\n`
+  });
+  void it('the same case in key and reference fires', () => {
+    assert.deepEqual(errorIds(files({ key: 'npm-token', reference: 'npm-token' })), LEAK);
+  });
+  void it('a mixed-case key fires', () => {
+    assert.deepEqual(errorIds(files({ key: 'NPM-Token', reference: 'npm-token' })), LEAK);
+  });
+  void it('a mixed-case reference fires', () => {
+    assert.deepEqual(errorIds(files({ key: 'npm-token', reference: 'NPM-TOKEN' })), LEAK);
+  });
+  void it('an unrelated input name still does not fire', () => {
+    assert.deepEqual(errorIds(files({ key: 'npm-token', reference: 'other' })), []);
+  });
+});

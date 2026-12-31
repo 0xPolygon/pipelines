@@ -1011,7 +1011,8 @@ const stepTokenReach = ({
 const referencesInput = ({ step, name }: { step: CompositeStep; name: string }): boolean => {
   const escaped = name.replace(/[^A-Za-z0-9_-]/g, '');
   const pattern = new RegExp(
-    `\\binputs\\s*(?:\\.\\s*${escaped}\\b|\\[\\s*['"]${escaped}['"]\\s*\\])|toJSON\\s*\\(\\s*inputs\\s*\\)`
+    `\\binputs\\s*(?:\\.\\s*${escaped}\\b|\\[\\s*['"]${escaped}['"]\\s*\\])|toJSON\\s*\\(\\s*inputs\\s*\\)`,
+    'i'
   );
   return [step.run ?? '', ...Object.values(step.env), ...Object.values(step.with)].some((text) =>
     pattern.test(text)
