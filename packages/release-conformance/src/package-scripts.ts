@@ -15,7 +15,29 @@ export interface ScriptLookup {
   defined: boolean;
   /** Bodies of the script and of its `pre`/`post` hooks, from every package.json that defines it. */
   bodies: string[];
+  /**
+   * The directory each entry of `bodies` runs in, so a `cd` inside the script starts there. Unset when
+   * the reference selects packages or runs workspace-wide, where a body may be any one of many.
+   */
+  bodyDirs: Array<string | undefined>;
+  /**
+   * For each entry of `bodies`, whether it was read from a directory the reference names directly (not only
+   * from one of its `alsoDirs`, which are read in case a `cd` the check could not follow led there).
+   */
+  primary: boolean[];
+  /**
+   * True when every directory the reference names is a plain repository-relative path, the command carries
+   * no package selector and does not run workspace-wide, so an absent script really is absent from where
+   * the command runs.
+   */
+  exact: boolean;
+  /** True when the only limit is where the command ran (`ref.unplaced`): every directory it names was read. */
+  onlyUnplaced: boolean;
+  /** The limit of the check's own that made the lookup inexact, in words; set when a directory or the command's place is not known. */
+  why?: string;
 }
+
+const PLAIN_PATH = /^[A-Za-z0-9_./@+-]+$/;
 
 export interface ScriptReader {
   lookup: (ref: ScriptRef) => ScriptLookup;
@@ -90,12 +112,31 @@ export const createScriptReader = (root: string): ScriptReader => {
   };
 
   const lookup = (ref: ScriptRef): ScriptLookup => {
-    const named = ref.dirs.map(relativeDirectory);
+    // A reference that selects packages or runs workspace-wide is read in the directories the command names
+    // and nowhere else, whatever the check follows for a command that selects nothing.
+    const selection = ref.wide === true || ref.selects === true;
+    const named = (selection && ref.mainDirs !== undefined ? ref.mainDirs : ref.dirs).map(
+      relativeDirectory
+    );
     const dirs = new Set<string>();
-    if (ref.dirs.length === 0) dirs.add('.');
+    /** Why an absent script is not known to be absent: the first limit the lookup ran into. */
+    let why = ref.unplaced;
+    /** Set when the lookup ran into a limit of its own, apart from where the command ran (`ref.unplaced`). */
+    let ownLimit = false;
+    if (named.length === 0) dirs.add('.');
     for (const dir of named) if (dir !== undefined) dirs.add(dir);
     if (ref.wide) for (const dir of allPackageDirs()) dirs.add(dir);
+    const direct = new Set(dirs);
+    // Directories the command may have run in when a `cd` could not be followed: read, never judged absent from.
+    for (const dir of selection ? [] : (ref.alsoDirs ?? [])) {
+      const also = relativeDirectory(dir);
+      if (also !== undefined) dirs.add(also);
+    }
     const bodies: string[] = [];
+    const bodyDirs: Array<string | undefined> = [];
+    const primary: boolean[] = [];
+    // A selector or a workspace-wide run reads many packages, so which one a body belongs to is not known.
+    const placed = ref.wide !== true && ref.selects !== true;
     let defined = false;
     for (const dir of dirs) {
       const scripts = readScripts(dir);
@@ -105,10 +146,31 @@ export const createScriptReader = (root: string): ScriptReader => {
         const body = scripts[key];
         if (body === undefined) continue;
         bodies.push(body);
+        bodyDirs.push(placed ? dir : undefined);
+        primary.push(direct.has(dir));
         if (key === ref.name) defined = true;
       }
     }
-    return { defined, bodies };
+    for (const dir of ref.dirs) {
+      if (relativeDirectory(dir) === undefined) {
+        why ??= 'a directory built at run time, or outside the repository';
+        ownLimit = true;
+      } else if (!PLAIN_PATH.test(dir)) {
+        why ??= 'a directory name the check does not read as a plain path';
+        ownLimit = true;
+      }
+    }
+    // A package selector, or a run across every package, cannot say a script is absent from where it runs.
+    if (selection) ownLimit = true;
+    return {
+      defined,
+      bodies,
+      bodyDirs,
+      primary,
+      exact: why === undefined && !selection,
+      onlyUnplaced: ref.unplaced !== undefined && !ownLimit,
+      ...(why === undefined ? {} : { why })
+    };
   };
 
   return { lookup };

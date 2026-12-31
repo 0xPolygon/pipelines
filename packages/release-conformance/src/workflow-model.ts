@@ -260,14 +260,21 @@ const literalWorkingDirectory = (value: unknown): string | undefined =>
     ? value.trim()
     : undefined;
 
-/** `defaults.run.working-directory` of a job or of the workflow. */
-const defaultWorkingDirectory = (container: unknown): string | undefined => {
+/** A `working-directory` that is set but holds an expression: the directory is known only at run time. */
+const expressionWorkingDirectory = (value: unknown): boolean =>
+  typeof value === 'string' && value.includes('${{');
+
+const rawDefaultWorkingDirectory = (container: unknown): unknown => {
   if (!isRecord(container)) return undefined;
   const defaults = container['defaults'];
   if (!isRecord(defaults)) return undefined;
   const run = defaults['run'];
-  return isRecord(run) ? literalWorkingDirectory(run['working-directory']) : undefined;
+  return isRecord(run) ? run['working-directory'] : undefined;
 };
+
+/** `defaults.run.working-directory` of a job or of the workflow. */
+const defaultWorkingDirectory = (container: unknown): string | undefined =>
+  literalWorkingDirectory(rawDefaultWorkingDirectory(container));
 
 const parseSteps = ({
   raw,
@@ -298,6 +305,7 @@ const parseSteps = ({
     if (typeof step['shell'] === 'string') model.shell = step['shell'];
     const dir = literalWorkingDirectory(step['working-directory']);
     if (dir !== undefined) model.workingDirectory = dir;
+    if (expressionWorkingDirectory(step['working-directory'])) model.dynamicWorkingDirectory = true;
     return model;
   });
 };
@@ -308,6 +316,7 @@ const parseJobs = ({
   topLevelEnv,
   topLevelRegistryEnv,
   topLevelDirectory,
+  topLevelDynamic,
   lines
 }: {
   raw: unknown;
@@ -315,6 +324,8 @@ const parseJobs = ({
   topLevelEnv: EnvSecretRef[];
   topLevelRegistryEnv: boolean;
   topLevelDirectory?: string;
+  /** The workflow's `defaults.run.working-directory` holds an expression. */
+  topLevelDynamic: boolean;
   lines: Lines;
 }): JobModel[] => {
   if (!isRecord(raw)) return [];
@@ -351,6 +362,10 @@ const parseJobs = ({
     if (typeof job['uses'] === 'string') model.uses = parseUses(job['uses']);
     const directory = defaultWorkingDirectory(job) ?? topLevelDirectory;
     if (directory !== undefined) model.workingDirectory = directory;
+    // The job's own default wins over the workflow's, so an expression there hides any literal one above it.
+    const jobDefault = rawDefaultWorkingDirectory(job);
+    if (expressionWorkingDirectory(jobDefault) || (jobDefault === undefined && topLevelDynamic))
+      model.dynamicWorkingDirectory = true;
     return model;
   });
 };
@@ -430,6 +445,7 @@ export const parseWorkflow = ({ file, text }: { file: string; text: string }): W
       ...(defaultWorkingDirectory(raw) === undefined
         ? {}
         : { topLevelDirectory: defaultWorkingDirectory(raw) }),
+      topLevelDynamic: expressionWorkingDirectory(rawDefaultWorkingDirectory(raw)),
       lines
     })
   };

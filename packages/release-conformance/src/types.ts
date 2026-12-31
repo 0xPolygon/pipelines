@@ -67,6 +67,8 @@ export interface StepModel {
   registryEnv: boolean;
   /** Literal `working-directory`, when the step sets one. */
   workingDirectory?: string;
+  /** The step's `working-directory` holds an expression, so where it runs is not known. */
+  dynamicWorkingDirectory?: boolean;
   /** The step's `shell`, as written; unset means the runner's default (bash). */
   shell?: string;
 }
@@ -94,6 +96,8 @@ export interface JobModel {
   containerEnvRefs: EnvSecretRef[];
   /** Literal `defaults.run.working-directory` of the job or the workflow, when set. */
   workingDirectory?: string;
+  /** The `defaults.run.working-directory` in effect for the job holds an expression. */
+  dynamicWorkingDirectory?: boolean;
   steps: StepModel[];
 }
 
@@ -144,6 +148,11 @@ export interface JobScan {
   blockedNpmUpgrades: string[];
   /** Package scripts the job runs by name that no package.json the checker reads defines. */
   unresolvedScripts: string[];
+  /**
+   * The part of `unresolvedScripts` the check could not judge, each with the limit that stopped it: where the
+   * script runs, or which packages it reaches, is not known exactly, so its absence is not known either.
+   */
+  unplacedScripts: { name: string; reason: string }[];
 }
 
 export interface ScannedFile {

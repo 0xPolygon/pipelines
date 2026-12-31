@@ -27,6 +27,7 @@ import { createScriptReader } from './package-scripts.ts';
 import { linkedParent, readRegularFile } from './safe-read.ts';
 import { blankSearchPatterns } from './search-patterns.ts';
 import {
+  CD_UNKNOWN,
   analyzeShell,
   isPublishWord,
   publishWordTest,
@@ -688,6 +689,10 @@ export interface CompositeStep {
   shell?: string;
   /** Environment variables the step sets from `github.action_path`. */
   actionPathVars: string[];
+  /** Literal `working-directory` of the step. */
+  workingDirectory?: string;
+  /** The step's `working-directory` holds an expression (an input, `github.action_path`), so where it runs is not known. */
+  dynamicWorkingDirectory?: boolean;
 }
 
 export type ActionRead =
@@ -746,6 +751,11 @@ export const readLocalAction = ({
         if (typeof step !== 'object' || step === null) return out;
         if ('run' in step && typeof step.run === 'string') out.run = step.run;
         if ('shell' in step && typeof step.shell === 'string') out.shell = step.shell;
+        if ('working-directory' in step && typeof step['working-directory'] === 'string') {
+          const written = step['working-directory'];
+          if (written.includes('${{')) out.dynamicWorkingDirectory = true;
+          else if (written.trim() !== '') out.workingDirectory = written.trim();
+        }
         if ('uses' in step && typeof step.uses === 'string') {
           out.uses = step.uses;
           out.local = step.uses.startsWith('./');
@@ -1007,22 +1017,169 @@ interface ScanEnvironment {
   reader: ScriptReader;
   /** The file is the shared release workflow of the canonical repository, by the run's own identity. */
   calleeContext: boolean;
+  /**
+   * `workflow_call` is the workflow's only trigger and no workflow of this repository calls it: it runs in
+   * some other repository's checkout, which is out of sight. A callee with a caller here runs in this tree,
+   * and so does a workflow with any other trigger, whose own events run in this repository.
+   */
+  reusable: boolean;
+  /** The repository being scanned (`owner/name`), or empty when it is not known. */
+  repository: string;
 }
+
+const CALLABLE_WITHOUT_CALLER =
+  "a callable workflow with no same-repository caller runs in its caller's checkout";
+const EXPRESSION_DIRECTORY = 'the working directory is built from an expression';
+
+interface Checkout {
+  /** Directory the checkout writes to, relative to the workspace; empty for the workspace itself, undefined when unreadable. */
+  path: string | undefined;
+  /** The checkout is of the repository being scanned. */
+  own: boolean;
+}
+
+const CHECKOUT_THIS_REPOSITORY = /^\$\{\{\s*github\.repository\s*\}\}$/;
+
+const checkoutsOf = ({ job, repository }: { job: JobModel; repository: string }): Checkout[] =>
+  job.steps
+    .filter(
+      (step) =>
+        step.uses !== undefined &&
+        !step.uses.local &&
+        step.uses.owner === 'actions' &&
+        step.uses.repo === 'checkout'
+    )
+    .map((step) => {
+      const rawPath = (step.with['path'] ?? '').trim();
+      const target = (step.with['repository'] ?? '').trim();
+      let path: string | undefined;
+      if (rawPath === '') path = '';
+      else if (!/[$`]/.test(rawPath) && !posix.isAbsolute(rawPath)) {
+        const normal = posix.normalize(rawPath).replace(/\/+$/, '');
+        if (normal !== '..' && !normal.startsWith('../')) path = normal === '.' ? '' : normal;
+      }
+      return {
+        path,
+        own:
+          target === '' ||
+          CHECKOUT_THIS_REPOSITORY.test(target) ||
+          (repository !== '' && sameRepository({ a: target, b: repository }))
+      };
+    });
+
+/**
+ * Where the job put checkouts of other repositories, relative to this repository's root, so a `cd` or a
+ * directory flag that lands under one is known to leave this repository's package.json files behind.
+ */
+const foreignDirsOf = (checkouts: Checkout[]): string[] => {
+  const roots = new Set(checkouts.filter((checkout) => checkout.own).map((c) => c.path));
+  const [root = ''] = roots.size === 1 ? roots : [];
+  return checkouts.flatMap(({ own, path }) => {
+    if (own || path === undefined || path === '') return [];
+    if (root === '') return [path];
+    return path.startsWith(`${root}/`) ? [path.slice(root.length + 1)] : [];
+  });
+};
+
+const underPath = ({ dir, path }: { dir: string | undefined; path: string }): boolean =>
+  dir !== undefined && path !== '' && (dir === path || dir.startsWith(`${path}/`));
+
+/**
+ * The directories a step runs in, relative to this repository's root, and why they are not known exactly.
+ * A checkout written to a `path` moves the repository below the workspace: a step is resolved against that
+ * path when the checkout is of this repository, and left unresolved when it is of another repository
+ * (whose package.json files are not in this tree) or when the path or the repository cannot be read.
+ */
+const placeStep = ({
+  job,
+  step,
+  checkouts,
+  composite = false
+}: {
+  job: JobModel;
+  step: Pick<StepModel, 'workingDirectory' | 'dynamicWorkingDirectory'>;
+  checkouts: Checkout[];
+  /** A step of a local composite action: the job's default directory does not apply to it, only its own. */
+  composite?: boolean;
+}): { baseDirs: string[]; why?: string; workspaceIsRoot: boolean } => {
+  const written = step.workingDirectory ?? (composite ? undefined : job.workingDirectory);
+  const dir = written === undefined ? undefined : posix.normalize(written);
+  const baseDirs = written === undefined ? [] : [written];
+  if (
+    step.dynamicWorkingDirectory === true ||
+    (!composite && step.workingDirectory === undefined && job.dynamicWorkingDirectory === true)
+  )
+    return { baseDirs, why: EXPRESSION_DIRECTORY, workspaceIsRoot: checkouts.length === 0 };
+  if (checkouts.length === 0) return { baseDirs, workspaceIsRoot: true };
+  if (checkouts.some((checkout) => checkout.path === undefined))
+    return { baseDirs, why: 'a checkout path the check cannot read', workspaceIsRoot: false };
+  const roots = new Set(checkouts.filter((checkout) => checkout.own).map((c) => c.path));
+  if (roots.size !== 1)
+    return {
+      baseDirs,
+      why:
+        roots.size === 0
+          ? 'the job checks out another repository, whose package.json files are not in this tree'
+          : 'the job checks this repository out to more than one path',
+      workspaceIsRoot: false
+    };
+  const [root = ''] = roots;
+  if (checkouts.some((checkout) => !checkout.own && underPath({ dir, path: checkout.path ?? '' })))
+    return {
+      baseDirs,
+      why: 'the step runs in a checkout of another repository',
+      workspaceIsRoot: root === ''
+    };
+  if (root === '') return { baseDirs, workspaceIsRoot: true };
+  if (underPath({ dir, path: root }))
+    return {
+      baseDirs: [dir === root ? '.' : (dir ?? '').slice(root.length + 1)],
+      workspaceIsRoot: false
+    };
+  return {
+    baseDirs,
+    why: `this repository is checked out to ${root}, which the step's directory is not under`,
+    workspaceIsRoot: false
+  };
+};
 
 /** How many scripts deep a wrapper chain is read; a longer chain is treated as other code. */
 export const MAX_SCRIPT_DEPTH = 8;
 
 export const scriptKey = (ref: ScriptRef): string =>
-  `${ref.name}|${ref.dirs.join(',')}|${ref.wide}`;
+  `${ref.name}|${ref.dirs.join(',')}|${ref.wide}|${ref.selects === true}|${ref.ifPresent === true}|${(ref.alsoDirs ?? []).join(',')}|${(ref.mainDirs ?? []).join(',')}`;
 
 /**
  * A script called from the body of another script runs in that script's package: it inherits the
- * directories and the workspace-wide lookup the outer script was found through.
+ * directories, the workspace-wide lookup and the package selection the outer script was found through.
  */
-export const nestedRef = ({ inner, outer }: { inner: ScriptRef; outer: ScriptRef }): ScriptRef => ({
+export const nestedRef = ({
+  inner,
+  outer,
+  bodyDir
+}: {
+  inner: ScriptRef;
+  outer: ScriptRef;
+  bodyDir?: string | undefined;
+}): ScriptRef => ({
   ...inner,
-  dirs: [...new Set([...inner.dirs, ...outer.dirs])],
-  wide: inner.wide || outer.wide
+  dirs: [
+    ...new Set([
+      ...inner.dirs,
+      ...outer.dirs,
+      // A script found in one of several candidate directories runs its inner scripts there.
+      ...(outer.alsoDirs === undefined || bodyDir === undefined ? [] : [bodyDir])
+    ])
+  ],
+  wide: inner.wide || outer.wide,
+  mainDirs: [...new Set([...(inner.mainDirs ?? inner.dirs), ...(outer.mainDirs ?? outer.dirs)])],
+  ...(inner.selects === true || outer.selects === true ? { selects: true } : {}),
+  // An outer script run where the check could not tell leaves its inner scripts just as unplaced.
+  ...(outer.unplaced === undefined ? {} : { unplaced: outer.unplaced }),
+  // The outer script was read in more than one directory the check could not choose between.
+  ...(outer.alsoDirs === undefined
+    ? {}
+    : { alsoDirs: [...new Set([...(inner.alsoDirs ?? []), ...outer.alsoDirs])] })
 });
 
 const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan => {
@@ -1040,6 +1197,10 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
   const unreadable: JobScan['unreadableActions'] = [];
   const reach: JobScan['npmTokenReach'] = [];
   const unresolved = new Set<string>();
+  /** Top-level scripts left unjudged because where they run, or which packages they reach, is not known here. */
+  const unplaced: JobScan['unplacedScripts'] = [];
+  /** A top-level script that no package.json defines, run where the check knows it runs. */
+  let topLevelMissing = false;
   const eff = job.effectivePermissions;
   if (eff.all === 'write-all' || eff.scopes['id-token'] === 'write') idToken = true;
   if (job.envSecretRefs.some(isNpmTokenRef)) npmToken = true;
@@ -1096,7 +1257,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     for (const { tool, word } of hits.unknownWord) {
       const found =
         lookup && SCRIPT_RUNNERS.has(tool)
-          ? env.reader.lookup({ name: word, dirs: baseDirs, wide: true })
+          ? env.reader.lookup({ name: word, dirs: baseDirs, wide: true, mainDirs: baseDirs })
           : undefined;
       if (found === undefined || !found.defined) {
         wordPublish = true;
@@ -1159,39 +1320,68 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     stack: string[];
     key: string;
   }): boolean => {
-    const { bodies } = env.reader.lookup(ref);
+    const { bodies, bodyDirs, primary } = env.reader.lookup(ref);
     const nestedStack = [...stack, key];
     // Only a job holding `id-token: write` reads past the first script; a token job keeps its one-level reading.
-    const nested = (inner: ScriptRef): boolean =>
+    const nested = ({
+      inner,
+      bodyDir
+    }: {
+      inner: ScriptRef;
+      bodyDir: string | undefined;
+    }): boolean =>
       idToken &&
       scriptIsPublish({
-        ref: nestedRef({ inner, outer: ref }),
+        ref: nestedRef({ inner, outer: ref, bodyDir }),
         depth: depth + 1,
         stack: nestedStack
       });
-    const isPublish =
-      bodies.length > 0 &&
-      bodies.every((body) => {
-        const inner = analyzeShell({ text: body, publishingScript: nested });
-        // A registry runner in a script reached through another script is code in an OIDC job, whatever it
-        // runs: the publish a wrapper reaches must not be one that fetches its tool at run time.
-        if (depth > 0 && idToken && inner.runnerSites.length > 0) {
-          runsCode = true;
-          return false;
-        }
-        // The exact self-upgrade in a script body is code once the job holds registry text, as in a `run:` line.
-        for (const upgrade of inner.npmUpgrades)
-          if (!upgrade.allowed || touchesRegistry) blockedUpgrades.push(upgrade.command);
-        if (inner.npmSelfUpgrade === true && touchesRegistry) {
-          runsCode = true;
-          return false;
-        }
-        // In an OIDC job a confined install beside the publish is code, as on a `run:` line (the token rule
-        // allows it on purpose), so the body is judged by the job's own standard.
-        const publishes =
-          inner.publishes || (inner.scripts.length > 0 && inner.scripts.every(nested));
-        return publishes && !inner.runsOtherCode && !(idToken && inner.runsCode);
+    const verdicts = new Map<number, boolean>();
+    const bodyIsPublish = (index: number): boolean => {
+      const known = verdicts.get(index);
+      if (known !== undefined) return known;
+      const verdict = readBody(index);
+      verdicts.set(index, verdict);
+      return verdict;
+    };
+    const readBody = (index: number): boolean => {
+      const inner = analyzeShell({
+        text: bodies[index] ?? '',
+        // A script runs in the directory of the package that defines it, so its `cd` starts there.
+        baseDirs: bodyDirs[index] === undefined ? [] : [bodyDirs[index]],
+        mainBaseDirs: [],
+        publishingScript: (next) => nested({ inner: next, bodyDir: bodyDirs[index] })
       });
+      // A registry runner in a script reached through another script is code in an OIDC job, whatever it
+      // runs: the publish a wrapper reaches must not be one that fetches its tool at run time.
+      if (depth > 0 && idToken && inner.runnerSites.length > 0) {
+        runsCode = true;
+        return false;
+      }
+      // The exact self-upgrade in a script body is code once the job holds registry text, as in a `run:` line.
+      for (const upgrade of inner.npmUpgrades)
+        if (!upgrade.allowed || touchesRegistry) blockedUpgrades.push(upgrade.command);
+      if (inner.npmSelfUpgrade === true && touchesRegistry) {
+        runsCode = true;
+        return false;
+      }
+      // In an OIDC job a confined install beside the publish is code, as on a `run:` line (the token rule
+      // allows it on purpose), so the body is judged by the job's own standard.
+      const publishes =
+        inner.publishes ||
+        (inner.scripts.length > 0 &&
+          inner.scripts.every((next) => nested({ inner: next, bodyDir: bodyDirs[index] })));
+      return publishes && !inner.runsOtherCode && !(idToken && inner.runsCode);
+    };
+    // When a `cd` could not be followed, the script is also read in the directories a plain `cd` reading
+    // would have used (the primary ones): a publish there is a publish even if another candidate directory
+    // holds a script of the same name that does something else.
+    const indices = bodies.map((_, index) => index);
+    const isPublish =
+      (bodies.length > 0 && indices.every(bodyIsPublish)) ||
+      (ref.alsoDirs !== undefined &&
+        indices.some((index) => primary[index] === true) &&
+        indices.filter((index) => primary[index] === true).every(bodyIsPublish));
     // `id-token: write` is a publish credential like a token, so a script that is more than the publish
     // (or cannot be read) is code in that job, as the same text on a `run:` line would be. The token rules
     // already read `runsOtherCode`, so only the OIDC credential needs the flag.
@@ -1227,21 +1417,42 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
   const readShell = ({
     text,
     baseDirs,
-    actionPathVars
+    mainBaseDirs,
+    actionPathVars,
+    unplacedWhy,
+    workspaceIsRoot,
+    foreignDirs
   }: {
     text: string;
     baseDirs: string[];
+    /** The step's directory as written: where a reference that selects packages starts, and what a bare word is looked up in. */
+    mainBaseDirs: string[];
+    /** Where the job checked out another repository, relative to this repository's root. */
+    foreignDirs: string[];
     actionPathVars?: string[];
+    /** Why the step's directory is not known exactly; unset when it is, so an absent script is really absent. */
+    unplacedWhy?: string;
+    /** `$GITHUB_WORKSPACE` is the repository root for this step. */
+    workspaceIsRoot: boolean;
   }): void => {
     runs.push(normalizeShell(text));
     const facts = analyzeShell({
       text,
       baseDirs,
+      mainBaseDirs,
+      workspaceIsRoot,
+      foreignDirs,
       ...(actionPathVars === undefined ? {} : { actionPathVars }),
+      ...(unplacedWhy === undefined ? {} : { unplacedWhy }),
       publishingScript
     });
     if (facts.livePublishes) livePublish = true;
-    noteText({ text, baseDirs, lookup: true, dry: facts.publishes && !facts.livePublishes });
+    noteText({
+      text,
+      baseDirs: mainBaseDirs,
+      lookup: true,
+      dry: facts.publishes && !facts.livePublishes
+    });
     if (facts.tooDeep) tooDeep = true;
     if (facts.runsCode) runsCode = true;
     if (facts.runsOtherCode) runsOtherCode = true;
@@ -1279,9 +1490,42 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     if (depth > 0 && !idToken) return;
     const key = scriptKey(ref);
     const found = env.reader.lookup(ref);
-    if (!found.defined && ref.optional !== true) {
+    // `--if-present` on a script an outer script calls: an absent script runs nothing, but only when the
+    // lookup that found it absent is exact. Where it could not look everywhere, the call may still reach a
+    // script that publishes, so it is read as an unknown word, as it was before `--if-present` was honoured.
+    // The one exception is a `cd` the check cannot follow (`cd -`, `cd "$DIR"`) as the only limit: the
+    // script is then absent from every directory the command could have run in that the check read, so the
+    // call is named in a notice with that reason instead (the same call at a followed directory is one too).
+    const unfollowedCdOnly =
+      outer !== undefined &&
+      idToken &&
+      !found.defined &&
+      found.onlyUnplaced &&
+      ref.unplaced === CD_UNKNOWN;
+    if (unfollowedCdOnly) {
       unresolved.add(ref.name);
-      if (outer !== undefined && idToken) wordPublish = true;
+      if (!unplaced.some((item) => item.name === ref.name && item.reason === CD_UNKNOWN))
+        unplaced.push({ name: ref.name, reason: CD_UNKNOWN });
+    }
+    // `--if-present` makes an absent script optional only on an exact lookup: where the lookup could not look
+    // everywhere, the call may still reach a script that publishes, so it is judged as if it were not given.
+    const optional = ref.optional === true || (ref.ifPresent === true && found.exact);
+    if (!found.defined && !optional) {
+      unresolved.add(ref.name);
+      if (outer !== undefined && idToken && !unfollowedCdOnly) wordPublish = true;
+      // A top-level script that an explicit run form names and no package.json defines may be a publish
+      // the check cannot read, but only when the lookup is exact: where it runs and which packages it reaches
+      // are known, and the package.json files are this repository's own. Any other limit of the check's own
+      // (an expression, a `cd` it cannot follow, a checkout path, a callable workflow with no caller here)
+      // is named in a notice instead, and so is a selector the check does not resolve. A bare
+      // `pnpm <word>` may be a package binary, so it is never judged absent.
+      if (outer === undefined && idToken && (found.exact || found.why !== undefined)) {
+        const why = found.why ?? (env.reusable ? CALLABLE_WITHOUT_CALLER : undefined);
+        if (why !== undefined) {
+          if (!unplaced.some((item) => item.name === ref.name && item.reason === why))
+            unplaced.push({ name: ref.name, reason: why });
+        } else if (ref.bare !== true) topLevelMissing = true;
+      }
     }
     if (depth >= MAX_SCRIPT_DEPTH || stack.includes(key)) {
       if (found.bodies.length > 0) {
@@ -1295,8 +1539,14 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     const seenAt = followedAt.get(key);
     if (seenAt !== undefined && seenAt <= depth) return;
     followedAt.set(key, depth);
-    for (const body of found.bodies) {
-      const inner = analyzeShell({ text: body });
+    for (const [index, body] of found.bodies.entries()) {
+      // A script runs in the directory of the package that defines it, so its `cd` starts there.
+      const bodyDir = found.bodyDirs[index];
+      const inner = analyzeShell({
+        text: body,
+        baseDirs: bodyDir === undefined ? [] : [bodyDir],
+        mainBaseDirs: []
+      });
       if (inner.livePublishes) livePublish = true;
       noteText({
         text: body,
@@ -1307,7 +1557,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
       if (inner.tooDeep) tooDeep = true;
       for (const next of inner.scripts)
         followScript({
-          ref: nestedRef({ inner: next, outer: ref }),
+          ref: nestedRef({ inner: next, outer: ref, bodyDir }),
           depth: depth + 1,
           stack: [...stack, key],
           outer: ref
@@ -1315,17 +1565,40 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     }
   };
 
-  const readInput = (value: string, baseDirs: string[]): void => {
-    const facts = analyzeShell({ text: value, baseDirs });
+  const readInput = ({
+    value,
+    baseDirs,
+    mainBaseDirs
+  }: {
+    value: string;
+    baseDirs: string[];
+    mainBaseDirs: string[];
+  }): void => {
+    const facts = analyzeShell({ text: value, baseDirs, mainBaseDirs });
     if (facts.livePublishes) livePublish = true;
-    noteText({ text: value, baseDirs, lookup: true, dry: facts.publishes && !facts.livePublishes });
+    noteText({
+      text: value,
+      baseDirs: mainBaseDirs,
+      lookup: true,
+      dry: facts.publishes && !facts.livePublishes
+    });
   };
 
+  const checkouts = checkoutsOf({ job, repository: env.repository });
+  const foreignDirs = foreignDirsOf(checkouts);
   for (const step of job.steps) {
-    const dir = step.workingDirectory ?? job.workingDirectory;
-    const baseDirs = dir === undefined ? [] : [dir];
+    const { baseDirs, why: unplacedWhy, workspaceIsRoot } = placeStep({ job, step, checkouts });
+    const written = step.workingDirectory ?? job.workingDirectory;
+    const mainBaseDirs = written === undefined ? [] : [written];
     if (step.run !== undefined) {
-      readShell({ text: step.run, baseDirs });
+      readShell({
+        text: step.run,
+        baseDirs,
+        mainBaseDirs,
+        workspaceIsRoot,
+        foreignDirs,
+        ...(unplacedWhy === undefined ? {} : { unplacedWhy })
+      });
       // A token written straight into a command (for example an `.npmrc` line) is still a credential.
       if (mentionsNpmSecret(step.run)) npmToken = true;
       if (
@@ -1376,7 +1649,7 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     }
     // A string handed to an action as an input can be a command the action runs (a retry wrapper's `command`).
     if (step.uses !== undefined)
-      for (const value of Object.values(step.with)) readInput(value, baseDirs);
+      for (const value of Object.values(step.with)) readInput({ value, baseDirs, mainBaseDirs });
     if (step.uses?.local) {
       const read = readLocalAction({
         root: env.root,
@@ -1423,12 +1696,22 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
               what: `a step of the local action \`${step.uses.raw}\` (used at line ${step.line}) ${what}`
             });
         }
-        if (inner.run !== undefined)
+        if (inner.run !== undefined) {
+          // A composite step runs where its own `working-directory` says (an expression is not known), not
+          // where the calling step or the job's default does.
+          const placed = placeStep({ job, step: inner, checkouts, composite: true });
           readShell({
             text: inner.run,
-            baseDirs: [],
+            baseDirs: placed.baseDirs,
+            mainBaseDirs: [],
+            workspaceIsRoot: placed.workspaceIsRoot,
+            foreignDirs,
+            ...(placed.why === undefined && !external
+              ? {}
+              : { unplacedWhy: placed.why ?? 'the action comes from another repository' }),
             ...(external ? { actionPathVars: inner.actionPathVars } : {})
           });
+        }
         if (isChangesetsAction(inner.uses) && changesetsPublishesPackages(inner.with)) {
           livePublish = true;
         }
@@ -1445,7 +1728,8 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
         )
           runsCode = true;
         if (inner.uses !== undefined)
-          for (const value of Object.values(inner.with)) readInput(value, []);
+          for (const value of Object.values(inner.with))
+            readInput({ value, baseDirs: [], mainBaseDirs: [] });
       }
     }
   }
@@ -1462,14 +1746,15 @@ const scanJob = ({ job, env }: { job: JobModel; env: ScanEnvironment }): JobScan
     holdsNpmToken: npmToken,
     runsPublishCommand: confirmed,
     runsLivePublish: livePublish || (wordPublish && npmToken),
-    possiblePublish: (printedPublish || wordPublish) && !confirmed && idToken,
+    possiblePublish: (printedPublish || wordPublish || topLevelMissing) && !confirmed && idToken,
     commandTooDeep: tooDeep,
     runsRepositoryCode: runsCode,
     runsOtherCode,
     npmTokenReach: npmToken ? reach : [],
     unreadableActions: unreadable,
     blockedNpmUpgrades: blockedUpgrades,
-    unresolvedScripts: [...unresolved]
+    unresolvedScripts: [...unresolved],
+    unplacedScripts: unplaced
   };
 };
 
@@ -1604,7 +1889,12 @@ export const scanRepo = ({
       root,
       reader,
       calleeContext:
-        model.file === CALLEE_PATH && sameRepository({ a: repository, b: CALLEE_REPOSITORY })
+        model.file === CALLEE_PATH && sameRepository({ a: repository, b: CALLEE_REPOSITORY }),
+      reusable:
+        model.events.length > 0 &&
+        model.events.every((event) => event.name === 'workflow_call') &&
+        (callers.get(model.file) ?? []).length === 0,
+      repository
     };
     const jobs = model.jobs.map((job) => scanJob({ job, env }));
     return {
