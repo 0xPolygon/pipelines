@@ -680,9 +680,21 @@ set:
 - a file whose path matches a pattern that the repository added.
 
 A repository that holds the Daystrom Kit has a file `.daystrom/kit/lock.json`,
-the Kit's lock. A path that this file lists at the base of the pull request is
-not in the set, whatever else holds. A repository without that file is not
-affected.
+the Kit's lock, which records a SHA-256 for each file it lists. A file is left
+out of the set only when both of these hold: the lock at the base of the pull
+request already lists the path of the file, and the content of the file at the
+head has the SHA-256 that the lock at the head records for it. A file that
+fails either test is treated as any other file, and so is a file that the lock
+at the head records with two different hashes. A lock that cannot be read
+lists nothing. A lock that the pull request creates, and an entry that the
+pull request adds to the lock, leave nothing out. A file that a Kit update or
+a first install adds is therefore reviewed once. The lock and
+`.daystrom/agent-review.json` are always in the set, so a pull request that
+changes either one starts the review. This is the known limit: a pull request
+that changes a file the lock at the base already lists, and also writes that
+file's new hash into the lock, leaves that file out of the set, though the
+change to the lock is in the set and is reviewed. In a repository whose base
+has no lock, no file is left out this way.
 
 A repository adds paths with the file `.daystrom/agent-review.json`: an
 object whose key `add` is a list of patterns. Each pattern is matched against
@@ -730,10 +742,16 @@ is deliberate.
 
 Four notes on the review step:
 
-- The base action installs Claude Code at run time. It fetches three things
-  at run time: Bun, its own dependencies, which it installs with
-  `bun install`, and the Claude Code install script, which it downloads from
-  `claude.ai` and pipes to `bash`.
+- The review step runs Bun and Claude Code from an earlier step,
+  `Download and verify Bun and Claude Code`, which holds no secret and runs
+  only when the review step will. That step downloads the Bun zip archive and
+  the Claude Code executable, compares each with a SHA-256 committed in this
+  repository, and on a mismatch installs nothing and fails, so the review step
+  does not run. The review step passes the two paths to the base action, which
+  then downloads neither. The base action still fetches two things at run
+  time: its own dependencies, which it installs with `bun install` from the
+  lockfile committed in the action, and Node, which it sets up with
+  `actions/setup-node`. See [Pinned review binaries](#pinned-review-binaries).
 - The model pinned in the workflow is the model that writes the review. The
   job's log can show other models that Claude Code calls itself.
 - In the log of each run, the base action's line `permission_denials_count`
@@ -827,6 +845,69 @@ against it and, on a mismatch, fails without using the copy.
 This repository's own trigger, `apps-agent-review-trigger.yml`, calls the
 workflow at `@main` and not by a local path, so that a pull request that
 proposes a new copy is reviewed by the copy on `main`.
+
+### Pinned review binaries
+
+`apps-agent-review.yml` and `apps-claude-code-review.yml` run
+`anthropics/claude-code-action`, both pinned to the same commit. Left to
+itself, the action downloads Bun and installs Claude Code each time it runs.
+Both workflows instead give every step that runs the action two executables
+that an earlier step has checked, through the action's inputs
+`path_to_bun_executable` and `path_to_claude_code_executable`. With both
+inputs set, the action downloads neither.
+
+The directory `.github/actions/claude-binaries/` holds the script
+`claude-binaries.mjs` and the hash file `hashes.json`; it is not an action.
+Each workflow checks out this repository at the workflow's own commit into
+`.pipelines`, without persisted credentials, and runs the script with `node`
+in a step named `Download and verify Bun and Claude Code`. It is a run step,
+not a local action, because the code review's job holds `id-token: write` and
+the [release conformance check](#release-workflow-conformance) can read a run
+step but not a local action under `.pipelines`; the agent review runs it the
+same way. In the code review this step comes before the checkout of the
+repository under review; in the agent review it runs only when the review step
+will.
+
+`hashes.json` records the commit of `anthropics/claude-code-action` that both
+workflows pin, the Bun and Claude Code versions that this commit of the action
+pins, and, for each of the two files, its download URL, its SHA-256 and the
+source of that checksum. Bun's hash is of its zip archive, and `hashes.json`
+names the one member of the archive that is used.
+
+The step holds no secret and supports linux-x64 only; on any other runner it
+fails before it downloads anything. It downloads both files over https and
+compares each with its SHA-256. Only when both match does it extract Bun from
+the archive and place `bun` and `claude`, executable, in a directory under
+`runner.temp`; it then outputs their two paths. On a mismatch it deletes what
+it downloaded, prints the expected and the actual hash, installs nothing and
+fails, and the steps that run the action do not run.
+
+The hashes are the publishers' own, from Bun's release checksum file
+`SHASUMS256.txt` and from Claude Code's release `manifest.json`, which is
+served from the same place as the executable, and no signature of either is
+verified. So a match proves that the runner executes the bytes whose hashes
+were reviewed and committed here, not that those bytes are what the publisher
+built.
+
+This covers the two executables, Bun and Claude Code, that both workflows
+otherwise download at run time. It does not cover:
+
+- the action's own dependencies, which it installs with `bun install` from
+  the lockfile committed in the action, and Node, which the base action used by
+  the agent review sets up with `actions/setup-node`;
+- the comment mode of the code review: the review plugin is still cloned at run time in the step that holds the key; a follow-up pins or vendors it;
+- the other workflows of this repository that use the same action,
+  `apps-claude.yml`, `ai-platform-claude-autofix.yml` and
+  `ai-platform-claude-code-review.yml`: they do not use the verified
+  executables and still install Bun and Claude Code at run time.
+
+This repository's Dependabot checks its action pins weekly, so a bump of
+`anthropics/claude-code-action` can come every week, and each one needs new
+hashes:
+
+1. A pull request that moves `anthropics/claude-code-action` to another commit fails the pinned-binaries check (`P1` in `scripts/test-agent-review-workflow.sh`, which CI runs), because `hashes.json` still records the old commit.
+2. On that branch, run `node scripts/update-claude-binary-hashes.mjs` and commit the `hashes.json` it writes.
+3. Before approving, a person runs `node scripts/update-claude-binary-hashes.mjs --check`, which must exit 0, and compares the two new SHA-256 values with the two checksum sources that `hashes.json` names.
 
 ### `actions/docker-test`
 
