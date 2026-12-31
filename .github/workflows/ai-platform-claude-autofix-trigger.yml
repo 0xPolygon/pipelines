@@ -10,6 +10,11 @@ name: Claude Autofix
 on:
   pull_request_review:
     types: [submitted]
+  # The workflow_run, check_suite and repository_dispatch triggers below only
+  # matter when the failing-checks fixer is enabled. That fixer is off unless
+  # the caller sets `fix_failing_checks: true`, and this caller does not, so
+  # these events start a run whose failing-checks jobs are skipped.
+  #
   # CI failures. GitHub does not fire check_suite for suites created by
   # Actions, so the Actions workflows to watch must be named here. List
   # every workflow whose failure Claude should try to fix (by `name:`).
