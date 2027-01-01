@@ -338,6 +338,114 @@ for (const kind of ['token', 'oidc'] as const) {
         );
     });
 
+    // A chain of local composite actions is read for registry text down to eight actions; a deeper chain is
+    // taken to hold some. The unreadable-action finding that every nested composite raises can be waived,
+    // the one for the self-upgrade cannot.
+    void it('a chain of more than eight local composite actions fires the self-upgrade', () => {
+      const chain = (length: number): Record<string, string> =>
+        Object.fromEntries(
+          Array.from({ length }, (_, index) => [
+            `.github/actions/a${index + 1}/action.yml`,
+            index + 1 < length
+              ? `runs:\n  using: composite\n  steps:\n    - uses: ./.github/actions/a${index + 2}\n`
+              : 'runs:\n  using: composite\n  steps:\n    - run: echo hi\n      shell: bash\n'
+          ])
+        );
+      const fired = (length: number): string[] =>
+        errorIds(
+          runChecks({
+            root: tree({
+              [WF]: `${kind === 'oidc' ? OIDC : TOKEN}      - uses: ./.github/actions/a1\n${run(UPGRADE)}${publish(kind)}`,
+              ...chain(length)
+            }),
+            profile: liveProfile(),
+            context: { defaultBranch: 'main', repository: 'acme/widget', today: '2030-01-01' }
+          })
+        ).filter((id) => id !== 'publisher/unreadable-local-action');
+      assert.deepEqual(fired(8), []);
+      assert.deepEqual(fired(9), FIRES[kind]);
+      assert.deepEqual(fired(12), FIRES[kind]);
+    });
+
+    void it('the setup action named in any case still moves the registry', () => {
+      for (const uses of ['Actions/Setup-Node', 'ACTIONS/SETUP-NODE', 'actions/Setup-Node'])
+        assert.deepEqual(
+          stepsErrors({
+            kind,
+            steps: `      - uses: ${uses}@v4\n        with:\n          registry-url: https://registry.example.com\n${run(UPGRADE)}`
+          }),
+          FIRES[kind],
+          uses
+        );
+    });
+
+    void it('corepack behind a wrapper does not keep the allowance of the self-upgrade', () => {
+      for (const command of [
+        'sudo corepack npm install -g npm@11.5.1',
+        'env corepack npm install -g npm@11.5.1',
+        'time corepack npm install -g npm@11.5.1'
+      ])
+        assert.deepEqual(errorsFor({ kind, command }), FIRES[kind], command);
+    });
+
+    void it('a second global flag fires', () => {
+      for (const command of [
+        'npm install -g -g npm@11.5.1',
+        'npm install -g --global npm@11.5.1',
+        'npm install --location=global -g npm@11.5.1'
+      ])
+        assert.deepEqual(errorsFor({ kind, command }), FIRES[kind], command);
+    });
+
+    void it('text naming a user or global npm config file fires the self-upgrade', () => {
+      for (const lines of [
+        ['npm config set userconfig ./config', UPGRADE],
+        ['npm config set globalconfig ./config', UPGRADE],
+        ['echo userconfig', UPGRADE],
+        ['echo globalconfig', UPGRADE]
+      ])
+        assert.deepEqual(
+          stepsErrors({ kind, steps: script(...lines) }),
+          FIRES[kind],
+          lines.join('; ')
+        );
+    });
+
+    void it('sudo, env and time around a registry change give the verdict of the bare command', () => {
+      const moves = [
+        'npm config set registry https://registry.example.com',
+        'echo registry=https://registry.example.com | tee -a .npmrc'
+      ];
+      const wrappers: ((command: string) => string)[] = [
+        (command) => command,
+        (command) => `sudo ${command}`,
+        (command) => `env ${command}`,
+        (command) => `time ${command}`,
+        (command) => `sudo env ${command}`
+      ];
+      for (const move of moves) {
+        for (const wrap of wrappers) {
+          // The wrapper goes on the command that changes the registry; for the piped form, on `tee`.
+          const wrapped = move.includes('|')
+            ? move.replace('| tee', `| ${wrap('tee')}`)
+            : wrap(move);
+          assert.deepEqual(
+            stepsErrors({ kind, steps: script(wrapped, UPGRADE) }),
+            FIRES[kind],
+            wrapped
+          );
+        }
+      }
+      // A change that is not a registry change is judged the same bare and wrapped.
+      const bare = stepsErrors({ kind, steps: script('npm config set fund false', UPGRADE) });
+      for (const wrap of wrappers)
+        assert.deepEqual(
+          stepsErrors({ kind, steps: script(wrap('npm config set fund false'), UPGRADE) }),
+          bare,
+          wrap('npm config set fund false')
+        );
+    });
+
     void it('a clean local composite action, or setup-node on npmjs.org in one, keeps the self-upgrade passing', () => {
       const head = kind === 'oidc' ? OIDC : TOKEN;
       const used = '      - uses: ./.github/actions/reg\n';

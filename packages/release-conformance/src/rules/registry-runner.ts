@@ -420,8 +420,8 @@ const actionAsFile = ({ file, text }: { file: string; text: string }): ScannedFi
  * `runner/registry-fetch`: no registry-fetching runner (`npx`, `pnpx`, `bunx`, `bun x`, `npm exec`,
  * `npm x`, `pnpm dlx`, `yarn dlx`) in any workflow step or `with:` string, in a composite action the
  * repository has or uses, or in a package script a command runs (one level, or the whole chain of
- * scripts in a job holding `id-token: write`; a root install reads every workspace package's
- * install-time scripts). It reads every workflow, not only the release ones: a fetch
+ * scripts in a job holding `id-token: write`, which also reads the scripts of the composite
+ * actions the job uses; a root install reads every workspace package's install-time scripts). It reads every workflow, not only the release ones: a fetch
  * at run time bypasses the lockfile wherever it happens. `pnpm exec` resolves from the lockfile and is
  * allowed. In a job that holds a credential the finding carries the never-waivable id, and so does
  * any runner word the text-level test finds that the parser did not confirm. A composite action counts
@@ -505,7 +505,7 @@ export const checkRegistryRunners = ({
             credential,
             followNested,
             prose: PROSE_KEY.test(key),
-            claudeArgs: key === 'claude_args' && isPinnedClaudeAction(step.uses)
+            claudeArgs: key.toLowerCase() === 'claude_args' && isPinnedClaudeAction(step.uses)
           })
         );
       if (installsThroughAction({ uses: step.uses?.raw, with: step.with }))
@@ -523,7 +523,13 @@ export const checkRegistryRunners = ({
     covered: boolean;
   }
   /** Action directories a workflow step uses, and whether the job holds a credential. */
-  const workflowUses: { directory: string; credential: boolean; site: Site }[] = [];
+  const workflowUses: {
+    directory: string;
+    credential: boolean;
+    /** The using job holds `id-token: write`: the scripts a script body runs are read too. */
+    followNested: boolean;
+    site: Site;
+  }[] = [];
   /** Local `uses:` paths with a `..` segment: never read, so a credential job using one fails closed. */
   const climbs: { from: string | undefined; credential: boolean; site: Site; path: string }[] = [];
 
@@ -569,7 +575,7 @@ export const checkRegistryRunners = ({
           covered: info?.holdsPublishCredential === true
         };
         for (const directory of actionDirectories({ uses: step.uses, repository, root: scan.root }))
-          workflowUses.push({ directory, credential, site });
+          workflowUses.push({ directory, credential, followNested, site });
         if (climbsOut({ uses: step.uses, repository }))
           climbs.push({ from: undefined, credential, site, path: step.uses.path });
       }
@@ -638,6 +644,22 @@ export const checkRegistryRunners = ({
         spread.push(edge.to);
       }
 
+  // The same spread for the nested reading of scripts: an action reached from a job holding
+  // `id-token: write`, directly or through other actions, has its scripts read as the job's own are.
+  const nestedReading = new Set<string>();
+  const nestedSpread: string[] = [];
+  for (const use of workflowUses)
+    if (use.followNested && !nestedReading.has(use.directory)) {
+      nestedReading.add(use.directory);
+      nestedSpread.push(use.directory);
+    }
+  for (let at = 0; at < nestedSpread.length; at += 1)
+    for (const edge of edges.get(nestedSpread[at] ?? '') ?? [])
+      if (!nestedReading.has(edge.to)) {
+        nestedReading.add(edge.to);
+        nestedSpread.push(edge.to);
+      }
+
   for (const climb of climbs) {
     const site =
       climb.from === undefined
@@ -692,7 +714,8 @@ export const checkRegistryRunners = ({
             ...(step.uses === undefined ? {} : { uses: parseUses(step.uses) })
           },
           baseDirs: [],
-          credential
+          credential,
+          followNested: nestedReading.has(directory)
         }),
         credential
       });

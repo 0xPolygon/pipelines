@@ -11310,6 +11310,14 @@ const usesSecretsDynamically = (text) => {
     }
     return false;
 };
+/**
+ * The values given to the action input `name` (written in lower case) in a `with:` map. GitHub hands an
+ * input to its action as `INPUT_<NAME>` in upper case, so keys that differ only in case name one input; all
+ * of them are returned, so a caller can judge every value the action might receive.
+ */
+const inputValues = ({ inputs, name }) => Object.entries(inputs)
+    .filter(([key]) => key.toLowerCase() === name)
+    .map(([, value]) => value);
 /** Environment variable names the npm client reads its registry token from. */
 const NPM_TOKEN_KEYS = new Set(['NODE_AUTH_TOKEN', 'NPM_TOKEN']);
 /**
@@ -12314,10 +12322,8 @@ const INERT_ACTIONS = new Set([
 const NPMJS_REGISTRY_URL = /^https:\/\/registry\.npmjs\.org\/?$/;
 /** `actions/setup-node` handed a `registry-url` other than npmjs.org (an expression counts as another). */
 const setupNodeMovesRegistry = ({ uses, inputs }) => {
-    const url = inputs['registry-url'];
     return (uses.split('@')[0]?.toLowerCase() === 'actions/setup-node' &&
-        url !== undefined &&
-        !NPMJS_REGISTRY_URL.test(url.trim()));
+        inputValues({ inputs, name: 'registry-url' }).some((url) => !NPMJS_REGISTRY_URL.test(url.trim())));
 };
 /** Deepest chain of local composite actions read for registry text; a deeper chain fails closed. */
 const MAX_COMPOSITE_DEPTH = 8;
@@ -12347,7 +12353,7 @@ const truthyInput = (value) => value !== undefined && !['', 'false', 'null', '0'
 /** `pnpm/action-setup` with `run_install` runs `pnpm install` itself, and with it every lifecycle script. */
 const installsThroughAction = ({ uses, with: withInputs }) => uses !== undefined &&
     /^pnpm\/action-setup(?:\/[^@]*)?(?:@|$)/i.test(uses.trim()) &&
-    truthyInput(withInputs['run_install']);
+    inputValues({ inputs: withInputs, name: 'run_install' }).some(truthyInput);
 /** A `uses:` value that is code beside a publishing token: anything but an exact match on the list above. */
 const usesIsCode = (raw) => {
     const match = /^([^/@\s]+\/[^/@\s]+)(?:@\S*)?$/.exec(raw.trim());
@@ -12397,12 +12403,10 @@ const versionInputIsCode = (text) => text !== undefined &&
  */
 const actionStepIsCode = ({ raw, withInputs, commandsRunCode }) => {
     if (installsThroughAction({ uses: raw, with: withInputs }))
-        return installRunsRepoCode(withInputs['run_install']);
+        return inputValues({ inputs: withInputs, name: 'run_install' }).some(installRunsRepoCode);
     if (isChangesetsAction(raw) && changesetsPublishesPackages(withInputs)) {
-        return (CHANGESETS_PUBLISH_INPUTS.some((key) => {
-            const publish = withInputs[key];
-            return publish !== undefined && publish.trim() !== '' && commandsRunCode(publish);
-        }) || CHANGESETS_VERSION_INPUTS.some((key) => versionInputIsCode(withInputs[key])));
+        return (CHANGESETS_PUBLISH_INPUTS.some((name) => inputValues({ inputs: withInputs, name }).some((publish) => publish.trim() !== '' && commandsRunCode(publish))) ||
+            CHANGESETS_VERSION_INPUTS.some((name) => inputValues({ inputs: withInputs, name }).some(versionInputIsCode)));
     }
     return usesIsCode(raw);
 };
@@ -12414,10 +12418,7 @@ const isChangesetsAction = (uses) => uses !== undefined && /^changesets\/action@
  */
 const CHANGESETS_PUBLISH_INPUTS = ['publish', 'publish-script'];
 const CHANGESETS_VERSION_INPUTS = ['version', 'version-script'];
-const changesetsPublishesPackages = (withInputs) => CHANGESETS_PUBLISH_INPUTS.some((key) => {
-    const command = withInputs[key] ?? '';
-    return command.trim() !== '' && !isTagOnly(command);
-});
+const changesetsPublishesPackages = (withInputs) => CHANGESETS_PUBLISH_INPUTS.some((name) => inputValues({ inputs: withInputs, name }).some((command) => command.trim() !== '' && !isTagOnly(command)));
 /** A write to a file every later step reads: `$GITHUB_ENV` and `$GITHUB_OUTPUT`. */
 const STEP_STATE_WRITE = /\bGITHUB_(?:ENV|OUTPUT)\b/;
 /** Only `bash` and `sh` are read as shell; any other `shell:` (python, pwsh, a custom template) runs text the check cannot parse. */
@@ -12452,7 +12453,7 @@ const stepTokenReach = ({ text, baseDirs, shell }) => {
 };
 const referencesInput = ({ step, name }) => {
     const escaped = name.replace(/[^A-Za-z0-9_-]/g, '');
-    const pattern = new RegExp(`\\binputs\\s*(?:\\.\\s*${escaped}\\b|\\[\\s*['"]${escaped}['"]\\s*\\])|toJSON\\s*\\(\\s*inputs\\s*\\)`);
+    const pattern = new RegExp(`\\binputs\\s*(?:\\.\\s*${escaped}\\b|\\[\\s*['"]${escaped}['"]\\s*\\])|toJSON\\s*\\(\\s*inputs\\s*\\)`, 'i');
     return [step.run ?? '', ...Object.values(step.env), ...Object.values(step.with)].some((text) => pattern.test(text));
 };
 const CALLABLE_WITHOUT_CALLER = "a callable workflow with no same-repository caller runs in its caller's checkout";
@@ -12464,8 +12465,8 @@ const checkoutsOf = ({ job, repository }) => job.steps
     step.uses.owner === 'actions' &&
     step.uses.repo === 'checkout')
     .map((step) => {
-    const rawPath = (step.with['path'] ?? '').trim();
-    const target = (step.with['repository'] ?? '').trim();
+    const rawPath = (inputValues({ inputs: step.with, name: 'path' })[0] ?? '').trim();
+    const target = (inputValues({ inputs: step.with, name: 'repository' })[0] ?? '').trim();
     let path;
     if (rawPath === '')
         path = '';
@@ -13184,6 +13185,7 @@ const scanRepo = ({ root, repository = '' }) => {
 ;// CONCATENATED MODULE: ./packages/release-conformance/src/rules/bespoke-publisher.ts
 
 
+
 /** Rules a dated in-file marker may waive. */
 const PUBLISHER_WAIVABLE_RULES = (/* unused pure expression or super */ null && ([
     'publisher/split',
@@ -13328,7 +13330,9 @@ const setupNodeCachesByDefault = ({ step, lines }) => {
     const name = actionName(step);
     if (name === undefined || !SETUP_NODE_ACTION.test(name))
         return false;
-    if (step.with['package-manager-cache']?.trim().toLowerCase() === 'false')
+    const managerCache = inputValues({ inputs: step.with, name: 'package-manager-cache' });
+    if (managerCache.length > 0 &&
+        managerCache.every((value) => value.trim().toLowerCase() === 'false'))
         return false;
     const ref = step.uses?.ref ?? '';
     const major = bespoke_publisher_FULL_SHA.test(ref)
@@ -13340,8 +13344,7 @@ const cacheProblem = ({ step, lines }) => {
     const name = actionName(step);
     if (name !== undefined && CACHE_ACTION.test(name))
         return 'remove the cache action';
-    const cache = step.with['cache'];
-    if (cache !== undefined && cache.trim() !== '' && cache.trim() !== 'false')
+    if (inputValues({ inputs: step.with, name: 'cache' }).some((cache) => cache.trim() !== '' && cache.trim() !== 'false'))
         return 'remove the `cache` input';
     if (setupNodeCachesByDefault({ step, lines }))
         return 'set `package-manager-cache: false` on the setup action, which caches by default';
@@ -13845,8 +13848,8 @@ const actionAsFile = ({ file, text }) => ({
  * `runner/registry-fetch`: no registry-fetching runner (`npx`, `pnpx`, `bunx`, `bun x`, `npm exec`,
  * `npm x`, `pnpm dlx`, `yarn dlx`) in any workflow step or `with:` string, in a composite action the
  * repository has or uses, or in a package script a command runs (one level, or the whole chain of
- * scripts in a job holding `id-token: write`; a root install reads every workspace package's
- * install-time scripts). It reads every workflow, not only the release ones: a fetch
+ * scripts in a job holding `id-token: write`, which also reads the scripts of the composite
+ * actions the job uses; a root install reads every workspace package's install-time scripts). It reads every workflow, not only the release ones: a fetch
  * at run time bypasses the lockfile wherever it happens. `pnpm exec` resolves from the lockfile and is
  * allowed. In a job that holds a credential the finding carries the never-waivable id, and so does
  * any runner word the text-level test finds that the parser did not confirm. A composite action counts
@@ -13896,7 +13899,7 @@ const checkRegistryRunners = ({ scan, repository }) => {
                     credential,
                     followNested,
                     prose: PROSE_KEY.test(key),
-                    claudeArgs: key === 'claude_args' && isPinnedClaudeAction(step.uses)
+                    claudeArgs: key.toLowerCase() === 'claude_args' && isPinnedClaudeAction(step.uses)
                 }));
             if (installsThroughAction({ uses: step.uses?.raw, with: step.with }))
                 hits.push(...runnersIn({ text: 'pnpm install', baseDirs, reader, credential, followNested }));
@@ -13951,7 +13954,7 @@ const checkRegistryRunners = ({ scan, repository }) => {
                     covered: info?.holdsPublishCredential === true
                 };
                 for (const directory of actionDirectories({ uses: step.uses, repository, root: scan.root }))
-                    workflowUses.push({ directory, credential, site });
+                    workflowUses.push({ directory, credential, followNested, site });
                 if (climbsOut({ uses: step.uses, repository }))
                     climbs.push({ from: undefined, credential, site, path: step.uses.path });
             }
@@ -14020,6 +14023,21 @@ const checkRegistryRunners = ({ scan, repository }) => {
                 });
                 spread.push(edge.to);
             }
+    // The same spread for the nested reading of scripts: an action reached from a job holding
+    // `id-token: write`, directly or through other actions, has its scripts read as the job's own are.
+    const nestedReading = new Set();
+    const nestedSpread = [];
+    for (const use of workflowUses)
+        if (use.followNested && !nestedReading.has(use.directory)) {
+            nestedReading.add(use.directory);
+            nestedSpread.push(use.directory);
+        }
+    for (let at = 0; at < nestedSpread.length; at += 1)
+        for (const edge of edges.get(nestedSpread[at] ?? '') ?? [])
+            if (!nestedReading.has(edge.to)) {
+                nestedReading.add(edge.to);
+                nestedSpread.push(edge.to);
+            }
     for (const climb of climbs) {
         const site = climb.from === undefined
             ? climb.credential
@@ -14073,7 +14091,8 @@ const checkRegistryRunners = ({ scan, repository }) => {
                         ...(step.uses === undefined ? {} : { uses: parseUses(step.uses) })
                     },
                     baseDirs: [],
-                    credential
+                    credential,
+                    followNested: nestedReading.has(directory)
                 }),
                 credential
             });

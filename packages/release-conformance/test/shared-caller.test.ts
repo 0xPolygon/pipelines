@@ -237,7 +237,7 @@ suite('shared caller: allowed opt-in inputs', () => {
   });
 
   test('the opt-in fails when the release workflow does not declare the input', () => {
-    // Both committed shapes declare the input, so derive one that does not.
+    // The live release workflow declares the input, so use a profile whose release workflow does not.
     const undeclared: Profile = { ...live, optInWithKeys: [] };
     const findings = runRule({
       dir: callerDir,
